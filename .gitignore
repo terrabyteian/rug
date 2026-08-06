@@ -1,6 +1,6 @@
 /target
 /dist
-/.claude
+/.claude/settings.local.json
 /.state/
 fixtures/.state/
 **/.terraform/
