@@ -12,15 +12,18 @@ If any of these files don't exist, **proceed silently**. Don't flag their absenc
 
 ## File structure
 
-Single-context repo (most repos):
+This repo is **single-context** — one root `CONTEXT.md`, one `docs/adr/`,
+one crate:
 
 ```
 /
 ├── CONTEXT.md
 ├── docs/adr/
-│   ├── 0001-event-sourced-orders.md
-│   └── 0002-postgres-for-write-model.md
+│   ├── 0001-null-provider-fixtures.md
+│   └── 0002-headless-mode.md
 └── src/
+    ├── main.rs  app.rs  engine.rs  runner.rs  task.rs  ...
+    └── ui/
 ```
 
 Multi-context repo (presence of `CONTEXT-MAP.md` at the root):

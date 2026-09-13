@@ -1,0 +1,183 @@
+# rug — context
+
+A terraform/tofu multiplexer: discovers the root modules under a directory
+tree and runs one command across many of them in parallel, as a ratatui TUI or
+a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
+(clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
+`runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/ui/` (screens and
+overlays).
+
+This file holds the project's vocabulary and its hard constraints. Decisions
+with a rationale worth preserving live in `docs/adr/`. What shipped when lives
+in git history.
+
+## Glossary
+
+Use these terms as defined here — in issue titles, test names, commit
+messages, and code. Where two words could mean the same thing, only the one
+listed is current.
+
+### Modules and discovery
+
+**Module** — a directory containing `.tf` files (`module::Module`). Identified
+by its absolute `path`; shown by its `display_name`, the path relative to the
+root. Every task, session entry, plan-cache entry, and lock lookup keys on the
+path, never on a list index.
+_Avoid_: stack, project, workspace (terraform's own, unrelated term).
+
+**Root module / library module** — the two `ModuleKind`s. A directory is
+*root* when it has `.terraform.lock.hcl`, `terraform.tfstate`,
+`terraform.tfstate.d`, or a `backend` block; otherwise *library*
+(`discovery::classify_dir`). Only root modules run; library modules are
+listed only under `--show-library` / `show_library_modules`.
+
+**Discovery** — the `WalkDir` pass from the root that classifies every
+directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r`
+(`App::refresh_modules`), after which the session is remapped by path.
+
+**Root** — the directory discovery starts from: `--dir`, canonicalized once in
+`main` and stored as `App::root`. Config discovery walks *up* from it to the
+nearest `rug.toml`, stopping after the directory holding `.git` or `$HOME`
+(`config::find_config_file_in`).
+_Avoid_: cwd (the process cwd is only a fallback for config lookup).
+
+**Binary** — the terraform or tofu executable rug spawns (`Config::binary`).
+Resolved once: `TF_BINARY`, then `rug.toml`, then `tofu`, then `terraform` on
+PATH (`config::detect_binary`).
+
+### Execution
+
+**Task** — one command run in one module directory (`task::Task`). Has a
+globally unique, monotonic `id`, a `TaskStatus` (`Pending`, `Running`,
+`Cancelling`, `Success`, `Failed`, `Cancelled` — the last three are
+*terminal*), its captured `output_lines`, and any `-target=` addresses it was
+scoped to. Task rows are session history: they are never removed except by
+`x` (clear completed) or `R` (reset).
+_Avoid_: job, run, process (the OS process is the task's child).
+
+**Engine** — `engine::TaskEngine`: owns the task list, the plan cache, and the
+per-module run/queue bookkeeping. At most one task runs per module and at
+most one more is queued behind it; a new enqueue displaces and cancels the
+queued one. `parallelism` is a semaphore across all modules. Shared by the
+TUI (`drain_events`, non-blocking) and headless mode (`next_update`,
+blocking).
+
+**Runner** — `runner::spawn_task`: forks the binary in the module directory
+and streams stdout/stderr lines back as `TaskEvent`s. The only place a child
+process is created.
+
+**Cancel** — two escalation levels on a `CancelHandle`: the first request
+sends SIGINT and moves the task to `Cancelling`, so terraform can release its
+state lock; a second request sends SIGKILL. The engine never sends SIGKILL
+first.
+_Avoid_: kill (for the first level).
+
+**Resource counts** — the add/change/destroy/import/forget numbers parsed from
+a task's `Plan:` / `Apply complete!` / `Destroy complete!` / `No changes.`
+summary line (`task::ResourceCounts`). The last summary line seen wins.
+
+**Plan cache** — the per-module-path, in-session store of successful plans
+(`plan_cache::PlanCache`). A plan is registered when its task succeeds and
+`take`n by the next apply, which then runs `apply /dev/fd/N` instead of
+`-auto-approve`. Badged `P:{age}` in the UI. `R` clears it.
+
+**Plan handle** — `plan_cache::PlanHandle`: the nameless fd holding one plan's
+bytes (a Linux `memfd`, elsewhere an unlinked temp file). Clones share one
+descriptor; it closes when the last clone drops. Terminal task rows must not
+hold one.
+_Avoid_: plan file, plan path.
+
+**Lock** — a terraform state lock as `lock::LockInfo` (`id`, `who`), read from
+the `.lock.info` beside a local-backend state file or parsed from the
+`Lock Info:` block in task output. `U` force-unlocks after confirmation.
+
+**Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
+`exec`, `list`) and no TUI (`main::run_headless`). Same engine, output
+prefixed `[module]`, exit `1` if any task fails or nothing matches.
+
+### Screens and sessions
+
+**Screen** — one of two top-level views, `Select` or `Run` (`app::Screen`).
+The state explorer and fullscreen output take over the window but are not
+screens.
+
+**Select screen** — the full-window module picker (`ui::select`): filter with
+`/`, mark with `Space`, fold by depth with `[` / `]`. `Enter` or any action
+key enters Run for the current targets.
+
+**Session** — the set of modules the Run screen acts on, plus that screen's
+board and output view state (`app::RunSession`). Entering Run with exactly
+the same module set *resumes* the session; a different set starts a fresh one
+while old tasks keep running in the engine. `screen == Run` implies a session
+exists. The README says "run session"; in code it is just `session`.
+
+**Session module** — one entry in a session (`app::SessionModule`). `path` is
+the identity; `module_idx` is a cache into `App::modules` re-resolved after a
+refresh.
+
+**Board** — the Run screen's status list, one row per session module
+(`ui::run`). Actions apply to the whole session or to the *board subset*
+(`RunSession::selected`); the `Shift` variant targets only the highlighted
+row (`App::run_scope_indices`, `run_highlight_index`). The README calls it
+the status board.
+
+**Display task** — the task a board row shows for its module
+(`App::display_task_for`): the session's latest task for that path, else the
+newest non-terminal task in the engine, tagged `·prev`.
+
+**Output pane** — the display task's lines under the board, ANSI-styled,
+optionally wrapped (`w`), fullscreen on `Enter`. Layout is in *char* indices
+into the ANSI-stripped line (`ui::output_layout`).
+
+**Selection** — a drag over the output pane (`app::OutputSelection`). A press
+only arms a `PendingSel`; a drag materializes it; release copies (native
+clipboard plus OSC 52). A plain click never selects, it only clears.
+
+**Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
+`CancelTasks`, `ClearTasks`, `Reset`, `Quit`. Mutually exclusive by
+construction. Destructive commands (`ConfirmKind`: apply, destroy,
+init -upgrade, force-unlock) always pass through `Confirm`.
+
+### State explorer
+
+**State explorer** — the full-window browser of one module's terraform state
+(`app::StateExplorer`, content from `state::read_state`, loaded in the
+background). Rows are grouped by module prefix (`app::ExplorerRow`): a
+selectable *module header* above its indented member resources.
+
+**Target / targeted** — a `-target=` address, or an operation scoped by them.
+`Space` on a module header targets the whole module as one address; covered
+members are deduplicated (`state::is_covered_by`). A task shows `·T{n}`; a
+targeted cached plan shows `P:{age}·T{n}` and warns in the apply confirm.
+
+**Explorer op** — an operation launched from the explorer
+(`app::ExplorerOpKind`): `Taint` and `StateRm` run one address at a time
+through a `PendingOp` queue; `TargetedApply` and `TargetedDestroy` run as a
+single command carrying every `-target=` flag and never consume the cached
+plan. Results are shown as an `OpResult` until dismissed.
+
+## Architectural commitments
+
+Changing any of these is a redesign, not a refactor. If a change requires one,
+say so explicitly rather than drifting.
+
+- **Plans never touch disk.** Plan bytes live only in anonymous fds and reach
+  terraform via `/dev/fd/N`; there is no plan path to leak or clean up.
+- **One engine for both front ends.** Headless mode and the TUI drive the same
+  `TaskEngine`; behaviour differences live in how events are polled, not in
+  what runs.
+- **One running plus one queued task per module.** The engine, not the UI,
+  enforces it; a new enqueue displaces the queued task.
+- **Cancel is SIGINT first, SIGKILL only on escalation.** Unix-only by design;
+  there is no non-unix cancel path.
+- **Module identity is the path.** Indices into `App::modules` are caches that
+  get remapped after a refresh; nothing persists them.
+- **`App` is UI-agnostic.** `ui/` reads its `pub` fields and calls its
+  methods; the draw pass writes back only geometry (`ViewportHeights`,
+  `OutputLayout`). App tests need no terminal.
+- **Config lookup is bounded.** The `rug.toml` walk stops at the repo root or
+  `$HOME`, and a malformed file is an error, never a silent fall-through to an
+  ancestor.
+- **The terminal is always restored.** `run_tui` pops the keyboard-enhancement
+  flags before leaving the alternate screen and never prints while raw mode is
+  on.
