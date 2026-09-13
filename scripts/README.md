@@ -1,65 +1,71 @@
-# Release scripts
+# Release process
+
+`scripts/release.sh` is the whole process. It is shared verbatim with the
+sibling repo (rug / vix) apart from a two-line config block at the top; keep
+them identical and copy fixes across.
 
 ## Prerequisites (one-time setup)
 
 ```bash
-brew install zig
+brew install zig gh            # zig cc drives the Linux cross-builds; gh talks to GitHub
 cargo install cargo-zigbuild
-rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-brew install gh   # GitHub CLI — run `gh auth login` if not already authenticated
+rustup target add aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+gh auth login                  # if not already authenticated
 ```
 
-## Doing a release
+## Cutting a release
 
 ```bash
-# 1. Bump version in Cargo.toml (e.g. 0.1.0 → 0.2.0)
-# 2. Commit the bump:
-git add Cargo.toml Cargo.lock && git commit -m "chore: bump version to 0.2.0"
-# 3. Run the release script:
-bash scripts/release.sh
+scripts/release.sh 0.9.0
 ```
 
-That's it. The script will:
-- Build native macOS arm64 + cross-compiled Linux x86_64 and arm64 binaries
-- Package each as a `.tar.gz` in `dist/`
-- Create and push git tag `v{VERSION}`
-- Create a GitHub Release with auto-generated notes and upload all three archives
+From a clean checkout of the default branch that is not behind origin, the
+script:
 
-## Dry run (test builds without publishing)
+1. Refuses to run if the tag or GitHub release already exists.
+2. Bumps `version` in `Cargo.toml` and refreshes `Cargo.lock`.
+3. Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
+   (`--skip-checks` bypasses them).
+4. Builds darwin-arm64 natively and both Linux targets with `cargo zigbuild`,
+   packaging each as `dist/<name>-v0.9.0-<os>-<arch>.tar.gz`.
+5. Only then commits the bump (`chore: bump version to 0.9.0`), creates the
+   annotated tag `v0.9.0`, pushes branch + tag, and creates the GitHub
+   release with `--generate-notes` and the three archives attached.
+6. Verifies the release has all three assets.
+
+If anything fails before step 5 the version bump is reverted and nothing has
+been pushed. Release notes come from commit messages, so write them for a
+reader of the changelog.
+
+## Dry run
 
 ```bash
-bash scripts/release.sh --dry-run
+scripts/release.sh --dry-run          # checks + builds at the current version
+scripts/release.sh --dry-run 0.9.0    # same, exercising the bump; reverted on exit
 ```
-
-Runs all three builds and creates the archives in `dist/`, but skips tagging,
-pushing, and creating the GitHub Release.
 
 ## Re-publishing assets for an existing tag
 
-If a release was published without its binary assets (e.g. the upload step
-failed or was skipped), use `--assets-only` to rebuild and re-attach the
-archives without creating a new tag or release:
+If a release exists but its archives are wrong or missing:
 
 ```bash
-bash scripts/release.sh --assets-only v0.8.0
+scripts/release.sh --assets-only v0.9.0
 ```
 
-This rebuilds the three archives for the given tag and uploads them to the
-*existing* GitHub Release for that tag with `gh release upload --clobber`. It
-does not touch git (no tag, no push) and does not create a release — the tag
-and release must already exist. Combine with `--dry-run` (in either order) to
-just rebuild the archives into `dist/` without uploading:
-
-```bash
-bash scripts/release.sh --assets-only v0.8.0 --dry-run
-```
+Rebuilds the three archives and uploads them with `--clobber`. Does not touch
+git. Combine with `--dry-run` to only rebuild into `dist/`.
 
 ## Artifact naming
 
+Archive names are load-bearing: `install.sh` reconstructs
+`<name>-<tag>-<os>-<arch>.tar.gz` to build its download URL. Never rename
+release assets by hand.
+
 | File | Target |
 |------|--------|
-| `rug-vX.Y.Z-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
-| `rug-vX.Y.Z-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
-| `rug-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
+| `<name>-vX.Y.Z-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
+| `<name>-vX.Y.Z-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
+| `<name>-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
 
-Each archive contains a single `rug` binary.
+Each archive contains the single binary. No native darwin-x86_64 build is
+shipped; Intel Macs use Rosetta 2.

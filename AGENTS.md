@@ -9,33 +9,37 @@ headless CLI. Default branch is **master** (not main).
 
 ## Release process
 
-Full mechanics live in `scripts/README.md`; `scripts/release.sh` drives
-everything. The short version:
+`scripts/release.sh X.Y.Z` is the whole process; full mechanics are in
+`scripts/README.md`. Never release by hand. From a clean, up-to-date
+`master` checkout it bumps `Cargo.toml`/`Cargo.lock`, runs
+fmt/clippy/test, builds darwin-arm64 natively and both Linux targets via
+`cargo zigbuild`, packages `dist/*.tar.gz`, and only then commits the bump
+(`chore: bump version to X.Y.Z`), creates the annotated tag `vX.Y.Z`, pushes
+branch + tag, and creates the GitHub release with `--generate-notes` and the
+three archives attached. Release notes are generated from commit messages,
+so write them for a changelog reader.
 
-1. Bump `version` in `Cargo.toml`, let `Cargo.lock` follow (a `cargo build`
-   or `cargo update -p rug` updates it), commit both
-   (`chore: bump version to X.Y.Z`), push `master`.
-2. `bash scripts/release.sh` — parses the version from `Cargo.toml`, refuses
-   to run off `master` or with a dirty tree, builds darwin-arm64 natively and
-   both Linux targets via `cargo zigbuild`, packages `dist/*.tar.gz`, tags
-   `v<version>`, pushes the tag, creates the GitHub release with
-   `--generate-notes` and the three archives.
-   - `--dry-run`: build + package only.
-   - `--assets-only v<X.Y.Z>`: rebuild and re-upload archives to an existing
-     release (recovery path for wrong/missing assets).
+- `--dry-run [X.Y.Z]`: checks + build + package only; a bump is reverted on
+  exit.
+- `--assets-only vX.Y.Z`: rebuild and re-upload archives to an existing
+  release (recovery path for wrong/missing assets).
+- `--skip-checks`: bypass fmt/clippy/test.
 
-Do not release by hand or rename artifacts: `install.sh` reconstructs
+Archive names are load-bearing: `install.sh` reconstructs
 `rug-<tag>-<os>-<arch>.tar.gz` (`darwin-arm64`, `linux-x86_64`,
-`linux-arm64`) to build its download URL, so the naming is load-bearing.
+`linux-arm64`) to build its download URL. `scripts/release.sh` and
+`install.sh` are shared verbatim with the `vix` repo apart from the
+config block at the top of each; copy fixes across rather than letting them
+drift.
 
 ### Toolchain (host: darwin-arm64)
 
 - `zig` (homebrew) + `cargo-zigbuild` do the Linux cross-builds; requires
-  rustup targets `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
-  No cross/Docker on this machine.
-- `cargo-zigbuild` lives in `~/.cargo/bin`; non-interactive shells may need
-  `export PATH="$HOME/.cargo/bin:$PATH"` before running the script.
-- Git identity: global config is unset on this machine — if committing fails
-  with "Author identity unknown", set repo-local
-  `git config user.name "Ian Hall"` / `git config user.email
-  terrabytian@gmail.com`.
+  rustup targets `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`. No cross/Docker on this machine — do not
+  reintroduce them.
+- `cargo-zigbuild` lives in `~/.cargo/bin`, which non-interactive shells may
+  not have on PATH; the script exports it itself.
+- Git identity is repo-local on this machine (global is unset); a fresh
+  clone needs `git config user.name "Ian Hall"` / `git config user.email
+  terrabytian@gmail.com` before committing.
