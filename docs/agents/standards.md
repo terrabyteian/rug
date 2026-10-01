@@ -28,9 +28,9 @@ test — 14 files, ~150 `#[test]` plus 9 `#[tokio::test]`, no `tests/`
 directory. Don't add a `tests/` file for something that could be a `mod tests`.
 
 **Seams are pure functions with the environment passed in.** `config.rs`
-splits `find_config_file` / `detect_binary` into a thin wrapper plus a
-"testable core" (`find_config_file_in`, `detect_binary_impl`,
-`config.rs:76-84`, `123-125`) that takes `$HOME`, the env override, or a PATH
+splits `find_config_file` / `Config::load` into a thin wrapper plus a
+"testable core" (`find_config_file_in`, `Config::load_with`,
+`resolve_binary`) that takes `$HOME`, the env override, or a PATH
 predicate as a parameter. Tests never set env vars or `chdir`; the only
 `current_dir()` in the tree is the config fallback (`config.rs:44`).
 Filesystem tests build a `tempfile::tempdir()` (25 sites) and pass it in.

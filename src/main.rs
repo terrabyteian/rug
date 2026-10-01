@@ -115,7 +115,9 @@ async fn main() -> Result<()> {
     let root = cli.dir.canonicalize().unwrap_or(cli.dir.clone());
 
     let mut config = Config::load(&root).context("loading config")?;
-    config.show_library_modules = cli.show_library;
+    // The flag can only turn library listing on; it must not clobber
+    // `show_library_modules = true` from rug.toml.
+    config.show_library_modules |= cli.show_library;
 
     let all_modules = discovery::discover(&root, &config).context("discovering modules")?;
 

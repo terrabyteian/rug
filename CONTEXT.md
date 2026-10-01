@@ -43,7 +43,7 @@ _Avoid_: cwd (the process cwd is only a fallback for config lookup).
 
 **Binary** — the terraform or tofu executable rug spawns (`Config::binary`).
 Resolved once: `TF_BINARY`, then `rug.toml`, then `tofu`, then `terraform` on
-PATH (`config::detect_binary`).
+PATH (`config::resolve_binary`).
 
 ### Execution
 

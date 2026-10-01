@@ -21,7 +21,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            binary: String::new(), // populated by detect_binary()
+            binary: String::new(), // populated by resolve_binary()
             parallelism: 4,
             ignore_dirs: vec![
                 ".terraform".into(),
@@ -40,6 +40,13 @@ impl Config {
     /// the nearest one at or above the current directory, then to defaults; detect
     /// the binary if the file didn't set one.
     pub fn load(dir: &Path) -> Result<Self> {
+        let env_override = std::env::var("TF_BINARY").ok();
+        Self::load_with(dir, env_override.as_deref())
+    }
+
+    /// Testable core of `load`: takes the `TF_BINARY` override as a parameter
+    /// so tests never depend on the real environment.
+    fn load_with(dir: &Path, env_override: Option<&str>) -> Result<Self> {
         let found = find_config_file(dir).or_else(|| {
             std::env::current_dir()
                 .ok()
@@ -52,9 +59,7 @@ impl Config {
         };
         cfg.source = found;
 
-        if cfg.binary.is_empty() {
-            cfg.binary = detect_binary()?;
-        }
+        cfg.binary = resolve_binary(env_override, &cfg.binary, binary_on_path)?;
         Ok(cfg)
     }
 
@@ -63,7 +68,12 @@ impl Config {
     /// otherwise a typo would silently hand the run to an ancestor's config.
     fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
-        toml::from_str(&content).with_context(|| path.display().to_string())
+        let cfg: Self = toml::from_str(&content).with_context(|| path.display().to_string())?;
+        // Zero permits would park every task on the semaphore forever.
+        if cfg.parallelism == 0 {
+            bail!("{}: parallelism must be at least 1", path.display());
+        }
+        Ok(cfg)
     }
 }
 
@@ -107,29 +117,26 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Detect which terraform binary to use.
+/// Resolve which terraform binary to use.
 ///
 /// Priority:
 /// 1. `TF_BINARY` env var
-/// 2. `rug.toml` `binary` field (already applied by caller)
+/// 2. `rug.toml` `binary` field
 /// 3. `tofu` if on PATH
 /// 4. `terraform` if on PATH
 /// 5. Error
-pub fn detect_binary() -> Result<String> {
-    let env_override = std::env::var("TF_BINARY").ok();
-    detect_binary_impl(env_override.as_deref(), binary_on_path)
-}
-
-/// Testable core of binary detection: takes the env override and a PATH
-/// predicate as parameters so tests never need to mutate real env vars or
-/// touch the real PATH.
-fn detect_binary_impl(
+///
+/// Takes the env override, the configured value, and a PATH predicate as
+/// parameters so tests never need to mutate real env vars or touch the real
+/// PATH. An empty override or configured value counts as unset.
+fn resolve_binary(
     env_override: Option<&str>,
+    configured: &str,
     on_path: impl Fn(&str) -> bool,
 ) -> Result<String> {
-    if let Some(bin) = env_override {
-        if !bin.is_empty() {
-            return Ok(bin.to_string());
+    for explicit in [env_override.unwrap_or(""), configured] {
+        if !explicit.is_empty() {
+            return Ok(explicit.to_string());
         }
     }
 
@@ -175,25 +182,31 @@ mod tests {
 
     #[test]
     fn env_override_wins() {
-        let result = detect_binary_impl(Some("custom-tf"), |_| true);
+        let result = resolve_binary(Some("custom-tf"), "from-file", |_| true);
         assert_eq!(result.unwrap(), "custom-tf");
     }
 
     #[test]
     fn empty_env_override_ignored() {
-        let result = detect_binary_impl(Some(""), |bin| bin == "terraform");
+        let result = resolve_binary(Some(""), "", |bin| bin == "terraform");
         assert_eq!(result.unwrap(), "terraform");
     }
 
     #[test]
+    fn configured_binary_beats_path_detection() {
+        let result = resolve_binary(None, "from-file", |_| true);
+        assert_eq!(result.unwrap(), "from-file");
+    }
+
+    #[test]
     fn tofu_preferred_over_terraform() {
-        let result = detect_binary_impl(None, |_| true);
+        let result = resolve_binary(None, "", |_| true);
         assert_eq!(result.unwrap(), "tofu");
     }
 
     #[test]
     fn nothing_found_errors() {
-        let result = detect_binary_impl(None, |_| false);
+        let result = resolve_binary(None, "", |_| false);
         assert!(result.is_err());
     }
 
@@ -310,9 +323,25 @@ mod tests {
         let cfg_path = write_config(tmp.path());
         std::fs::write(&cfg_path, "binary = \"from-dir\"\n").unwrap();
 
-        let cfg = Config::load(tmp.path()).unwrap();
+        let cfg = Config::load_with(tmp.path(), None).unwrap();
         assert_eq!(cfg.binary, "from-dir");
+        assert_eq!(cfg.source, Some(cfg_path.clone()));
+
+        // TF_BINARY outranks the file's `binary`, as the README documents.
+        let cfg = Config::load_with(tmp.path(), Some("from-env")).unwrap();
+        assert_eq!(cfg.binary, "from-env");
         assert_eq!(cfg.source, Some(cfg_path));
+    }
+
+    /// `parallelism = 0` would park every task on a zero-permit semaphore.
+    #[test]
+    fn zero_parallelism_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("rug.toml"), "parallelism = 0\n").unwrap();
+
+        let err = Config::load_with(tmp.path(), Some("tf")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parallelism"), "error should say why: {msg}");
     }
 
     #[test]
@@ -320,7 +349,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("rug.toml"), "parallelism = \"four\"\n").unwrap();
 
-        let err = Config::load(tmp.path()).unwrap_err();
+        let err = Config::load_with(tmp.path(), Some("tf")).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("rug.toml"),

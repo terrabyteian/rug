@@ -161,13 +161,14 @@ All fields are optional:
 # Overridden by TF_BINARY env var; auto-detected if omitted.
 binary = "tofu"
 
-# Maximum number of concurrent terraform processes (default: 4).
+# Maximum number of concurrent terraform processes (default: 4, minimum: 1).
 parallelism = 4
 
 # Directories to skip during module discovery.
 ignore_dirs = [".terraform", ".git", "node_modules", ".terragrunt-cache"]
 
-# Show library modules (no backend/lock signals) in the TUI (default: false).
+# Also list library modules (no backend/lock signals) in `rug list`,
+# like --show-library (default: false).
 show_library_modules = false
 ```
 
