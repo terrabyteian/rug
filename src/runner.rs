@@ -1,6 +1,6 @@
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -102,19 +102,8 @@ pub fn spawn_task(
         let tx_out = tx.clone();
         let tx_err = tx.clone();
 
-        let out_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = tx_out.send(TaskEvent::Line { task_id, line });
-            }
-        });
-
-        let err_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = tx_err.send(TaskEvent::Line { task_id, line });
-            }
-        });
+        let out_task = tokio::spawn(forward_lines(stdout, task_id, tx_out));
+        let err_task = tokio::spawn(forward_lines(stderr, task_id, tx_err));
 
         let success = tokio::select! {
             // Natural completion.
@@ -160,4 +149,49 @@ pub fn spawn_task(
     });
 
     CancelHandle::new(sigint_tx, sigkill_tx)
+}
+
+/// Stream `pipe` to `tx` one line at a time until EOF.
+///
+/// Lines are decoded lossily rather than with `AsyncBufReadExt::lines`: that
+/// errors on the first invalid UTF-8 byte, which would end the loop and drop
+/// the pipe's read end — and a child (a provider, a `local-exec` script)
+/// that keeps writing to a closed pipe gets SIGPIPE mid-apply.
+async fn forward_lines(pipe: impl AsyncRead + Unpin, task_id: usize, tx: TaskEventSender) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        let _ = tx.send(TaskEvent::Line { task_id, line });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Invalid UTF-8 is replaced, not fatal: the lines after it still arrive.
+    #[tokio::test]
+    async fn forward_lines_survives_invalid_utf8() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward_lines(&b"ok\xff\r\nafter\nno newline"[..], 7, tx).await;
+
+        let mut lines = Vec::new();
+        while let Some(TaskEvent::Line { task_id, line }) = rx.recv().await {
+            assert_eq!(task_id, 7);
+            lines.push(line);
+        }
+        assert_eq!(lines, vec!["ok\u{fffd}", "after", "no newline"]);
+    }
 }
