@@ -266,7 +266,11 @@ fn expand_resource(r: TfResource) -> Vec<StateResource> {
         .map(|inst| {
             let suffix = match inst.get("index_key") {
                 Some(serde_json::Value::Number(n)) => format!("[{}]", n),
-                Some(serde_json::Value::String(s)) => format!("[\"{}\"]", s),
+                // Quoted the way `terraform state list` prints it, so a key
+                // holding `"` or `\` still round-trips through `-target=`.
+                Some(serde_json::Value::String(s)) => {
+                    format!("[\"{}\"]", s.replace('\\', "\\\\").replace('"', "\\\""))
+                }
                 Some(v) if !v.is_null() => format!("[{}]", v),
                 _ => String::new(),
             };
@@ -401,6 +405,19 @@ mod tests {
         };
         let addrs: Vec<String> = expand_resource(r).into_iter().map(|s| s.address).collect();
         assert_eq!(addrs, vec!["null_resource.zone[\"us-east-1\"]"]);
+    }
+
+    #[test]
+    fn string_key_quotes_and_backslashes_are_escaped() {
+        let r = TfResource {
+            mode: "managed".to_string(),
+            resource_type: "null_resource".to_string(),
+            name: "zone".to_string(),
+            module: None,
+            instances: vec![json!({"index_key": "a\"b\\c"})],
+        };
+        let addrs: Vec<String> = expand_resource(r).into_iter().map(|s| s.address).collect();
+        assert_eq!(addrs, vec![r#"null_resource.zone["a\"b\\c"]"#]);
     }
 
     #[test]
