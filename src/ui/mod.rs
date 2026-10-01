@@ -36,6 +36,18 @@ use crate::app::{
 
 /// Run the full TUI event loop until the user quits.
 pub fn run_tui(app: &mut App) -> Result<()> {
+    // A panic unwinds past the restore below; without this hook it would
+    // leave the shell in raw mode on the alternate screen with mouse capture
+    // on, and the panic message would be invisible.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        default_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;

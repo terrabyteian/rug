@@ -662,7 +662,12 @@ impl App {
         let current = self.selected_module;
         let lo = anchor.min(current);
         let hi = (anchor.max(current)).min(visible.len().saturating_sub(1));
-        for &real_idx in &visible[lo..=hi] {
+        // The anchor outlives filter/depth changes, so the range can fall
+        // outside what is visible now (or the list can be empty).
+        let Some(range) = visible.get(lo..=hi) else {
+            return;
+        };
+        for &real_idx in range {
             if !self.multi_select.contains(&real_idx) {
                 self.multi_select.push(real_idx);
             }
@@ -2412,6 +2417,20 @@ mod tests {
         assert_eq!(app.session.as_ref().unwrap().cursor, 0);
         assert!(app.session.as_ref().unwrap().selected.is_empty());
         assert_eq!(app.session.as_ref().unwrap().modules.len(), 3);
+    }
+
+    /// The range-select anchor outlives filter changes: with a filter that
+    /// matches nothing, Ctrl+Space must be a no-op, not an out-of-range slice.
+    #[test]
+    fn range_select_with_stale_anchor_and_empty_filter_is_noop() {
+        let mut app = multi_module_app(3);
+        app.selected_module = 2;
+        app.toggle_multi_select(); // anchor = 2
+        app.filter = "matches-nothing".to_string();
+        app.selected_module = 0;
+
+        app.range_select();
+        assert_eq!(app.multi_select, vec![2]);
     }
 
     #[test]
