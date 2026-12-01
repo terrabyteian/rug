@@ -97,8 +97,12 @@ covers — nothing sneaks in.
   release), `y`/`Y` re-copy; OSC 52 means copying works over SSH and inside
   tmux or zellij. See [key bindings](#tui-key-bindings).
 - **Output wrap** — `w` toggles character wrap in the output pane.
+- **What counts as a module** — any directory holding `*.tf`, `*.tf.json`,
+  `*.tofu` or `*.tofu.json` files. It is a root module (runnable) when it has a
+  lock file, local state, or a `backend` or `cloud` block; otherwise it is a
+  library module.
 - **Library modules** — `--show-library` also lists modules with no
-  backend/state signals.
+  backend/cloud/state signals.
 - **One config, any depth** — a single `rug.toml` at the repo root applies no
   matter where you run from. See [Configuration](#configuration).
 - **Arbitrary subcommands** — `rug exec validate --all` runs anything the
@@ -167,7 +171,7 @@ parallelism = 4
 # Directories to skip during module discovery.
 ignore_dirs = [".terraform", ".git", "node_modules", ".terragrunt-cache"]
 
-# Also list library modules (no backend/lock signals) in `rug list`,
+# Also list library modules (no backend/cloud/lock signals) in `rug list`,
 # like --show-library (default: false).
 show_library_modules = false
 ```

@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 /// Classification of a terraform module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleKind {
-    /// Has backend/state signals — deployable. Shown by default.
+    /// Has backend/cloud/state signals — deployable. Shown by default.
     Root,
-    /// Only has `.tf` files but no backend/state signals — reusable library.
+    /// Has configuration files but no backend/cloud/state signals — reusable library.
     Library,
 }
 

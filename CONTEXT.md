@@ -19,17 +19,19 @@ listed is current.
 
 ### Modules and discovery
 
-**Module** — a directory containing `.tf` files (`module::Module`). Identified
-by its absolute `path`; shown by its `display_name`, the path relative to the
-root. Every task, session entry, plan-cache entry, and lock lookup keys on the
+**Module** — a directory directly containing configuration files: `*.tf`,
+`*.tf.json`, `*.tofu` or `*.tofu.json`, whichever binary is configured
+(`module::Module`). Identified by its absolute `path`; shown by its
+`display_name`, the path relative to the root. Every task, session entry, plan-cache entry, and lock lookup keys on the
 path, never on a list index.
 _Avoid_: stack, project, workspace (terraform's own, unrelated term).
 
 **Root module / library module** — the two `ModuleKind`s. A directory is
 *root* when it has `.terraform.lock.hcl`, `terraform.tfstate`,
-`terraform.tfstate.d`, or a `backend` block; otherwise *library*
-(`discovery::classify_dir`). Only root modules run; library modules are
-listed only under `--show-library` / `show_library_modules`.
+`terraform.tfstate.d`, or a `backend` or `cloud` block (HCL or JSON syntax);
+otherwise *library* (`discovery::classify_dir`). Only root modules run;
+library modules are listed only under `--show-library` /
+`show_library_modules`.
 
 **Discovery** — the `WalkDir` pass from the root that classifies every
 directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r`
