@@ -22,8 +22,8 @@ listed is current.
 **Module** — a directory directly containing configuration files: `*.tf`,
 `*.tf.json`, `*.tofu` or `*.tofu.json`, whichever binary is configured
 (`module::Module`). Identified by its absolute `path`; shown by its
-`display_name`, the path relative to the root. Every task, session entry, plan-cache entry, and lock lookup keys on the
-path, never on a list index.
+`display_name`, the path relative to the root. Every task, session entry,
+plan-cache entry, and lock lookup keys on the path, never on a list index.
 _Avoid_: stack, project, workspace (terraform's own, unrelated term).
 
 **Root module / library module** — the two `ModuleKind`s. A directory is
