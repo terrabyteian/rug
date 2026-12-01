@@ -4,8 +4,8 @@ A terraform/tofu multiplexer: discovers the root modules under a directory
 tree and runs one command across many of them in parallel, as a ratatui TUI or
 a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
 (clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
-`runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/ui/` (screens and
-overlays).
+`runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/signals.rs`
+(termination signals), `src/ui/` (screens and overlays).
 
 This file holds the project's vocabulary and its hard constraints. Decisions
 with a rationale worth preserving live in `docs/adr/`. What shipped when lives
@@ -65,14 +65,30 @@ TUI (`drain_events`, non-blocking) and headless mode (`next_update`,
 blocking).
 
 **Runner** — `runner::spawn_task`: forks the binary in the module directory
-and streams stdout/stderr lines back as `TaskEvent`s. The only place a child
-process is created.
+and streams stdout/stderr lines back as `TaskEvent`s. The only place a task's
+child process is created. The child leads a session of its own, with
+`/dev/null` for stdin and `TF_INPUT=0`: it never shares rug's terminal.
 
 **Cancel** — two escalation levels on a `CancelHandle`: the first request
-sends SIGINT and moves the task to `Cancelling`, so terraform can release its
-state lock; a second request sends SIGKILL. The engine never sends SIGKILL
+sends one SIGINT to the child's process group (what a terminal Ctrl-C does)
+and moves the task to `Cancelling`, so terraform can release its state lock;
+a second request sends SIGKILL to the group. The engine never sends SIGKILL
 first.
 _Avoid_: kill (for the first level).
+
+**Shutdown** — cancel applied to the whole engine, and the only way rug
+leaves while tasks are active: `TaskEngine::shutdown` gives every active task
+the first cancel level and refuses new tasks from then on;
+`force_shutdown` gives the second level to whatever is still `Cancelling`.
+The front ends only choose the trigger — a confirmed quit or a signal — and
+keep draining until nothing is active. The TUI puts a deadline on a
+shutdown that began with a signal (`App::shutdown_tick`); headless leaves
+escalation to whoever sent the signal.
+_Avoid_: force quit (rug no longer exits past its children).
+
+**Signal** — SIGINT, SIGTERM or SIGHUP as `signals::Signal`. Each starts a
+shutdown; a second one escalates it. A run a signal stopped exits
+`128 + number`.
 
 **Resource counts** — the add/change/destroy/import/forget numbers parsed from
 a task's `Plan:` / `Apply complete!` / `Destroy complete!` / `No changes.`
@@ -95,7 +111,8 @@ the `.lock.info` beside a local-backend state file or parsed from the
 
 **Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
 `exec`, `list`) and no TUI (`main::run_headless`). Same engine, output
-prefixed `[module]`, exit `1` if any task fails or nothing matches.
+prefixed `[module]`, exit `1` if any task fails or nothing matches, and
+`128 + signal` if a signal stopped the run.
 
 ### Screens and sessions
 
@@ -138,7 +155,10 @@ clipboard plus OSC 52). A plain click never selects, it only clears.
 **Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
 `CancelTasks`, `ClearTasks`, `Reset`, `Quit`. Mutually exclusive by
 construction. Destructive commands (`ConfirmKind`: apply, destroy,
-init -upgrade, force-unlock) always pass through `Confirm`.
+init -upgrade, force-unlock) always pass through `Confirm`. `Quit` is the one
+modal that can sit over fullscreen output and the state explorer, and it has
+two stages (`App::quit_step`): a confirmation, then — once a shutdown has
+begun — the list of tasks rug is waiting on.
 
 ### State explorer
 
@@ -177,7 +197,13 @@ say so explicitly rather than drifting.
 - **One running plus one queued task per module.** The engine, not the UI,
   enforces it; a new enqueue displaces the queued task.
 - **Cancel is SIGINT first, SIGKILL only on escalation.** Unix-only by design;
-  there is no non-unix cancel path.
+  there is no non-unix cancel path. This holds for every way out: quitting
+  and SIGINT/SIGTERM/SIGHUP go through the engine's shutdown, and rug does
+  not exit while a task is active unless a deadline it set has passed.
+- **Children never share rug's terminal.** A task's child runs in its own
+  session with no stdin, so it can neither prompt nor receive a tty-generated
+  signal. rug is the only sender, which is what makes "exactly one SIGINT"
+  true: terraform treats a second interrupt as an ungraceful stop.
 - **Module identity is the path.** Indices into `App::modules` are caches that
   get remapped after a refresh; nothing persists them.
 - **`App` is UI-agnostic.** `ui/` reads its `pub` fields and calls its
@@ -188,4 +214,7 @@ say so explicitly rather than drifting.
   ancestor.
 - **The terminal is always restored.** `run_tui` pops the keyboard-enhancement
   flags before leaving the alternate screen and never prints while raw mode is
-  on.
+  on. Termination signals are handled, not fatal, so this covers a `kill` and
+  a hangup too. The event loop never blocks on the terminal itself: input is
+  read on its own thread (`ui::input`), because crossterm's reader spins
+  forever on a hung-up tty.
