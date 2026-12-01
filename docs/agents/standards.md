@@ -8,8 +8,15 @@ Code is cited by symbol, not line number, so the citations survive edits.
 
 ## Gates
 
-Nothing lands red. There is no CI; the gate is `scripts/release.sh`, which
-runs these before it will build anything (its "Checks" step):
+Nothing lands red. `.github/workflows/ci.yml` runs these three commands on
+every push to `master` and every pull request (docs-only changes are
+skipped), on `ubuntu-latest` with the stable toolchain. It is the only job; it
+does no release work. It is Linux-only on purpose, to stay inside the free
+Actions tier even if the repo goes private — don't add macOS or larger
+runners. CI is what executes the `target_os = "linux"` code (the `memfd` plan
+cache) under test; macOS is covered by `scripts/release.sh`, which runs the
+same three on the maintainer's Mac before it will build anything (its
+"Checks" step), so a release is gated even if CI is red or unavailable:
 
 ```
 cargo fmt --all -- --check
