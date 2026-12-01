@@ -40,6 +40,22 @@ If anything fails before step 5 the version bump is reverted and nothing has
 been pushed. Release notes come from commit messages, so write them for a
 reader of the changelog.
 
+## Releasing from CI
+
+`.github/workflows/release.yml` runs this same script on a GitHub macOS
+runner, so a release does not need the maintainer's machine. It is started by
+hand and takes the version as input:
+
+```bash
+gh workflow run release.yml -f version=0.9.0                  # the real thing
+gh workflow run release.yml -f version=0.9.0 -f dry_run=true  # checks + builds only
+```
+
+It must be run from the default branch. The bump commit and tag are pushed as
+`github-actions[bot]`. The workflow adds nothing to the process: it installs
+the prerequisites above and calls `scripts/release.sh`. If a run fails after
+the tag was pushed, recover locally with `--assets-only` as described below.
+
 ## Dry run
 
 ```bash

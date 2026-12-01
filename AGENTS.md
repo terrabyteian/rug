@@ -17,7 +17,9 @@ headless CLI. Default branch is **master** (not main).
 ## Release process
 
 `scripts/release.sh X.Y.Z` is the whole process; full mechanics are in
-`scripts/README.md`. Never release by hand. From a clean, up-to-date
+`scripts/README.md`. Never release by hand. The `Release` workflow
+(`gh workflow run release.yml -f version=X.Y.Z`) runs the same script on a
+GitHub macOS runner; prefer it, and use a local run as the fallback. From a clean, up-to-date
 `master` checkout it bumps `Cargo.toml`/`Cargo.lock`, runs
 fmt/clippy/test, builds darwin-arm64 natively and both Linux targets via
 `cargo zigbuild`, packages `dist/*.tar.gz` plus `dist/SHA256SUMS`, and only
