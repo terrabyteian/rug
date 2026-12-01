@@ -168,8 +168,23 @@ fn resolve_path(root: &serde_json::Value, raw: &[serde_json::Value]) -> Option<V
                 location.push(segment);
                 break;
             }
-            node = dynamic_inner(node)?;
-            location.push("value".to_string());
+            match dynamic_inner(node) {
+                Some(inner) => {
+                    node = inner;
+                    location.push("value".to_string());
+                }
+                // A key into a list or a position into an object is a shape
+                // we don't understand, so hide the container. A key or
+                // position that is merely absent has no value to leak.
+                None => {
+                    let mismatch = matches!(
+                        (&step, node),
+                        (PathStep::Key(_), serde_json::Value::Array(_))
+                            | (PathStep::Index(_), serde_json::Value::Object(_))
+                    );
+                    return mismatch.then_some(location);
+                }
+            }
         }
     }
     Some(location)
@@ -696,6 +711,17 @@ mod tests {
         let (masked, hidden) = mask_sensitive(&attrs, &paths);
         assert_eq!(masked, json!({"result": P, "length": 16, "bcrypt_hash": P}));
         assert_eq!(hidden, 2);
+    }
+
+    /// A step whose kind doesn't fit the container (a key into a list) hides
+    /// the whole container rather than leaving its contents visible.
+    #[test]
+    fn mask_shape_mismatch_hides_container() {
+        let attrs = json!({"users": [{"password": "hunter2"}], "plain": "visible"});
+        let paths = json!([[attr("users"), attr("password")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked, json!({"users": P, "plain": "visible"}));
+        assert_eq!(hidden, 1);
     }
 
     /// A map key (`triggers["password"]`) is masked without hiding the map.
