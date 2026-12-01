@@ -111,8 +111,10 @@ the `.lock.info` beside a local-backend state file or parsed from the
 
 **Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
 `exec`, `list`) and no TUI (`main::run_headless`). Same engine, output
-prefixed `[module]`, exit `1` if any task fails or nothing matches, and
-`128 + signal` if a signal stopped the run.
+prefixed `[module]` on stdout with ANSI stripped unless stdout is a terminal
+and `NO_COLOR` is unset, a per-module summary on stderr once every task has
+finished (`main::summary_lines`), exit `1` if any task fails or nothing
+matches, and `128 + signal` if a signal stopped the run.
 
 ### Screens and sessions
 

@@ -158,6 +158,30 @@ rug --dir infra/ exec validate --all
 rug --dir infra/ list
 ```
 
+**Output:** stdout carries only the `[module] …` lines of terraform's own
+output, so it is safe to pipe or parse. rug's own messages go to stderr: when
+every task has finished it prints a summary, one row per module in the order
+they were listed — status, duration and, for `plan`, `apply` and `destroy`,
+the resource counts — and a one-line total:
+
+```
+rug: summary
+  platform/dns                 success  0.2s  +1 ~0 -0
+  platform/networking          success  0.2s  +1 ~0 -0
+  platform/networking/subnets  failed   0.1s
+rug: 3 modules: 2 succeeded, 1 failed in 0.3s, +2 ~0 -0
+```
+
+A run of a single module gets that total as one line
+(`rug: platform/dns: success in 0.2s, +1 ~0 -0`). The summary is also printed
+when a signal stops the run, and `rug list` prints none.
+
+**Colour:** terraform and tofu colour their output even when it is piped. rug
+removes those escape codes unless stdout is a terminal, so
+`rug plan --all > plan.log` and `| grep` get plain text. Set `NO_COLOR` to any
+non-empty value to strip them on a terminal too. The summary on stderr follows
+the same rule for stderr. The TUI always shows colour.
+
 **Exit codes:**
 
 | Code | Meaning |

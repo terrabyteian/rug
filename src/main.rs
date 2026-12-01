@@ -14,12 +14,15 @@ mod util;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use app::App;
 use config::Config;
+use task::{ResourceCounts, Task, TaskStatus};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -219,6 +222,185 @@ fn warn(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
+/// Whether rug may let ANSI colour through: only to a terminal, and never
+/// when `NO_COLOR` is set to a non-empty value (<https://no-color.org>; an
+/// empty value does not count). Takes both as parameters so tests need not
+/// touch the process environment.
+///
+/// Headless asks it twice, because the two streams differ: stdout carries the
+/// child's colour, stderr carries rug's own summary.
+fn color_enabled(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// One line of the per-module stream: `[module] line`, with the child's ANSI
+/// escapes removed unless `color` is set.
+///
+/// Stripping here, rather than passing `-no-color` to the binary, is what
+/// makes it work for every subcommand: `-no-color` is accepted by `plan`,
+/// `apply`, `init` and `validate`, but `workspace list`, `state list` and
+/// `fmt -check` reject it as an unknown flag, and `rug exec` runs whatever it
+/// is given (the reason prompting is switched off with `TF_INPUT`, not
+/// `-input=false`). It also catches the colour in terraform's error
+/// diagnostics, which a flag the subcommand rejected would never reach. The
+/// task keeps the raw line, so the TUI and the count/lock parsers — which
+/// already strip — are untouched.
+fn stream_line(module_name: &str, line: &str, color: bool) -> String {
+    if color {
+        format!("[{module_name}] {line}")
+    } else {
+        format!("[{module_name}] {}", util::strip_ansi(line))
+    }
+}
+
+/// A task's wall time as `0.4s`, `12s`, `1m05s` or `1h02m`; `-` if it never
+/// started (cancelled while queued).
+fn format_duration(d: Option<Duration>) -> String {
+    let Some(d) = d else { return "-".to_string() };
+    let secs = d.as_secs();
+    match secs {
+        0..=9 => format!("{:.1}s", d.as_secs_f64()),
+        10..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// `+add ~change -destroy`, then any import/forget as `, N import`. A plan
+/// with nothing to do reads `no changes`. Empty when the command produced no
+/// summary line (init, validate, a task that failed before reaching it).
+fn format_counts(counts: Option<&ResourceCounts>) -> String {
+    let Some(c) = counts.filter(|c| c.has_summary) else {
+        return String::new();
+    };
+    if c.no_changes {
+        return "no changes".to_string();
+    }
+    let mut out = format!("+{} ~{} -{}", c.add, c.change, c.destroy);
+    if c.import > 0 {
+        out.push_str(&format!(", {} import", c.import));
+    }
+    if c.forget > 0 {
+        out.push_str(&format!(", {} forget", c.forget));
+    }
+    out
+}
+
+/// The status as a lowercase word, wrapped in a colour when `color` is set.
+/// `pad` is applied before the escapes go on, so columns line up either way.
+fn status_cell(status: &TaskStatus, pad: usize, color: bool) -> String {
+    let (word, code) = match status {
+        TaskStatus::Success => ("success", "32"),
+        TaskStatus::Failed => ("failed", "31"),
+        TaskStatus::Cancelled | TaskStatus::Cancelling => ("cancelled", "33"),
+        TaskStatus::Pending => ("pending", "33"),
+        TaskStatus::Running => ("running", "33"),
+    };
+    let padded = format!("{word:<pad$}");
+    if color {
+        format!("\x1b[{code}m{padded}\x1b[0m")
+    } else {
+        padded
+    }
+}
+
+/// The end-of-run summary for headless mode: one row per task in the order
+/// given (name, status, duration, resource counts), then a one-line total.
+///
+/// A single task gets just the one line — its row and a total would say the
+/// same thing twice. Counts only appear for tasks that parsed a summary line,
+/// i.e. plan, apply and destroy. Pure — tasks in, lines out — so the caller
+/// decides where it is printed and whether `color` applies.
+fn summary_lines(tasks: &[&Task], color: bool) -> Vec<String> {
+    let count = |status: TaskStatus| tasks.iter().filter(|t| t.status == status).count();
+    let mut tally = Vec::new();
+    for (n, label) in [
+        (count(TaskStatus::Success), "succeeded"),
+        (count(TaskStatus::Failed), "failed"),
+        (count(TaskStatus::Cancelled), "cancelled"),
+    ] {
+        if n > 0 {
+            tally.push(format!("{n} {label}"));
+        }
+    }
+
+    // Parallel tasks overlap, so the run's wall time is first start to last
+    // finish, not the sum of the rows.
+    let first_start = tasks.iter().filter_map(|t| t.started_at).min();
+    let last_finish = tasks.iter().filter_map(|t| t.finished_at).max();
+    let wall = first_start
+        .zip(last_finish)
+        .map(|(s, f)| f.saturating_duration_since(s));
+
+    let with_counts: Vec<&ResourceCounts> = tasks
+        .iter()
+        .filter_map(|t| t.resource_counts.as_ref())
+        .filter(|c| c.has_summary)
+        .collect();
+    let total_counts = (!with_counts.is_empty()).then(|| {
+        let sum = |f: fn(&ResourceCounts) -> u32| with_counts.iter().map(|c| f(c)).sum::<u32>();
+        ResourceCounts {
+            add: sum(|c| c.add),
+            change: sum(|c| c.change),
+            destroy: sum(|c| c.destroy),
+            import: sum(|c| c.import),
+            forget: sum(|c| c.forget),
+            no_changes: with_counts.iter().all(|c| c.no_changes),
+            has_summary: true,
+        }
+    });
+
+    if let [task] = tasks {
+        let mut line = format!(
+            "rug: {}: {} in {}",
+            task.module_name,
+            status_cell(&task.status, 0, color),
+            format_duration(task.elapsed())
+        );
+        let counts = format_counts(task.resource_counts.as_ref());
+        if !counts.is_empty() {
+            line.push_str(&format!(", {counts}"));
+        }
+        return vec![line];
+    }
+
+    let name_w = tasks.iter().map(|t| t.module_name.len()).max().unwrap_or(0);
+    // "cancelled" is the widest label, but size to what is there so an
+    // all-success run is not padded for a status it does not have.
+    let status_w = tasks
+        .iter()
+        .map(|t| status_cell(&t.status, 0, false).len())
+        .max()
+        .unwrap_or(0);
+    let durations: Vec<String> = tasks.iter().map(|t| format_duration(t.elapsed())).collect();
+    let dur_w = durations.iter().map(String::len).max().unwrap_or(0);
+
+    let mut lines = vec!["rug: summary".to_string()];
+    for (task, dur) in tasks.iter().zip(&durations) {
+        let mut row = format!(
+            "  {:<name_w$}  {}  {dur:>dur_w$}",
+            task.module_name,
+            status_cell(&task.status, status_w, color),
+        );
+        let counts = format_counts(task.resource_counts.as_ref());
+        if !counts.is_empty() {
+            row.push_str(&format!("  {counts}"));
+        }
+        lines.push(row.trim_end().to_string());
+    }
+
+    let mut total = format!("rug: {} modules: {}", tasks.len(), tally.join(", "));
+    if let Some(wall) = wall {
+        total.push_str(&format!(" in {}", format_duration(Some(wall))));
+    }
+    let counts = format_counts(total_counts.as_ref());
+    if !counts.is_empty() {
+        total.push_str(&format!(", {counts}"));
+    }
+    lines.push(total);
+    lines
+}
+
 async fn run_headless_cmd(
     config: &Config,
     all_modules: &[module::Module],
@@ -290,6 +472,10 @@ fn confirm_headless(command: &str, modules: &[&module::Module]) -> Result<()> {
 ///   one task per module is ever pushed — semantics match the old
 ///   implementation, which had no queueing at all.
 ///
+/// When every task has finished — including after a signal — a per-module
+/// summary goes to stderr (`summary_lines`), ahead of the closing `Error:` or
+/// `rug: stopped by` line, so stdout stays a pure `[module] line` stream.
+///
 /// SIGINT, SIGTERM and SIGHUP do not end the run by themselves: the first
 /// one interrupts every task (`TaskEngine::shutdown`) and the loop keeps
 /// streaming until the children have exited; a second one SIGKILLs them.
@@ -305,7 +491,12 @@ async fn run_headless(
     extra_args: &[String],
 ) -> Result<ExitCode> {
     use engine::{EngineUpdate, TaskEngine, TaskSpec};
-    use task::TaskStatus;
+
+    // Decided once. The child's colour goes to stdout, rug's own summary to
+    // stderr, and either can be a terminal while the other is a file.
+    let no_color = std::env::var_os("NO_COLOR");
+    let stream_color = color_enabled(std::io::stdout().is_terminal(), no_color.as_deref());
+    let summary_color = color_enabled(std::io::stderr().is_terminal(), no_color.as_deref());
 
     // Before the first spawn, so there is never a child without a handler
     // looking after it — and after the confirmation prompt, where Ctrl-C
@@ -336,7 +527,7 @@ async fn run_headless(
                 Some(EngineUpdate::Line { task_id }) => {
                     if let Some(task) = engine.task(task_id) {
                         if let Some(line) = task.output_lines.last() {
-                            emit(&format!("[{}] {}", task.module_name, line));
+                            emit(&stream_line(&task.module_name, line, stream_color));
                         }
                     }
                 }
@@ -374,6 +565,12 @@ async fn run_headless(
     };
     let failed = count(TaskStatus::Failed);
 
+    // Before the closing line below, so that stays the last thing printed.
+    let finished: Vec<&Task> = task_ids.iter().filter_map(|&id| engine.task(id)).collect();
+    for line in summary_lines(&finished, summary_color) {
+        warn(&line);
+    }
+
     if let Some(sig) = stopped_by {
         warn(&format!(
             "rug: stopped by {}: {} task(s) cancelled, {failed} failed",
@@ -387,4 +584,221 @@ async fn run_headless(
         anyhow::bail!("{failed} task(s) failed");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn os(s: &str) -> Option<&OsStr> {
+        Some(OsStr::new(s))
+    }
+
+    #[test]
+    fn color_needs_a_terminal() {
+        assert!(color_enabled(true, None));
+        assert!(!color_enabled(false, None));
+    }
+
+    /// `NO_COLOR` counts only when non-empty, and then wins over a terminal.
+    #[test]
+    fn no_color_overrides_a_terminal() {
+        assert!(!color_enabled(true, os("1")));
+        assert!(!color_enabled(true, os("0")));
+        assert!(!color_enabled(true, os("anything")));
+        assert!(color_enabled(true, os("")));
+        assert!(!color_enabled(false, os("")));
+    }
+
+    #[test]
+    fn stream_line_strips_ansi_unless_color_is_on() {
+        let raw = "\x1b[1m\x1b[32mPlan: 1 to add\x1b[0m";
+        assert_eq!(stream_line("vpc", raw, false), "[vpc] Plan: 1 to add");
+        assert_eq!(stream_line("vpc", raw, true), format!("[vpc] {raw}"));
+        assert_eq!(stream_line("vpc", "plain", false), "[vpc] plain");
+    }
+
+    /// A task that started `start_ms` after `base` and ran for `ms`.
+    fn task(name: &str, command: &str, status: TaskStatus, ms: u64, base: Instant) -> Task {
+        task_at(name, command, status, 0, ms, base)
+    }
+
+    fn task_at(
+        name: &str,
+        command: &str,
+        status: TaskStatus,
+        start_ms: u64,
+        ms: u64,
+        base: Instant,
+    ) -> Task {
+        let started = base + Duration::from_millis(start_ms);
+        Task {
+            id: 0,
+            module_path: PathBuf::from(name),
+            module_name: name.to_string(),
+            command: command.to_string(),
+            status,
+            output_lines: Vec::new(),
+            started_at: Some(started),
+            finished_at: Some(started + Duration::from_millis(ms)),
+            plan_output: None,
+            targets: Vec::new(),
+            apply_plan: None,
+            resource_counts: None,
+            cancel_handle: None,
+        }
+    }
+
+    fn counts(add: u32, change: u32, destroy: u32) -> Option<ResourceCounts> {
+        Some(ResourceCounts {
+            add,
+            change,
+            destroy,
+            has_summary: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn duration_formats() {
+        let ms = |n| format_duration(Some(Duration::from_millis(n)));
+        assert_eq!(ms(400), "0.4s");
+        assert_eq!(ms(9_940), "9.9s");
+        assert_eq!(ms(12_900), "12s");
+        assert_eq!(ms(65_000), "1m05s");
+        assert_eq!(ms(3_720_000), "1h02m");
+        assert_eq!(format_duration(None), "-");
+    }
+
+    #[test]
+    fn count_formats() {
+        assert_eq!(format_counts(None), "");
+        assert_eq!(format_counts(counts(2, 1, 3).as_ref()), "+2 ~1 -3");
+        let mut c = counts(1, 0, 0).unwrap();
+        c.import = 2;
+        c.forget = 1;
+        assert_eq!(format_counts(Some(&c)), "+1 ~0 -0, 2 import, 1 forget");
+        let none = ResourceCounts {
+            no_changes: true,
+            has_summary: true,
+            ..Default::default()
+        };
+        assert_eq!(format_counts(Some(&none)), "no changes");
+        // Parsed nothing: no summary line, so nothing to show.
+        assert_eq!(format_counts(Some(&ResourceCounts::default())), "");
+    }
+
+    #[test]
+    fn summary_aligns_columns_in_module_order() {
+        let base = Instant::now();
+        let mut a = task("apps/api", "plan", TaskStatus::Success, 2_300, base);
+        a.resource_counts = counts(2, 0, 0);
+        let mut b = task("web", "plan", TaskStatus::Failed, 800, base);
+        b.resource_counts = None;
+        let mut c = task("data/warehouse", "plan", TaskStatus::Success, 14_000, base);
+        c.resource_counts = counts(0, 1, 3);
+        let d = task("late", "plan", TaskStatus::Cancelled, 0, base);
+        let lines = summary_lines(&[&a, &b, &c, &d], false);
+        assert_eq!(
+            lines,
+            vec![
+                "rug: summary",
+                "  apps/api        success    2.3s  +2 ~0 -0",
+                "  web             failed     0.8s",
+                "  data/warehouse  success     14s  +0 ~1 -3",
+                "  late            cancelled  0.0s",
+                "rug: 4 modules: 2 succeeded, 1 failed, 1 cancelled in 14s, +2 ~1 -3",
+            ]
+        );
+    }
+
+    /// Rows are only as wide as their widest cell: no `cancelled`-sized
+    /// status column when nothing was cancelled.
+    #[test]
+    fn summary_is_no_wider_than_it_needs_to_be() {
+        let base = Instant::now();
+        let a = task("a", "init", TaskStatus::Success, 1_000, base);
+        let b = task("b", "init", TaskStatus::Success, 1_000, base);
+        assert_eq!(
+            summary_lines(&[&a, &b], false),
+            vec![
+                "rug: summary",
+                "  a  success  1.0s",
+                "  b  success  1.0s",
+                "rug: 2 modules: 2 succeeded in 1.0s",
+            ]
+        );
+    }
+
+    /// Parallel tasks overlap: the total is first start to last finish.
+    #[test]
+    fn total_time_is_wall_clock_not_the_sum() {
+        let base = Instant::now();
+        let a = task_at("a", "plan", TaskStatus::Success, 0, 4_000, base);
+        let b = task_at("b", "plan", TaskStatus::Success, 1_000, 5_000, base);
+        let lines = summary_lines(&[&a, &b], false);
+        assert_eq!(lines.last().unwrap(), "rug: 2 modules: 2 succeeded in 6.0s");
+    }
+
+    #[test]
+    fn single_task_is_one_line() {
+        let base = Instant::now();
+        let mut t = task("infra/vpc", "apply", TaskStatus::Success, 12_000, base);
+        t.resource_counts = counts(3, 0, 0);
+        assert_eq!(
+            summary_lines(&[&t], false),
+            vec!["rug: infra/vpc: success in 12s, +3 ~0 -0"]
+        );
+        let f = task("infra/vpc", "validate", TaskStatus::Failed, 500, base);
+        assert_eq!(
+            summary_lines(&[&f], false),
+            vec!["rug: infra/vpc: failed in 0.5s"]
+        );
+    }
+
+    /// A task cancelled while queued never started: `-`, and it does not
+    /// stretch the wall time.
+    #[test]
+    fn never_started_task_shows_a_dash() {
+        let base = Instant::now();
+        let a = task("a", "plan", TaskStatus::Cancelled, 3_000, base);
+        let mut b = task("b", "plan", TaskStatus::Cancelled, 0, base);
+        b.started_at = None;
+        let lines = summary_lines(&[&a, &b], false);
+        assert_eq!(lines[2], "  b  cancelled     -");
+        assert_eq!(lines[3], "rug: 2 modules: 2 cancelled in 3.0s");
+    }
+
+    #[test]
+    fn color_wraps_the_status_without_breaking_alignment() {
+        let base = Instant::now();
+        let a = task("a", "init", TaskStatus::Success, 1_000, base);
+        let b = task("b", "init", TaskStatus::Failed, 1_000, base);
+        let plain = summary_lines(&[&a, &b], false);
+        let colored = summary_lines(&[&a, &b], true);
+        assert!(colored[1].contains("\x1b[32msuccess\x1b[0m"));
+        assert!(colored[2].contains("\x1b[31mfailed "));
+        // Same text once the escapes are gone.
+        let stripped: Vec<String> = colored.iter().map(|l| util::strip_ansi(l)).collect();
+        assert_eq!(stripped, plain);
+        assert!(plain.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn totals_sum_import_and_forget() {
+        let base = Instant::now();
+        let mut a = task("a", "plan", TaskStatus::Success, 1_000, base);
+        let mut c = counts(1, 0, 0).unwrap();
+        c.import = 1;
+        a.resource_counts = Some(c.clone());
+        let mut b = task("b", "plan", TaskStatus::Success, 1_000, base);
+        c.forget = 2;
+        b.resource_counts = Some(c);
+        let lines = summary_lines(&[&a, &b], false);
+        assert_eq!(
+            lines.last().unwrap(),
+            "rug: 2 modules: 2 succeeded in 1.0s, +2 ~0 -0, 2 import, 2 forget"
+        );
+    }
 }
