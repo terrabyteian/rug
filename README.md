@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.13.2 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.13.3 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -128,8 +128,8 @@ the exit code tells CI what happened.
 
 | Flag | Description |
 |---|---|
-| `--all` | Run on all discovered root modules |
 | `--filter <string>` | Only run on modules whose path contains this substring |
+| `--all` | Run on all discovered root modules — also what happens when `--filter` is omitted |
 | `-y` / `--yes` | Skip confirmation prompt (apply and destroy) |
 
 **Examples:**
@@ -197,7 +197,7 @@ back into the running session. The minimum usable terminal size is 40×10.
 | `g` / `G` | Jump to first / last |
 | `Space` | Toggle multi-select |
 | `Ctrl+Space` | Range-select |
-| `*` / `c` | Select all visible / clear selection |
+| `*` / `c` | Select all visible (again to unselect them) / clear selection |
 | `/` | Filter modules by name (`Enter` keep, `Esc` clear) |
 | `Esc` | Clear the applied filter |
 | `[` / `]` | Decrease / increase depth |
@@ -255,6 +255,8 @@ nothing is selected.
 | Key | Action |
 |---|---|
 | `j` / `k` / `↑` / `↓` | Move cursor |
+| `PgUp` / `PgDn` | Page up / down |
+| `g` / `G` | Jump to first / last |
 | `Enter` | Inspect resource attributes (no-op on header rows) |
 | `Space` | Select resource — or the whole module on a header row |
 | `c` | Clear selection |
@@ -280,8 +282,8 @@ consume the cached plan.
 
 | OS | Architecture |
 |---|---|
-| macOS | arm64 |
+| macOS | arm64 (Apple Silicon) |
 | Linux | x86_64 |
 | Linux | arm64 |
 
-Intel Macs can run the arm64 binary via Rosetta 2.
+There is no Intel Mac build.

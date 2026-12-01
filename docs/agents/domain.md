@@ -18,9 +18,7 @@ one crate:
 ```
 /
 ├── CONTEXT.md
-├── docs/adr/
-│   ├── 0001-null-provider-fixtures.md
-│   └── 0002-headless-mode.md
+├── docs/adr/            ← created with the first ADR; absent until then
 └── src/
     ├── main.rs  app.rs  engine.rs  runner.rs  task.rs  ...
     └── ui/

@@ -7,24 +7,43 @@ Uses the `null` provider — no cloud credentials required.
 
 ```
 fixtures/
-├── infra/
-│   ├── vpc/          root module
-│   ├── eks/          root module
-│   └── modules/
-│       └── networking/   library module (excluded by default)
 ├── apps/
-│   ├── api/          root module  (has a fake lock file for testing force-unlock)
-│   └── web/          root module
+│   ├── api/              root  (fake lock file, for testing force-unlock)
+│   └── web/              root
+├── data/
+│   ├── lake/             root
+│   └── warehouse/        root
+├── infra/
+│   ├── vpc/              root
+│   ├── eks/              root
+│   └── modules/
+│       ├── networking/       library (hidden by default)
+│       └── deployable-db/    root — has a backend block despite its path
+├── legacy/
+│   └── monolith/         root only because terraform.tfstate is on disk
+├── platform/             root, with root modules nested beneath it
+│   ├── deep-tree/        3-level child modules + a for_each key with a dot;
+│   │                     exercises explorer grouping and module targeting
+│   ├── dns/
+│   └── networking/subnets/private/   a root module at every level
 ├── services/
-│   ├── slow-plan/    plan takes ~10s  (external data source)
-│   ├── slow-plan-2/  plan takes ~40s  (3 parallel external checks + 4 resources)
-│   ├── slow-deploy/  apply takes ~15s
-│   ├── verbose-deploy/
-│   └── all-operations/
+│   ├── all-operations/   one of every change type in the plan summary
+│   ├── api-gateway/      root only because .terraform.lock.hcl exists
+│   ├── big-state/        hand-written 48-resource state for the explorer;
+│   │                     never init/plan it (no module sources)
+│   ├── slow-plan/        plan takes ~10s  (external data source)
+│   ├── slow-plan-2/      plan takes ~40s  (3 external checks + 4 resources)
+│   ├── slow-deploy/      apply takes ~15s
+│   └── verbose-deploy/
+├── shared/modules/       library modules (compute, iam)
+├── templates/            library modules (service, datastore)
 └── remote-state/
     ├── docker-compose.yml   MinIO S3-compatible server
     └── demo/                S3 remote state + locking + slow plan (~30s)
 ```
+
+`rug --dir fixtures/ list` shows 22 root modules; add `--show-library` for the
+library ones.
 
 State files for local-backend modules are written to `fixtures/.state/`.
 
@@ -49,15 +68,23 @@ cargo run -- --dir fixtures/ --show-library list
 
 ## Initialising
 
-Most modules are pre-initialised (`.terraform/` committed). For new modules
-that need `tofu init` run locally:
+Only the `.terraform.lock.hcl` files are committed; `.terraform/` is
+gitignored. On a fresh clone, initialise everything once:
 
 ```bash
-# slow-plan-2 (needs external + null providers downloaded)
-cd fixtures/services/slow-plan-2 && tofu init
-
-# Or init everything at once
 cargo run -- --dir fixtures/ init --all
+```
+
+`services/big-state` and `remote-state/demo` fail that init by design (no
+module sources / needs MinIO); every other module must init cleanly.
+
+## Resetting
+
+Running against the fixtures changes their state. Put them back with:
+
+```bash
+fixtures/reset.sh --keep-init   # restore tracked files, clear .state/, keep .terraform/
+fixtures/reset.sh               # full reset; modules need re-init afterwards
 ```
 
 ## Remote state via MinIO
@@ -91,13 +118,14 @@ The demo module has a ~30s slow plan (`data "external" "config_check"`).
 To produce a stale lock:
 
 1. In rug, select `remote-state/demo` and press `p` to start a plan
-2. While the plan is running (status = ⟳), press `C` and confirm to cancel
-3. The process is killed mid-run, leaving `terraform.tfstate.tflock` in MinIO
-4. The next plan attempt will fail with "Error acquiring the state lock"
-   showing the Lock ID in the output pane
-5. Run `tofu force-unlock -force <LOCK_ID>` from the command line to clear it
-   (rug's `U` keybinding covers local-backend locks; S3 lock detection is a
-   future addition)
+2. While the plan is running, press `C` and confirm. The first cancel sends
+   an interrupt, so tofu shuts down and releases the lock
+3. To leave a stale lock instead, cancel a second time while the task shows
+   as cancelling: that kills the process and `terraform.tfstate.tflock`
+   stays behind in MinIO
+4. The next plan fails with "Error acquiring the state lock" and prints the
+   lock ID in the output pane
+5. Press `U` to force-unlock: rug reads the lock ID from that output
 
 ### Teardown
 
