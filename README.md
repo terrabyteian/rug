@@ -7,6 +7,12 @@ across them: an interactive TUI by default, a headless CLI for scripts and CI.
 
 ![Eighteen terraform modules planned in parallel on the rug status board](docs/demo-hero.gif)
 
+**Documentation: [terrabyteian.github.io/rug](https://terrabyteian.github.io/rug/)** —
+including [why rug](https://terrabyteian.github.io/rug/why/), a
+[first-session walkthrough](https://terrabyteian.github.io/rug/getting-started/),
+the [FAQ](https://terrabyteian.github.io/rug/faq/) and the
+[changelog](https://terrabyteian.github.io/rug/changelog/).
+
 ## Install
 
 **Homebrew** (macOS on Apple Silicon, Linux):
@@ -26,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.13.3 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.14.0 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -148,7 +154,7 @@ the exit code tells CI what happened.
 | `plan` | `terraform plan` | |
 | `apply` | `terraform apply -auto-approve` | prompts for confirmation unless `-y` |
 | `destroy` | `terraform destroy -auto-approve` | prompts for confirmation unless `-y` |
-| `exec <cmd> [args...]` | arbitrary subcommand | |
+| `exec <cmd> [-- args...]` | arbitrary subcommand | never prompts for confirmation |
 | `list` | prints the config file in use and discovered modules, then exits | |
 
 **Common flags** (init/plan/apply/destroy/exec):
@@ -165,8 +171,12 @@ the exit code tells CI what happened.
 rug --dir infra/ plan --all
 rug --dir infra/ apply --filter vpc -y
 rug --dir infra/ exec validate --all
+rug --dir infra/ exec plan --filter vpc -- -var-file=prod.tfvars
 rug --dir infra/ list
 ```
+
+Arguments for an `exec` subcommand go after `--`; rug's own flags (`--filter`,
+`--all`) go before it.
 
 **Output:** stdout carries only the `[module] …` lines of terraform's own
 output, so it is safe to pipe or parse. rug's own messages go to stderr: when
@@ -214,6 +224,30 @@ hard kill: terraform gets no chance to clean up and can leave a state lock
 behind. rug never escalates by itself in headless mode, so if your CI kills a
 cancelled job after a grace period, make that period long enough for terraform
 to finish the operation it is in the middle of.
+
+## Extra arguments, workspaces and ordering
+
+**Extra arguments.** Tasks inherit rug's environment, so terraform's own
+`TF_CLI_ARGS_<command>` and `TF_VAR_<name>` variables work in the TUI and
+headless alike:
+
+```sh
+TF_CLI_ARGS_plan="-var-file=prod.tfvars" rug
+```
+
+Each task runs in its module's directory, so a relative path is resolved
+there. Scope the variable to the command: a plain `TF_CLI_ARGS` would also
+reach the apply of a saved plan, and terraform refuses variables there.
+Headless, `rug exec <cmd> -- <args>` passes arguments directly.
+
+**Workspaces.** rug has no workspace picker; set `TF_WORKSPACE` to select one
+for a whole run.
+
+**Ordering.** rug does not know how modules depend on each other. It runs what
+you select in parallel, up to `parallelism` at a time. When order matters,
+stage the runs yourself: apply rows one at a time with `A` in the TUI, or
+chain headless commands
+(`rug apply --filter network -y && rug apply --filter cluster -y`).
 
 ## Configuration
 

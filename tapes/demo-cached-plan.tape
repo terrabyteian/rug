@@ -1,18 +1,20 @@
 Output docs/demo-cached-plan.gif
+Output target/demos/demo-cached-plan.mp4
 
 Set Shell "zsh"
-Set FontSize 14
-Set Width 1200
-Set Height 720
+Set FontSize 20
+Set Width 1540
+Set Height 830
+Set Padding 24
 Set Theme "Dracula"
 Set Framerate 24
 Set TypingSpeed 40ms
 
 # Hidden setup: launch and move the cursor to platform/deep-tree
 Hide
-Type `alias rug="$PWD/target/release/rug"; clear`
+Type `alias rug="$PWD/target/release/rug"; cd /tmp/acme/infra; clear`
 Enter
-Type "rug --dir fixtures/"
+Type "rug"
 Enter
 Sleep 2s
 Type "jjjjjjjjj"

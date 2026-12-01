@@ -1,35 +1,41 @@
 # Demo tapes
 
-[VHS](https://github.com/charmbracelet/vhs) scripts that record the GIFs
-embedded in the main README. Each `demo-*.tape` renders `docs/demo-*.gif`.
+[VHS](https://github.com/charmbracelet/vhs) scripts that record the demos.
+Each `demo-*.tape` renders two files: `docs/demo-*.gif`, embedded in the main
+README, and `target/demos/demo-*.mp4`, used by the docs site (not committed
+here).
 
 ## Re-recording
 
 ```bash
 brew install vhs        # one-time
-bash scripts/record-demos.sh
+bash scripts/record-demos.sh              # every tape
+bash scripts/record-demos.sh demo-hero    # only the named tapes
 ```
 
-The script builds the release binary, resets `fixtures/`, records every tape
-(read-only ones first, state-mutating ones with a fixture reset in between),
-and prints the resulting GIF sizes, warning above 2 MB.
+The script builds the release binary, initialises `fixtures/`, and records
+each tape against a copy of the fixtures staged at `/tmp/acme/infra`, so the
+path rug shows on screen is a neutral one. Read-only tapes share one copy;
+each state-mutating tape gets a fresh one. It prints the resulting GIF sizes,
+warning above 2 MB.
 
-To re-record a single tape, reproduce the same steps from the repo root —
-tapes assume the current directory is the repo root and use
-`./target/release/rug`:
+Tapes assume vhs is run from the repo root (they alias `rug` to
+`./target/release/rug`) and that the staged copy exists, so record through the
+script rather than calling `vhs` directly.
 
-```bash
-cargo build --release
-./fixtures/reset.sh --keep-init
-vhs tapes/demo-cached-plan.tape
-./fixtures/reset.sh --keep-init   # after demo-hero/run/cached-plan/targeted
-```
+After re-recording, update the docs site: in a checkout of
+`terrabyteian/terrabyteian.github.io`, run `scripts/sync-rug-demos.sh
+<path-to-this-repo>` and commit the result.
 
 ## Conventions
 
-- Shared settings: Dracula theme, FontSize 14, 1200×720 px (≈117×36 cells —
-  keeps the TUI in its richest layout tier: all board columns plus the
-  `P:{age}` badge need ≥110 columns, ≥30 rows).
+- Shared settings: Dracula theme, FontSize 20, Padding 24, 1540×830 px
+  (112×31 cells — keeps the TUI in its richest layout tier: all board columns
+  plus the `P:{age}` badge need ≥110 columns, ≥30 rows). The large font is
+  what keeps the text readable once a page scales the recording down.
+- Every recording opens on the screen it is about: launching rug happens
+  inside `Hide`. The headless tape is the exception, since typing the command
+  is the demo.
 - `Hide`/`Show` wraps setup that shouldn't appear in the GIF (the `rug`
   alias, cursor positioning, waiting out slow stretches).
 - Completion is detected with `Wait+Screen /regex/` rather than fixed sleeps

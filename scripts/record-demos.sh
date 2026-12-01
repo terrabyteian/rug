@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 #
-# record-demos.sh — re-record every README demo GIF from the tapes in tapes/.
+# record-demos.sh — re-record every demo from the tapes in tapes/: a GIF in
+# docs/ for the README and an MP4 in target/demos/ for the docs site.
 #
 # Prerequisites: vhs (brew install vhs), a terraform/tofu binary on PATH,
 # and docker NOT required (the tapes avoid the MinIO-backed fixture).
 #
-# Tapes are recorded read-only first, then the ones that touch fixture
-# state (apply, cancel), with a fixture reset between each of those so
-# every take starts from the committed baseline.
+# Tapes run against a copy of fixtures/ staged at /tmp/acme/infra, so the
+# path rug shows on screen is a neutral one rather than this checkout's.
+# Read-only tapes share one copy; the ones that touch state (apply, cancel)
+# each get a fresh copy, so every take starts from the committed baseline.
+#
+# Pass tape names to record only those: record-demos.sh demo-hero demo-run
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,6 +24,26 @@ command -v vhs >/dev/null 2>&1 || {
 READ_ONLY=(demo-headless demo-select demo-explorer)
 MUTATING=(demo-hero demo-run demo-cached-plan demo-targeted)
 
+# Where the tapes `cd` to. Hardcoded in every tape; keep them in step.
+DEMO_ROOT=/tmp/acme/infra
+
+# Is this tape wanted? Every tape is, when no names were given.
+wanted() {
+  [ "${#ONLY[@]}" -eq 0 ] && return 0
+  local t
+  for t in "${ONLY[@]}"; do [ "$t" = "$1" ] && return 0; done
+  return 1
+}
+ONLY=("$@")
+
+# Copy fixtures/ to DEMO_ROOT, replacing what is there. `cp -c` clones on
+# APFS, so the provider binaries under .terraform/ cost no space or time.
+stage() {
+  rm -rf "$DEMO_ROOT"
+  mkdir -p "$(dirname "$DEMO_ROOT")"
+  cp -Rc fixtures "$DEMO_ROOT" 2>/dev/null || cp -R fixtures "$DEMO_ROOT"
+}
+
 echo "==> building release binary"
 cargo build --release
 
@@ -31,16 +55,22 @@ echo "==> initialising fixture modules"
 # no MinIO); every other module must init cleanly.
 ./target/release/rug --dir fixtures/ init --all >/dev/null 2>&1 || true
 
+mkdir -p target/demos
+
+stage
 for tape in "${READ_ONLY[@]}"; do
+  wanted "$tape" || continue
   echo "==> recording $tape"
   vhs "tapes/$tape.tape"
 done
 
 for tape in "${MUTATING[@]}"; do
+  wanted "$tape" || continue
   echo "==> recording $tape"
+  stage
   vhs "tapes/$tape.tape"
-  ./fixtures/reset.sh --keep-init
 done
+rm -rf "$DEMO_ROOT"
 
 echo "==> GIF sizes"
 status=0

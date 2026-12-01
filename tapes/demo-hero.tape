@@ -1,28 +1,26 @@
 Output docs/demo-hero.gif
+Output target/demos/demo-hero.mp4
 
 Set Shell "zsh"
-Set FontSize 14
-Set Width 1200
-Set Height 720
+Set FontSize 20
+Set Width 1540
+Set Height 830
+Set Padding 24
 Set Theme "Dracula"
 Set Framerate 24
 Set TypingSpeed 40ms
 
-# Hidden setup: alias so the visible command is just `rug`
+# Hidden setup: launch from the staged demo tree, select everything, then
+# unmark the modules that can't plan here (remote-state/demo needs MinIO,
+# big-state has no sources by design) and the two deliberately slow ones,
+# then return the cursor to the top. The recording opens on the Select
+# screen with the tree already marked.
 Hide
-Type `alias rug="$PWD/target/release/rug"; clear`
+Type `alias rug="$PWD/target/release/rug"; cd /tmp/acme/infra; clear`
 Enter
-Show
-
-# Launch rug against the fixture tree
-Type "rug --dir fixtures/"
+Type "rug"
 Enter
 Sleep 2s
-
-# Hidden: select everything, then unmark the modules that can't plan here
-# (remote-state/demo needs MinIO, big-state has no sources by design) and
-# the two deliberately slow ones, then return the cursor to the top.
-Hide
 Type "*"
 Sleep 200ms
 Type "jjjjjjjjjjjjjj"

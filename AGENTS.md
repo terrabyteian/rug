@@ -13,6 +13,11 @@ headless CLI. Default branch is **master** (not main).
 - When changing user-visible behavior (commands, flags, key bindings, config
   fields, install process, supported platforms), update `README.md` — user
   docs only, no internal implementation details there.
+- The docs site at <https://terrabyteian.github.io/rug/> is built from the
+  `terrabyteian/terrabyteian.github.io` repo (`docs/rug/`). It covers the
+  same ground as the README in more depth, plus a changelog. A change that
+  touches the README usually needs the matching page there updated too, and
+  every release needs an entry in `docs/rug/changelog.md`.
 
 ## Release process
 
