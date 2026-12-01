@@ -30,7 +30,7 @@ struct Cli {
     #[arg(short, long, default_value = ".")]
     dir: PathBuf,
 
-    /// Include library modules (those without backend/state signals).
+    /// Also list library modules (those without backend/state signals) in `rug list`.
     #[arg(long)]
     show_library: bool,
 

@@ -10,7 +10,7 @@ pub struct LockInfo {
     #[serde(rename = "Who")]
     pub who: String,
     #[serde(rename = "Operation")]
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Parsed and asserted in tests; not shown in the unlock confirm yet.
     pub operation: String,
 }
 

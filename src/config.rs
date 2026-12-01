@@ -11,7 +11,8 @@ pub struct Config {
     pub parallelism: usize,
     /// Directories to ignore during module discovery.
     pub ignore_dirs: Vec<String>,
-    /// Show library modules (those without backend/lock signals) in TUI.
+    /// Also list library modules (those without backend/lock signals) in
+    /// `rug list`. The TUI and the run subcommands only ever act on root modules.
     pub show_library_modules: bool,
     /// Path of the `rug.toml` this config came from; `None` when using defaults.
     #[serde(skip)]
