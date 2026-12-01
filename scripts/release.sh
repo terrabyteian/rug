@@ -3,7 +3,7 @@
 #
 #   scripts/release.sh X.Y.Z                  bump, check, build, commit, tag, push, GitHub release
 #   scripts/release.sh --dry-run [X.Y.Z]      checks + builds + archives only; no git/gh writes
-#   scripts/release.sh --assets-only vX.Y.Z   rebuild + re-upload archives to an existing release
+#   scripts/release.sh --assets-only vX.Y.Z   rebuild + re-upload archives + SHA256SUMS to an existing release
 #   --skip-checks                             skip fmt/clippy/test (any mode)
 #
 # This script is shared verbatim between the rug and vix repos apart from
@@ -22,6 +22,9 @@ cd "$(git rev-parse --show-toplevel)"
 
 DIST="dist"
 TARGETS=(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
+# Published next to the archives; install.sh downloads it from the same
+# release and refuses to unpack an archive whose hash does not match.
+SUMS="SHA256SUMS"
 
 # Archive names are load-bearing: install.sh reconstructs
 # <BINARY>-<tag>-<os>-<arch>.tar.gz to build its download URL.
@@ -85,6 +88,13 @@ $DRY_RUN && step "Dry-run mode: no commit/tag/push/release will happen"
 for cmd in cargo cargo-zigbuild zig gh git; do
   command -v "$cmd" >/dev/null 2>&1 || die "'${cmd}' not found on PATH — see scripts/README.md prerequisites"
 done
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256=(shasum -a 256)
+else
+  die "neither 'sha256sum' nor 'shasum' found on PATH — needed to write ${SUMS}"
+fi
 
 if $ASSETS_ONLY; then
   git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || die "tag ${TAG} does not exist locally"
@@ -156,6 +166,7 @@ fi
 rm -rf "$DIST"
 mkdir -p "$DIST"
 
+ARCHIVES=()
 for target in "${TARGETS[@]}"; do
   if [[ "$target" == *apple-darwin ]]; then
     step "Building ${target} (native)"
@@ -169,12 +180,22 @@ for target in "${TARGETS[@]}"; do
   [[ -f "$binary" ]] || die "binary not found at ${binary}"
   archive="${BINARY}-${TAG}-$(archive_suffix "$target").tar.gz"
   tar -czf "${DIST}/${archive}" -C "$(dirname "$binary")" "$(basename "$binary")"
+  ARCHIVES+=("$archive")
   echo "    packaged ${DIST}/${archive}"
 done
 
+# Bare file names (no dist/ prefix), so the file reads the same as it does
+# next to the downloaded release assets.
+step "Writing ${DIST}/${SUMS}"
+(cd "$DIST" && "${SHA256[@]}" "${ARCHIVES[@]}") > "${DIST}/${SUMS}"
+(cd "$DIST" && "${SHA256[@]}" -c "$SUMS" >/dev/null) || die "${DIST}/${SUMS} does not verify"
+[[ "$(wc -l < "${DIST}/${SUMS}" | tr -d ' ')" == "${#TARGETS[@]}" ]] \
+  || die "${DIST}/${SUMS} does not list exactly ${#TARGETS[@]} archives"
+
 if $DRY_RUN; then
-  step "Dry run complete. Archives in ${DIST}/:"
+  step "Dry run complete. Archives and ${SUMS} in ${DIST}/:"
   ls -lh "$DIST/"
+  cat "${DIST}/${SUMS}"
   exit 0
 fi
 
@@ -182,8 +203,10 @@ fi
 # 6. Publish
 # ---------------------------------------------------------------------------
 if $ASSETS_ONLY; then
-  step "Uploading archives to existing release ${TAG}"
-  gh release upload "$TAG" "${DIST}"/*.tar.gz --clobber
+  # Archives and SHA256SUMS go up together: a rebuilt archive never matches
+  # the old checksums, so leaving either half stale breaks installs.
+  step "Uploading archives and ${SUMS} to existing release ${TAG}"
+  gh release upload "$TAG" "${DIST}"/*.tar.gz "${DIST}/${SUMS}" --clobber
 else
   step "Committing version bump"
   git add Cargo.toml Cargo.lock
@@ -200,12 +223,15 @@ else
   gh release create "$TAG" \
     --title "${BINARY} ${TAG}" \
     --generate-notes \
-    "${DIST}"/*.tar.gz
+    "${DIST}"/*.tar.gz "${DIST}/${SUMS}"
 fi
 
 # ---------------------------------------------------------------------------
 # 7. Verify
 # ---------------------------------------------------------------------------
-n="$(gh release view "$TAG" --json assets -q '.assets | length')"
-[[ "$n" == "${#TARGETS[@]}" ]] || die "release ${TAG} has ${n} assets, expected ${#TARGETS[@]}"
+expected=$(( ${#TARGETS[@]} + 1 ))   # the archives plus SHA256SUMS
+assets="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+n="$(grep -c . <<<"$assets" || true)"
+[[ "$n" == "$expected" ]] || die "release ${TAG} has ${n} assets, expected ${expected}"
+grep -qx "$SUMS" <<<"$assets" || die "release ${TAG} is missing ${SUMS}"
 step "Done: https://github.com/$(gh repo view --json nameWithOwner -q .nameWithOwner)/releases/tag/${TAG}"

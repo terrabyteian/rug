@@ -27,11 +27,14 @@ script:
 3. Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
    (`--skip-checks` bypasses them).
 4. Builds darwin-arm64 natively and both Linux targets with `cargo zigbuild`,
-   packaging each as `dist/<name>-v0.9.0-<os>-<arch>.tar.gz`.
+   packaging each as `dist/<name>-v0.9.0-<os>-<arch>.tar.gz`, then writes
+   `dist/SHA256SUMS` covering the three archives (with `sha256sum`, or
+   `shasum -a 256` if that is missing) and checks it verifies.
 5. Only then commits the bump (`chore: bump version to 0.9.0`), creates the
    annotated tag `v0.9.0`, pushes branch + tag, and creates the GitHub
-   release with `--generate-notes` and the three archives attached.
-6. Verifies the release has all three assets.
+   release with `--generate-notes` and the three archives plus `SHA256SUMS`
+   attached.
+6. Verifies the release has exactly those four assets.
 
 If anything fails before step 5 the version bump is reverted and nothing has
 been pushed. Release notes come from commit messages, so write them for a
@@ -44,30 +47,50 @@ scripts/release.sh --dry-run          # checks + builds at the current version
 scripts/release.sh --dry-run 0.9.0    # same, exercising the bump; reverted on exit
 ```
 
+Both leave the archives and `SHA256SUMS` in `dist/` for inspection.
+
 ## Re-publishing assets for an existing tag
 
-If a release exists but its archives are wrong or missing:
+If a release exists but its archives or checksums are wrong or missing:
 
 ```bash
 scripts/release.sh --assets-only v0.9.0
 ```
 
-Rebuilds the three archives and uploads them with `--clobber`. Does not touch
-git. Run it from a clean checkout of the tag itself (`git checkout v0.9.0`):
+Rebuilds the three archives, regenerates `SHA256SUMS`, and uploads all four
+with `--clobber`. A rebuilt archive never matches the old checksums, so the
+two are always replaced together; this is also how to add `SHA256SUMS` to a
+release that predates it. Does not touch git. Run it from a clean checkout of the tag itself (`git checkout v0.9.0`):
 it refuses to build any other commit, since the archives would then not match
 the release they are attached to. Combine with `--dry-run` to only rebuild into `dist/`.
 
 ## Artifact naming
 
-Archive names are load-bearing: `install.sh` reconstructs
-`<name>-<tag>-<os>-<arch>.tar.gz` to build its download URL. Never rename
-release assets by hand.
+Asset names are load-bearing: `install.sh` reconstructs
+`<name>-<tag>-<os>-<arch>.tar.gz` to build its download URL, and fetches
+`SHA256SUMS` from the same release. Never rename release assets by hand.
 
 | File | Target |
 |------|--------|
 | `<name>-vX.Y.Z-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
 | `<name>-vX.Y.Z-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
 | `<name>-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
+| `SHA256SUMS` | SHA-256 of each archive above, `<hash>  <file>` per line |
 
 Each archive contains the single binary. No darwin-x86_64 build is
 shipped, so Intel Macs are not supported.
+
+## Checksum verification in install.sh
+
+`install.sh` downloads `SHA256SUMS` from the release it is installing and
+checks the archive against it before unpacking:
+
+- Checksum file present: the archive must be listed with a matching hash, or
+  the install aborts. A present-but-mismatching file is always fatal.
+- Checksum file absent (HTTP 404): releases cut before checksums were
+  published have none. The installer warns and installs unverified, so
+  pinning an older version keeps working.
+- Any other failure fetching it is fatal.
+
+It hashes with `sha256sum`, falling back to `shasum -a 256`, and aborts if
+neither is installed.
