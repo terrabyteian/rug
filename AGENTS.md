@@ -20,21 +20,23 @@ headless CLI. Default branch is **master** (not main).
 `scripts/README.md`. Never release by hand. From a clean, up-to-date
 `master` checkout it bumps `Cargo.toml`/`Cargo.lock`, runs
 fmt/clippy/test, builds darwin-arm64 natively and both Linux targets via
-`cargo zigbuild`, packages `dist/*.tar.gz`, and only then commits the bump
-(`chore: bump version to X.Y.Z`), creates the annotated tag `vX.Y.Z`, pushes
-branch + tag, and creates the GitHub release with `--generate-notes` and the
-three archives attached. Release notes are generated from commit messages,
+`cargo zigbuild`, packages `dist/*.tar.gz` plus `dist/SHA256SUMS`, and only
+then commits the bump (`chore: bump version to X.Y.Z`), creates the annotated
+tag `vX.Y.Z`, pushes branch + tag, and creates the GitHub release with
+`--generate-notes` and the three archives plus `SHA256SUMS` attached. Release notes are generated from commit messages,
 so write them for a changelog reader.
 
 - `--dry-run [X.Y.Z]`: checks + build + package only; a bump is reverted on
   exit.
-- `--assets-only vX.Y.Z`: rebuild and re-upload archives to an existing
-  release (recovery path for wrong/missing assets).
+- `--assets-only vX.Y.Z`: rebuild and re-upload archives and `SHA256SUMS`
+  to an existing release (recovery path for wrong/missing assets).
 - `--skip-checks`: bypass fmt/clippy/test.
 
 Archive names are load-bearing: `install.sh` reconstructs
 `rug-<tag>-<os>-<arch>.tar.gz` (`darwin-arm64`, `linux-x86_64`,
-`linux-arm64`) to build its download URL. `scripts/release.sh` and
+`linux-arm64`) to build its download URL, and verifies it against the
+release's `SHA256SUMS` (warning, not failing, on older releases that have
+none). `scripts/release.sh` and
 `install.sh` are shared verbatim with the `vix` repo apart from the
 config block at the top of each; copy fixes across rather than letting them
 drift.
