@@ -42,10 +42,7 @@ Archive names are load-bearing: `install.sh` reconstructs
 `rug-<tag>-<os>-<arch>.tar.gz` (`darwin-arm64`, `linux-x86_64`,
 `linux-arm64`) to build its download URL, and verifies it against the
 release's `SHA256SUMS` (warning, not failing, on older releases that have
-none). `scripts/release.sh` and
-`install.sh` are shared verbatim with the `vix` repo apart from the
-config block at the top of each; copy fixes across rather than letting them
-drift.
+none).
 
 ### Toolchain (host: darwin-arm64)
 

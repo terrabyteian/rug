@@ -10,12 +10,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.13.3 sh
 #
 # Override the install location with RUG_INSTALL_DIR.
-#
-# This script is shared verbatim between the rug and vix repos apart from
-# the config block below. Keep it that way: fix a bug here, copy it there.
 set -eu
 
-# --- Project config (the only lines that differ between repos) --------------
+# --- Project config ---------------------------------------------------------
 REPO="terrabyteian/rug"
 BINARY="rug"
 ENV_PREFIX="RUG"   # honours ${ENV_PREFIX}_VERSION and ${ENV_PREFIX}_INSTALL_DIR

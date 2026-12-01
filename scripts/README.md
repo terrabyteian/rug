@@ -1,8 +1,6 @@
 # Release process
 
-`scripts/release.sh` is the whole process. It is shared verbatim with the
-sibling repo (rug / vix) apart from a two-line config block at the top; keep
-them identical and copy fixes across.
+`scripts/release.sh` is the whole process.
 
 ## Prerequisites (one-time setup)
 
@@ -130,7 +128,7 @@ Asset names are load-bearing: `install.sh` reconstructs
 | `<name>-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
 | `SHA256SUMS` | SHA-256 of each archive above, `<hash>  <file>` per line |
 
-Each archive contains the single binary. No darwin-x86_64 build is
+Each archive contains the binary plus `LICENSE-MIT` and `LICENSE-APACHE`. No darwin-x86_64 build is
 shipped, so Intel Macs are not supported.
 
 ## Checksum verification in install.sh

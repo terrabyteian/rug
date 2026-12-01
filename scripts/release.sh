@@ -6,16 +6,15 @@
 #   scripts/release.sh --assets-only vX.Y.Z   rebuild + re-upload archives + SHA256SUMS to an existing release
 #   scripts/release.sh --tap-only vX.Y.Z      regenerate + push the Homebrew formula for an existing release
 #   --skip-checks                             skip fmt/clippy/test (any mode)
-#
-# This script is shared verbatim between the rug and vix repos apart from
-# the config block below. Keep it that way: fix a bug here, copy it there.
 set -euo pipefail
 
-# --- Project config (the only lines that differ between repos) --------------
+# --- Project config ---------------------------------------------------------
 BINARY="rug"
 DEFAULT_BRANCH="master"
 TAP_REPO="terrabyteian/homebrew-tap"   # empty: no Homebrew formula is published
 FORMULA_DESC="Terraform/OpenTofu multiplexer: run commands across many root modules"
+FORMULA_LICENSE='any_of: ["MIT", "Apache-2.0"]'   # Homebrew's spelling of Cargo.toml's license
+LICENSE_FILES=(LICENSE-MIT LICENSE-APACHE)       # shipped in every archive next to the binary
 # ---------------------------------------------------------------------------
 
 # cargo-installed tools (cargo-zigbuild) live here; login shells have it on
@@ -78,6 +77,7 @@ update_tap() {
 class ${class} < Formula
   desc "${FORMULA_DESC}"
   homepage "${homepage}"
+  license ${FORMULA_LICENSE}
 
   on_macos do
     # Only Apple Silicon is built; there is no Intel Mac archive.
@@ -190,6 +190,9 @@ $DRY_RUN && step "Dry-run mode: no commit/tag/push/release will happen"
 # ---------------------------------------------------------------------------
 # 2. Guards
 # ---------------------------------------------------------------------------
+for f in "${LICENSE_FILES[@]}"; do
+  [[ -f "$f" ]] || die "${f} is missing — it is packaged into every archive"
+done
 for cmd in cargo cargo-zigbuild zig gh git; do
   command -v "$cmd" >/dev/null 2>&1 || die "'${cmd}' not found on PATH — see scripts/README.md prerequisites"
 done
@@ -284,7 +287,8 @@ for target in "${TARGETS[@]}"; do
   binary="target/${target}/release/${BINARY}"
   [[ -f "$binary" ]] || die "binary not found at ${binary}"
   archive="${BINARY}-${TAG}-$(archive_suffix "$target").tar.gz"
-  tar -czf "${DIST}/${archive}" -C "$(dirname "$binary")" "$(basename "$binary")"
+  tar -czf "${DIST}/${archive}" -C "$(dirname "$binary")" "$(basename "$binary")" \
+    -C "$PWD" "${LICENSE_FILES[@]}"
   ARCHIVES+=("$archive")
   echo "    packaged ${DIST}/${archive}"
 done
