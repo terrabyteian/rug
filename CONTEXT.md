@@ -147,6 +147,12 @@ init -upgrade, force-unlock) always pass through `Confirm`.
 background). Rows are grouped by module prefix (`app::ExplorerRow`): a
 selectable *module header* above its indented member resources.
 
+**Resource detail** — the drill-down from an explorer row
+(`app::ResourceDetail`): the instance JSON, with every value the instance's
+`sensitive_attributes` lists replaced by `(sensitive)`
+(`state::mask_sensitive`). `v` reveals them for that one detail view only;
+reopening masks again. Masking knows only what the state file records.
+
 **Target / targeted** — a `-target=` address, or an operation scoped by them.
 `Space` on a module header targets the whole module as one address; covered
 members are deduplicated (`state::is_covered_by`). A task shows `·T{n}`; a

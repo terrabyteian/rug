@@ -21,6 +21,169 @@ impl StateResource {
     pub fn is_tainted(&self) -> bool {
         self.instance.get("status").and_then(|v| v.as_str()) == Some("tainted")
     }
+
+    /// The instance with every value its `sensitive_attributes` lists replaced
+    /// by [`SENSITIVE_PLACEHOLDER`], plus how many values were hidden.
+    pub fn masked_instance(&self) -> (serde_json::Value, usize) {
+        let mut instance = self.instance.clone();
+        let paths = self
+            .instance
+            .get("sensitive_attributes")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let hidden = match instance.get_mut("attributes") {
+            Some(attributes) => {
+                let (masked, hidden) = mask_sensitive(attributes, &paths);
+                *attributes = masked;
+                hidden
+            }
+            None => 0,
+        };
+        (instance, hidden)
+    }
+}
+
+// ── Sensitive values ────────────────────────────────────────────────────────
+
+/// What a sensitive value is replaced with in the resource detail view.
+pub const SENSITIVE_PLACEHOLDER: &str = "(sensitive)";
+
+/// One step of a `sensitive_attributes` path.
+enum PathStep {
+    /// An object attribute or a map key.
+    Key(String),
+    /// A list or tuple position.
+    Index(usize),
+}
+
+/// Parse one `sensitive_attributes` step. State v4 (verified against tofu
+/// 1.13) writes `{"type":"get_attr","value":"name"}` and
+/// `{"type":"index","value":{"value":<key>,"type":"string"|"number"}}`; a
+/// bare key under `index` is accepted too. `None` means a shape we don't
+/// know, which the caller treats conservatively.
+fn parse_step(step: &serde_json::Value) -> Option<PathStep> {
+    let value = step.get("value")?;
+    match step.get("type")?.as_str()? {
+        "get_attr" => Some(PathStep::Key(value.as_str()?.to_string())),
+        "index" => {
+            let key = value.get("value").unwrap_or(value);
+            match key {
+                serde_json::Value::String(s) => Some(PathStep::Key(s.clone())),
+                serde_json::Value::Number(n) => Some(PathStep::Index(n.as_u64()? as usize)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A dynamically-typed attribute (e.g. `terraform_data.input`) is stored as
+/// `{"value": …, "type": …}`, but the sensitive path addresses the value
+/// itself, so a step that misses on the wrapper has to look inside it.
+fn dynamic_inner(node: &serde_json::Value) -> Option<&serde_json::Value> {
+    let obj = node.as_object()?;
+    (obj.len() == 2 && obj.contains_key("type"))
+        .then(|| obj.get("value"))
+        .flatten()
+}
+
+/// Replace every value in `attributes` that a `sensitive_attributes` path
+/// (the instance's own list, verbatim) points at with
+/// [`SENSITIVE_PLACEHOLDER`], returning the masked copy and how many values
+/// were hidden.
+///
+/// Masking errs towards hiding too much: a step we can't parse, or one that
+/// indexes into a scalar, hides the deepest value reached so far rather than
+/// risk leaving the secret visible. A path to a key that simply isn't there
+/// hides nothing, as there is no value to leak.
+///
+/// This only knows what the state file records. tofu 1.13 records both
+/// config-derived sensitivity (a `sensitive = true` variable flowing into an
+/// attribute) and provider-schema sensitivity (`random_password.result`,
+/// `tls_private_key.private_key_pem`), but a state writer that leaves an
+/// attribute out of `sensitive_attributes` leaves it visible here, exactly as
+/// `tofu state show` does — e.g. `terraform_data.output` echoing a sensitive
+/// `input` is not marked.
+pub fn mask_sensitive(
+    attributes: &serde_json::Value,
+    sensitive_attributes: &serde_json::Value,
+) -> (serde_json::Value, usize) {
+    let mut out = attributes.clone();
+    let Some(raw_paths) = sensitive_attributes.as_array() else {
+        return (out, 0);
+    };
+
+    // Resolve every path to a JSON location first (shortest first, so a
+    // masked parent swallows its listed children instead of counting them
+    // again), then mask.
+    let mut paths: Vec<&Vec<serde_json::Value>> =
+        raw_paths.iter().filter_map(|p| p.as_array()).collect();
+    paths.sort_by_key(|p| p.len());
+
+    let mut masked: Vec<Vec<String>> = Vec::new();
+    for raw in paths {
+        let Some(location) = resolve_path(&out, raw) else {
+            continue;
+        };
+        if masked
+            .iter()
+            .any(|m| location.len() >= m.len() && location[..m.len()] == m[..])
+        {
+            continue;
+        }
+        if let Some(node) = pointer_mut(&mut out, &location) {
+            *node = serde_json::Value::String(SENSITIVE_PLACEHOLDER.to_string());
+            masked.push(location);
+        }
+    }
+    (out, masked.len())
+}
+
+/// Walk `raw` steps through `root`, returning the JSON location (object keys
+/// and array positions as strings) of the value to hide, or `None` when the
+/// path names a value that isn't present.
+fn resolve_path(root: &serde_json::Value, raw: &[serde_json::Value]) -> Option<Vec<String>> {
+    let mut node = root;
+    let mut location: Vec<String> = Vec::new();
+    for step in raw {
+        let Some(step) = parse_step(step) else {
+            return Some(location);
+        };
+        loop {
+            let next = match (&step, node) {
+                (PathStep::Key(k), serde_json::Value::Object(obj)) => {
+                    obj.get(k).map(|v| (v, k.clone()))
+                }
+                (PathStep::Index(i), serde_json::Value::Array(arr)) => {
+                    arr.get(*i).map(|v| (v, i.to_string()))
+                }
+                // Indexing into a scalar: not a shape the path can describe,
+                // so hide what we have.
+                (_, serde_json::Value::Object(_) | serde_json::Value::Array(_)) => None,
+                (_, serde_json::Value::Null) => return None,
+                _ => return Some(location),
+            };
+            if let Some((child, segment)) = next {
+                node = child;
+                location.push(segment);
+                break;
+            }
+            node = dynamic_inner(node)?;
+            location.push("value".to_string());
+        }
+    }
+    Some(location)
+}
+
+fn pointer_mut<'a>(
+    root: &'a mut serde_json::Value,
+    location: &[String],
+) -> Option<&'a mut serde_json::Value> {
+    location.iter().try_fold(root, |node, segment| match node {
+        serde_json::Value::Object(obj) => obj.get_mut(segment),
+        serde_json::Value::Array(arr) => arr.get_mut(segment.parse::<usize>().ok()?),
+        _ => None,
+    })
 }
 
 // ── Address helpers ─────────────────────────────────────────────────────────
@@ -505,5 +668,151 @@ mod tests {
         }"#;
         let addrs = addresses(parse_state_from_str(json_str));
         assert_eq!(addrs, vec!["aws_vpc.main"]);
+    }
+
+    // ── Sensitive masking ───────────────────────────────────────────────────
+    // Path shapes below are copied from a state file written by tofu 1.13.
+
+    fn attr(name: &str) -> serde_json::Value {
+        json!({"type": "get_attr", "value": name})
+    }
+
+    fn key(k: &str) -> serde_json::Value {
+        json!({"type": "index", "value": {"value": k, "type": "string"}})
+    }
+
+    fn idx(i: u64) -> serde_json::Value {
+        json!({"type": "index", "value": {"value": i, "type": "number"}})
+    }
+
+    const P: &str = SENSITIVE_PLACEHOLDER;
+
+    /// A top-level attribute marked sensitive (by a variable or the provider
+    /// schema) is replaced; its unmarked siblings are untouched.
+    #[test]
+    fn mask_top_level_attribute() {
+        let attrs = json!({"result": "s3cret", "length": 16, "bcrypt_hash": "$2a$"});
+        let paths = json!([[attr("bcrypt_hash")], [attr("result")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked, json!({"result": P, "length": 16, "bcrypt_hash": P}));
+        assert_eq!(hidden, 2);
+    }
+
+    /// A map key (`triggers["password"]`) is masked without hiding the map.
+    #[test]
+    fn mask_map_key() {
+        let attrs = json!({"triggers": {"password": "hunter2", "plain": "visible"}});
+        let paths = json!([[attr("triggers"), key("password")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(
+            masked,
+            json!({"triggers": {"password": P, "plain": "visible"}})
+        );
+        assert_eq!(hidden, 1);
+    }
+
+    /// Nested object attributes and list positions inside a dynamically
+    /// typed attribute: the path addresses the value, the state wraps it in
+    /// `{"value", "type"}`, and the mask must land inside the wrapper.
+    #[test]
+    fn mask_nested_and_indexed_inside_dynamic_wrapper() {
+        let ty = json!(["object", {"creds": ["object", {}], "tokens": ["tuple", []]}]);
+        let attrs = json!({
+            "input": {
+                "value": {
+                    "creds": {"password": "hunter2", "user": "admin"},
+                    "tokens": ["public", "tok-abc"]
+                },
+                "type": ty
+            }
+        });
+        let paths = json!([
+            [attr("input"), attr("creds"), attr("password")],
+            [attr("input"), attr("tokens"), idx(1)]
+        ]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(
+            masked,
+            json!({
+                "input": {
+                    "value": {
+                        "creds": {"password": P, "user": "admin"},
+                        "tokens": ["public", P]
+                    },
+                    "type": ty
+                }
+            })
+        );
+        assert_eq!(hidden, 2);
+    }
+
+    /// A whole dynamic attribute marked sensitive hides the wrapper, type
+    /// included.
+    #[test]
+    fn mask_whole_dynamic_attribute() {
+        let attrs = json!({"input": {"value": "tok-abc", "type": "string"}, "id": "x"});
+        let (masked, hidden) = mask_sensitive(&attrs, &json!([[attr("input")]]));
+        assert_eq!(masked, json!({"input": P, "id": "x"}));
+        assert_eq!(hidden, 1);
+    }
+
+    /// A parent listed alongside its own child counts once.
+    #[test]
+    fn mask_parent_swallows_child() {
+        let attrs = json!({"conn": {"password": "p", "host": "h"}});
+        let paths = json!([[attr("conn"), attr("password")], [attr("conn")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked, json!({"conn": P}));
+        assert_eq!(hidden, 1);
+    }
+
+    /// Unknown step shapes and steps that index into a scalar hide the
+    /// deepest value reached rather than leaving the secret visible.
+    #[test]
+    fn mask_unrecognised_step_hides_the_parent() {
+        let attrs = json!({"conn": {"password": "p"}, "token": "t", "id": "x"});
+        let paths = json!([
+            [attr("conn"), {"type": "some_future_step", "value": 1}],
+            [attr("token"), attr("inner")]
+        ]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked, json!({"conn": P, "token": P, "id": "x"}));
+        assert_eq!(hidden, 2);
+    }
+
+    /// Paths to values that aren't there (absent keys, steps through a null,
+    /// out-of-range positions) hide nothing; no sensitive list is a no-op.
+    #[test]
+    fn mask_missing_values_are_noops() {
+        let attrs = json!({"list": ["a"], "maybe": null});
+        let paths = json!([
+            [attr("gone")],
+            [attr("list"), idx(5)],
+            [attr("maybe"), attr("inner")]
+        ]);
+        assert_eq!(mask_sensitive(&attrs, &paths), (attrs.clone(), 0));
+        assert_eq!(mask_sensitive(&attrs, &json!(null)), (attrs.clone(), 0));
+        assert_eq!(mask_sensitive(&attrs, &json!([])), (attrs, 0));
+    }
+
+    /// `masked_instance` masks under `attributes` and leaves the rest of the
+    /// instance (including the path list itself, which holds no values) as is.
+    #[test]
+    fn masked_instance_masks_attributes_only() {
+        let r = StateResource {
+            address: "random_password.pw".to_string(),
+            instance: json!({
+                "schema_version": 3,
+                "attributes": {"result": "s3cret", "length": 16},
+                "sensitive_attributes": [[attr("result")]]
+            }),
+        };
+        let (masked, hidden) = r.masked_instance();
+        assert_eq!(masked["attributes"], json!({"result": P, "length": 16}));
+        assert_eq!(
+            masked["sensitive_attributes"],
+            r.instance["sensitive_attributes"]
+        );
+        assert_eq!(hidden, 1);
     }
 }

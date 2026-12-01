@@ -76,7 +76,8 @@ exits, even on a crash.
 
 Press `s` on any module to open the state explorer: resources grouped by child
 module, tainted resources flagged, `/` filtering by address, and `Enter` to
-inspect any resource's attributes as highlighted JSON.
+inspect any resource's attributes as highlighted JSON. Values the state marks
+sensitive show as `(sensitive)` until you press `v`.
 
 ![Browsing 48 state resources grouped by module, filtering, and inspecting one](docs/demo-explorer.gif)
 
@@ -264,6 +265,7 @@ nothing is selected.
 | `PgUp` / `PgDn` | Page up / down |
 | `g` / `G` | Jump to first / last |
 | `Enter` | Inspect resource attributes (no-op on header rows) |
+| `v` | In the attribute view: show / hide sensitive values |
 | `Space` | Select resource — or the whole module on a header row |
 | `c` | Clear selection |
 | `/` | Filter resources by address |
@@ -274,6 +276,12 @@ nothing is selected.
 | `D` | Remove from state (`state rm`, accepts module addresses) |
 | `r` | Refresh state |
 | `Esc` / `q` | Close |
+
+The attribute view hides every value the state file lists as sensitive —
+values fed from a `sensitive = true` variable, and provider-sensitive
+attributes such as `random_password.result` where the state records them — as
+`tofu state show` does. Revealing them with `v` lasts only until you leave that
+resource.
 
 Operations launched from the state explorer appear on the Run screen task
 board, joining the existing session or creating one. A targeted task shows a
