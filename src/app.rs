@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::discovery;
@@ -167,8 +167,21 @@ pub enum Modal {
     CancelTasks(Vec<usize>),
     ClearTasks,
     Reset,
+    /// Leaving with tasks still active. Two stages, told apart by
+    /// `TaskEngine::is_shutting_down`: first a confirmation, then (once the
+    /// tasks have been interrupted) a wait for them to stop.
     Quit,
 }
+
+/// How long a shutdown started by a signal waits for interrupted tasks to
+/// exit by themselves before SIGKILLing them. A signal means nobody may be
+/// watching — a SIGHUP means the terminal is gone — so, unlike a quit from
+/// the keyboard, the wait has to end without anyone pressing a key.
+pub const SIGNAL_GRACE: Duration = Duration::from_secs(30);
+
+/// How long after that SIGKILL rug keeps waiting for the tasks to be reaped
+/// before it exits regardless.
+pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Detail view for a single resource instance — the drill-down from the list.
 pub struct ResourceDetail {
@@ -600,6 +613,10 @@ pub struct App {
     /// Display-row layout cache for the Run output pane, kept in sync with
     /// the display task/geometry every render pass (`sync_output_layout`).
     pub output_layout: OutputLayout,
+    /// When a shutdown started by a signal gives up on graceful exits and
+    /// SIGKILLs what is left (`shutdown_tick`). `None` for a quit from the
+    /// keyboard: the user is there to escalate.
+    pub shutdown_deadline: Option<Instant>,
 }
 
 impl App {
@@ -624,6 +641,7 @@ impl App {
             state_explorer: None,
             session: None,
             output_layout: OutputLayout::default(),
+            shutdown_deadline: None,
         }
     }
 
@@ -2312,6 +2330,64 @@ impl App {
         }
     }
 
+    // ── Quit and shutdown ────────────────────────────────────────────────────
+
+    /// One press of a quit key (`q` or Ctrl-C). Returns true when rug should
+    /// leave now because nothing is active.
+    ///
+    /// With active tasks, each press goes one step further and no step is
+    /// skipped: open the Quit modal (the tasks keep running, and `Esc` backs
+    /// out); interrupt every task and wait for them to stop
+    /// (`TaskEngine::shutdown`); SIGKILL whatever is still there. Leaving
+    /// without the middle step would let the runtime's `kill_on_drop`
+    /// SIGKILL a running apply with no chance to release its state lock.
+    pub fn quit_step(&mut self) -> bool {
+        if self.active_tasks().is_empty() {
+            return true;
+        }
+        if self.engine.is_shutting_down() {
+            self.engine.force_shutdown();
+        } else if matches!(self.modal, Some(Modal::Quit)) {
+            self.engine.shutdown();
+        } else {
+            self.modal = Some(Modal::Quit);
+        }
+        false
+    }
+
+    /// Start a shutdown nobody confirmed — a termination signal arrived, or
+    /// the terminal stopped working: interrupt every task now and SIGKILL
+    /// what is left at `kill_at`. The Quit modal goes up so a terminal that
+    /// is still there shows what rug is waiting for.
+    pub fn begin_shutdown(&mut self, kill_at: Instant) {
+        self.modal = Some(Modal::Quit);
+        self.engine.shutdown();
+        self.shutdown_deadline = Some(
+            self.shutdown_deadline
+                .map_or(kill_at, |deadline| deadline.min(kill_at)),
+        );
+    }
+
+    /// Advance a shutdown in progress; call once per event-loop pass.
+    /// Returns true when the loop should exit: every task is gone, or
+    /// `KILL_GRACE` has passed since the deadline's SIGKILL and waiting any
+    /// longer would only keep rug alive on a terminal nobody is at.
+    pub fn shutdown_tick(&mut self, now: Instant) -> bool {
+        if !self.engine.is_shutting_down() {
+            return false;
+        }
+        if !self.engine.has_active_tasks() {
+            return true;
+        }
+        let Some(deadline) = self.shutdown_deadline else {
+            return false;
+        };
+        if now >= deadline {
+            self.engine.force_shutdown();
+        }
+        now >= deadline + KILL_GRACE
+    }
+
     // ── Event processing ─────────────────────────────────────────────────────
 
     /// Drain pending task events (non-blocking).
@@ -3096,5 +3172,171 @@ mod tests {
 
         assert!(!app.run_selection_begin_from_pending());
         assert!(app.session.as_ref().unwrap().selection.is_none());
+    }
+
+    // ── Quit and shutdown ──────────────────────────────────────────────────
+
+    /// App whose engine spawns `sh`, with one `sh -c <script>` task pushed
+    /// and already past its `echo ready` (so its traps are installed).
+    #[cfg(unix)]
+    async fn sh_app_running(dir: PathBuf, script: &str) -> (App, usize) {
+        let mut app = echo_app_at(dir.clone());
+        app.engine = TaskEngine::new("sh".to_string(), 1);
+        let id = app.engine.push_task(TaskSpec {
+            module_path: dir,
+            module_name: "app".to_string(),
+            command: "-c".to_string(),
+            args: vec![script.to_string()],
+            plan_output: None,
+            targets: Vec::new(),
+            apply_plan: None,
+        });
+        let ready = async {
+            while !app
+                .engine
+                .task(id)
+                .unwrap()
+                .output_lines
+                .iter()
+                .any(|l| l == "ready")
+            {
+                app.engine.next_update().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("child did not start within 10s");
+        (app, id)
+    }
+
+    /// Let the engine process events for `window` without expecting it to
+    /// settle; used to show a task is *still* in a given state.
+    #[cfg(unix)]
+    async fn pump(app: &mut App, window: Duration) {
+        let _ = tokio::time::timeout(window, async {
+            loop {
+                app.engine.next_update().await;
+            }
+        })
+        .await;
+    }
+
+    /// With nothing active, a quit key leaves at once and opens no modal.
+    #[test]
+    fn quit_with_nothing_active_leaves_immediately() {
+        let mut app = echo_app_at(PathBuf::from("/tmp/app"));
+        assert!(app.quit_step());
+        assert!(app.modal.is_none());
+        assert!(!app.engine.is_shutting_down());
+    }
+
+    /// The three quit-key presses with a task running, in order and with none
+    /// skipped: the first only asks (the task keeps running), the second
+    /// interrupts, and only the third SIGKILLs a task that ignored the
+    /// interrupt. rug leaves when the task is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_asks_then_interrupts_then_kills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, id) = sh_app_running(
+            tmp.path().to_path_buf(),
+            "trap '' INT; echo ready; sleep 30",
+        )
+        .await;
+
+        assert!(!app.quit_step());
+        assert!(matches!(app.modal, Some(Modal::Quit)));
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Running);
+        assert!(!app.shutdown_tick(Instant::now()));
+
+        assert!(!app.quit_step());
+        pump(&mut app, Duration::from_millis(300)).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelling);
+        // A keyboard quit has no deadline: it waits for the user.
+        assert!(app.shutdown_deadline.is_none());
+        assert!(!app.shutdown_tick(Instant::now() + SIGNAL_GRACE + KILL_GRACE));
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelling);
+
+        assert!(!app.quit_step());
+        drain_engine(&mut app).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelled);
+        assert!(app.shutdown_tick(Instant::now()));
+    }
+
+    /// Backing out of the Quit modal before confirming leaves the task
+    /// untouched and rug running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dismissing_the_quit_modal_cancels_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, id) =
+            sh_app_running(tmp.path().to_path_buf(), "echo ready; exec sleep 30").await;
+
+        assert!(!app.quit_step());
+        app.modal = None; // Esc
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Running);
+        assert!(!app.engine.is_shutting_down());
+        assert!(!app.shutdown_tick(Instant::now()));
+
+        app.engine.cancel_task(id);
+        drain_engine(&mut app).await;
+    }
+
+    /// A signal's shutdown interrupts without asking and is bounded: nothing
+    /// is killed before the deadline, a task that ignored the interrupt is
+    /// SIGKILLed at it, and `KILL_GRACE` later rug stops waiting regardless.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_shutdown_kills_at_the_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, id) = sh_app_running(
+            tmp.path().to_path_buf(),
+            "trap '' INT; echo ready; sleep 30",
+        )
+        .await;
+        let now = Instant::now();
+        let deadline = now + SIGNAL_GRACE;
+
+        app.begin_shutdown(deadline);
+        assert!(matches!(app.modal, Some(Modal::Quit)));
+        assert!(!app.shutdown_tick(now));
+        pump(&mut app, Duration::from_millis(300)).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelling);
+
+        // Just short of the deadline: still waiting, still not killed.
+        assert!(!app.shutdown_tick(deadline - Duration::from_millis(1)));
+        pump(&mut app, Duration::from_millis(300)).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelling);
+
+        // A later signal cannot push the deadline back.
+        app.begin_shutdown(deadline + Duration::from_secs(60));
+        assert_eq!(app.shutdown_deadline, Some(deadline));
+
+        // Past the deadline but with the task not yet reaped: the kill goes
+        // out, and only once KILL_GRACE is also up does rug give up on it.
+        assert!(!app.shutdown_tick(deadline));
+        assert!(app.shutdown_tick(deadline + KILL_GRACE));
+
+        drain_engine(&mut app).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelled);
+        assert!(app.shutdown_tick(now));
+    }
+
+    /// A shutdown ends an explorer operation's chain: the address that would
+    /// have run next is recorded as cancelled instead of spawning a task
+    /// that outlives the quit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_stops_a_chained_explorer_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _id) =
+            sh_app_running(tmp.path().to_path_buf(), "echo ready; exec sleep 30").await;
+
+        app.begin_shutdown(Instant::now() + SIGNAL_GRACE);
+        let late = app.push_task_for(0, "taint", vec!["a.b".to_string()], None, vec![], None);
+        assert_eq!(app.engine.task(late).unwrap().status, TaskStatus::Cancelled);
+
+        drain_engine(&mut app).await;
+        assert!(app.shutdown_tick(Instant::now()));
     }
 }

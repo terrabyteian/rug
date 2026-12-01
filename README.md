@@ -110,6 +110,16 @@ covers — nothing sneaks in.
   matter where you run from. See [Configuration](#configuration).
 - **Arbitrary subcommands** — `rug exec validate --all` runs anything the
   binary supports.
+- **Clean shutdown** — quitting, `Ctrl-C`, a `kill`, a CI cancel or a dropped
+  ssh session interrupts running tasks so terraform can release its state
+  locks before rug exits. See [Quitting](#quitting) and
+  [Stopping a headless run](#stopping-a-headless-run).
+- **Never waits on a prompt** — tasks run without access to your terminal, and
+  with `TF_INPUT=0` unless you set `TF_INPUT` yourself. A variable with no
+  value is an error in the task's output, not a prompt nobody can see, and
+  anything terraform launches that would ask on the terminal (an ssh key
+  passphrase during `init`, say) fails instead of hanging — load keys into
+  `ssh-agent` first.
 
 ## Headless mode
 
@@ -148,8 +158,28 @@ rug --dir infra/ exec validate --all
 rug --dir infra/ list
 ```
 
-**Exit codes:** rug exits `0` when every task succeeds, and `1` when any task
-fails or no modules match the filter — a failed plan fails the pipeline.
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| `0` | Every task succeeded |
+| `1` | A task failed, or no modules matched the filter — a failed plan fails the pipeline |
+| `130` / `143` / `129` | rug was stopped by SIGINT (`Ctrl-C`) / SIGTERM / SIGHUP: `128` plus the signal number |
+
+### Stopping a headless run
+
+`Ctrl-C`, a CI job cancel or timeout (SIGTERM) or a closed terminal (SIGHUP)
+does not abandon terraform mid-run. rug sends every running task a single
+interrupt — what one `Ctrl-C` does to terraform run by hand — so it stops
+gracefully and releases its state lock. rug keeps streaming output until every
+task has exited, prints how many were cancelled, and exits with the signal's
+code from the table above. Tasks that had not started yet never start.
+
+Send the signal a second time to kill whatever is still running. That is a
+hard kill: terraform gets no chance to clean up and can leave a state lock
+behind. rug never escalates by itself in headless mode, so if your CI kills a
+cancelled job after a grace period, make that period long enough for terraform
+to finish the operation it is in the middle of.
 
 ## Configuration
 
@@ -216,7 +246,7 @@ back into the running session. The minimum usable terminal size is 40×10.
 | `s` | State explorer for the highlighted module |
 | `r` / `R` | Refresh modules / reset session |
 | `?` | Help |
-| `q` / `Ctrl-C` | Quit |
+| `q` / `Ctrl-C` | Quit — asks first while tasks are running ([Quitting](#quitting)) |
 
 **Run screen**
 
@@ -242,7 +272,7 @@ back into the running session. The minimum usable terminal size is 40×10.
 | `s` | State explorer for the highlighted module |
 | `Esc` | Clear an active selection, then back to Select / exit fullscreen |
 | `?` | Help |
-| `q` / `Ctrl-C` | Quit |
+| `q` / `Ctrl-C` | Quit — asks first while tasks are running ([Quitting](#quitting)) |
 
 Selected text is copied two ways at once: to the system clipboard, and as an
 OSC 52 escape so the copy also works over SSH and inside tmux
@@ -291,6 +321,23 @@ the plan was targeted — `P:{age}·T{n}` — and applying such a plan warns you
 the confirm dialog and lists exactly which addresses the apply covers. Targeted
 apply and destroy launched from the explorer run `-target=…` directly and never
 consume the cached plan.
+
+### Quitting
+
+With nothing running, `q` or `Ctrl-C` exits at once. With tasks running,
+quitting is as careful as `C`:
+
+1. The first `q` asks. The tasks keep running, and `Esc` goes back to them.
+2. A second `q` interrupts every task and waits: the dialog lists what is
+   still shutting down, and rug exits by itself when the last task stops.
+3. A third `q` kills what is left without waiting, which can leave a state
+   lock behind.
+
+A `kill` (SIGTERM) or a lost terminal (SIGHUP: a dropped ssh connection, a
+closed multiplexer pane) goes straight to step 2 — tasks are interrupted, the
+terminal is restored, and rug exits with the signal's
+[exit code](#headless-subcommands). Nobody may be there to press `q` again, so
+tasks still running 30 seconds later are killed.
 
 ## Supported platforms
 

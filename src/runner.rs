@@ -1,20 +1,76 @@
+use std::ffi::OsStr;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::plan_cache::PlanHandle;
 use crate::task::{CancelHandle, TaskEvent, TaskEventSender};
 
+/// How long a force-killed task keeps waiting for its output pipes to close.
+/// SIGKILL takes the whole process group, so they normally close at once; a
+/// descendant that left the group (a daemon it started) can hold them open
+/// indefinitely, and a kill must still end the task.
+const KILL_DRAIN: Duration = Duration::from_secs(2);
+
+/// The environment override that tells the binary not to prompt, or `None`
+/// when the user already set `TF_INPUT` themselves (their value wins).
+///
+/// A flag would be the obvious tool, but `-input=false` is only accepted by
+/// some subcommands and `rug exec` runs arbitrary ones; `TF_INPUT` is read by
+/// all of them. Takes the current value as a parameter so tests need not
+/// touch the process environment.
+pub fn no_prompt_env(user_tf_input: Option<&OsStr>) -> Option<(&'static str, &'static str)> {
+    match user_tf_input {
+        Some(_) => None,
+        None => Some(("TF_INPUT", "0")),
+    }
+}
+
+/// Send `sig` to the child's whole process group (the child leads it — see
+/// the `setsid` in `spawn_task`), reaching the providers and provisioner
+/// scripts under terraform exactly as a terminal Ctrl-C would.
+///
+/// Only call this while the child is unreaped: until then its pid, and so the
+/// group id, cannot have been reused by an unrelated process.
+#[cfg(unix)]
+fn signal_group(pid: Option<u32>, sig: libc::c_int) {
+    let Some(pid) = pid else { return };
+    // SAFETY: killpg is a plain syscall; a group that is already gone just
+    // yields ESRCH, which there is nothing to do about.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, sig);
+    }
+}
+
+// NOTE: no non-unix cancel path; SIGINT escalation is unix-only by design.
+#[cfg(not(unix))]
+fn signal_group(_pid: Option<u32>, _sig: i32) {}
+
+#[cfg(unix)]
+const SIGINT: libc::c_int = libc::SIGINT;
+#[cfg(unix)]
+const SIGKILL: libc::c_int = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGINT: i32 = 2;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 9;
+
 /// Spawn a task in a background tokio task, emitting events to `tx`.
 ///
+/// The child never sees rug's terminal: stdin is `/dev/null`, `TF_INPUT=0`
+/// tells terraform not to prompt, and it runs in a session of its own, so the
+/// only signals it gets are the ones sent here.
+///
 /// Returns a `CancelHandle` with two escalation levels:
-/// 1. `cancel()` → sends SIGINT (same as Ctrl+C); waits indefinitely for the
-///    process to exit gracefully so tofu can release locks and print its
-///    interrupt message.
-/// 2. `force_kill()` → sends SIGKILL immediately if the process is still
-///    running after a graceful-cancel request.
+/// 1. `cancel()` → sends one SIGINT to the child's process group (what a
+///    Ctrl+C in a terminal does); waits indefinitely for the process to exit
+///    gracefully so tofu can release locks and print its interrupt message.
+/// 2. `force_kill()` → sends SIGKILL to the group immediately if the process
+///    is still running after a graceful-cancel request.
 #[allow(clippy::too_many_arguments)] // subprocess spawn params; a struct would just move the noise
 pub fn spawn_task(
     task_id: usize,
@@ -51,26 +107,58 @@ pub fn spawn_task(
         cmd.arg(&command)
             .args(&args)
             .current_dir(&module_path)
+            // Never rug's stdin: a terraform prompt would block forever on
+            // input nobody knows it wants (the prompt has no trailing
+            // newline, so `forward_lines` never shows it), and in the TUI the
+            // child would be reading the same tty as the key handler.
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some((key, value)) = no_prompt_env(std::env::var_os("TF_INPUT").as_deref()) {
+            cmd.env(key, value);
+        }
 
-        // Hand the plan fd to the child: `args` already reference it as
-        // /dev/fd/N (same number in the child — fds are inherited across
-        // fork, and holding `plan_fd` here pins the number until the child
-        // has exited). The fd stays CLOEXEC in the parent so other children
-        // never see it; only this child clears the flag, post-fork.
+        // The plan fd, if any: `args` already reference it as /dev/fd/N (same
+        // number in the child — fds are inherited across fork, and holding
+        // `plan_fd` here pins the number until the child has exited). The fd
+        // stays CLOEXEC in the parent so other children never see it; only
+        // this child clears the flag, post-fork.
         #[cfg(unix)]
-        if let Some(handle) = plan_fd.as_ref() {
-            // Start at offset 0: macOS /dev/fd/N opens share this fd's offset.
-            handle.rewind();
-            let raw = handle.raw_fd();
+        {
+            let plan_raw = plan_fd.as_ref().map(|handle| {
+                // Start at offset 0: macOS /dev/fd/N opens share this fd's offset.
+                handle.rewind();
+                handle.raw_fd()
+            });
             // SAFETY: the closure runs in the forked child before exec and
-            // only calls fcntl, which is async-signal-safe.
+            // only calls setsid and fcntl, which are async-signal-safe.
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
+                    // A session of its own, for two reasons.
+                    //
+                    // Signals: a terminal sends Ctrl-C (and SIGHUP on hangup)
+                    // to the whole foreground process group. Were the child in
+                    // rug's group it would get that SIGINT directly *and* the
+                    // one rug forwards as a cancel — and terraform treats a
+                    // second interrupt as "stop now, skip the cleanup". Out of
+                    // the group, rug is the only sender and sends exactly one.
+                    // It also makes the child a group leader, so that one
+                    // signal can be addressed to terraform's whole process
+                    // tree (`signal_group`).
+                    //
+                    // The terminal: with no controlling tty, nothing under the
+                    // child can prompt on /dev/tty either (ssh asking for a
+                    // passphrase during `init`, say). That fails fast instead
+                    // of hanging — a mere background process group would be
+                    // stopped by SIGTTIN the moment it tried to read.
+                    if libc::setsid() == -1 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                    if let Some(raw) = plan_raw {
+                        if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
                     Ok(())
                 });
@@ -102,8 +190,8 @@ pub fn spawn_task(
         let tx_out = tx.clone();
         let tx_err = tx.clone();
 
-        let out_task = tokio::spawn(forward_lines(stdout, task_id, tx_out));
-        let err_task = tokio::spawn(forward_lines(stderr, task_id, tx_err));
+        let mut out_task = tokio::spawn(forward_lines(stdout, task_id, tx_out));
+        let mut err_task = tokio::spawn(forward_lines(stderr, task_id, tx_err));
 
         let success = tokio::select! {
             // Natural completion.
@@ -116,31 +204,34 @@ pub fn spawn_task(
             // Graceful cancel: send SIGINT then wait indefinitely.
             // A second escalation (force_kill) can arrive via sigkill_rx.
             _ = &mut sigint_rx => {
-                if let Some(pid) = pid {
-                    // NOTE: no non-unix cancel path; SIGINT escalation is unix-only by design.
-                    #[cfg(unix)]
-                    unsafe { libc::kill(pid as i32, libc::SIGINT); }
-                }
+                signal_group(pid, SIGINT);
                 // Wait for graceful exit OR an explicit force-kill.
                 tokio::select! {
-                    _ = child.wait() => {},
-                    _ = sigkill_rx => {
-                        child.kill().await.ok();
-                        child.wait().await.ok();
+                    _ = child.wait() => {
+                        // Exited by itself; its output normally ends with it.
+                        // A descendant that ignored the interrupt can still
+                        // hold the pipes, so a force-kill stops the wait. It
+                        // sends nothing: the child is reaped, so its group id
+                        // is no longer ours to signal.
+                        tokio::select! {
+                            _ = async {
+                                (&mut out_task).await.ok();
+                                (&mut err_task).await.ok();
+                            } => {},
+                            _ = &mut sigkill_rx => {},
+                        }
+                    },
+                    _ = &mut sigkill_rx => {
+                        kill_group(&mut child, pid, out_task, err_task).await;
                     },
                 }
-                out_task.await.ok();
-                err_task.await.ok();
                 false
             },
 
             // Direct force-kill (e.g. second cancel before first completes,
             // or sigkill sent without a prior sigint).
             _ = &mut sigkill_rx => {
-                child.kill().await.ok();
-                child.wait().await.ok();
-                out_task.await.ok();
-                err_task.await.ok();
+                kill_group(&mut child, pid, out_task, err_task).await;
                 false
             },
         };
@@ -149,6 +240,26 @@ pub fn spawn_task(
     });
 
     CancelHandle::new(sigint_tx, sigkill_tx)
+}
+
+/// SIGKILL the child and everything in its process group, reap it, and give
+/// the output pipes `KILL_DRAIN` to close.
+async fn kill_group(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    out_task: JoinHandle<()>,
+    err_task: JoinHandle<()>,
+) {
+    // The group first, while the unreaped child still pins its id: killing
+    // only terraform would orphan its providers and provisioner scripts.
+    signal_group(pid, SIGKILL);
+    child.kill().await.ok();
+    child.wait().await.ok();
+    let _ = tokio::time::timeout(KILL_DRAIN, async {
+        out_task.await.ok();
+        err_task.await.ok();
+    })
+    .await;
 }
 
 /// Stream `pipe` to `tx` one line at a time until EOF.
@@ -193,5 +304,114 @@ mod tests {
             lines.push(line);
         }
         assert_eq!(lines, vec!["ok\u{fffd}", "after", "no newline"]);
+    }
+
+    /// rug only supplies `TF_INPUT` when the user has not: their value wins.
+    #[test]
+    fn no_prompt_env_defers_to_the_users_value() {
+        assert_eq!(no_prompt_env(None), Some(("TF_INPUT", "0")));
+        assert_eq!(no_prompt_env(Some(OsStr::new("1"))), None);
+        assert_eq!(no_prompt_env(Some(OsStr::new(""))), None);
+    }
+
+    /// Run `sh -c <script>` through `spawn_task`.
+    #[cfg(unix)]
+    fn spawn_sh(script: &str) -> (CancelHandle, crate::task::TaskEventReceiver) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_task(
+            0,
+            std::env::temp_dir(),
+            "m".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            vec![script.to_string()],
+            None,
+            tx,
+            Arc::new(Semaphore::new(1)),
+        );
+        (handle, rx)
+    }
+
+    /// The next output line, or `None` once the task has finished.
+    #[cfg(unix)]
+    async fn next_line(rx: &mut crate::task::TaskEventReceiver) -> Option<String> {
+        let next = async {
+            loop {
+                match rx.recv().await {
+                    Some(TaskEvent::Line { line, .. }) => return Some(line),
+                    Some(TaskEvent::Finished { .. }) | None => return None,
+                    Some(TaskEvent::Started { .. }) => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("no task event within 10s")
+    }
+
+    /// A child that reads stdin gets EOF at once instead of blocking on
+    /// whatever rug's own stdin happens to be (a terminal, when a developer
+    /// runs the tests): `cat` returns immediately and the script carries on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_stdin_is_null() {
+        let (_handle, mut rx) = spawn_sh("cat; echo eof");
+        assert_eq!(next_line(&mut rx).await.as_deref(), Some("eof"));
+        assert_eq!(next_line(&mut rx).await, None);
+    }
+
+    /// The child leads a session of its own — its session and process-group
+    /// ids are its own pid, not the test process's — which is what keeps a
+    /// terminal's Ctrl-C and hangup away from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_runs_in_its_own_session() {
+        // `exec`, so the pid printed is the process the cancel below ends.
+        let (mut handle, mut rx) = spawn_sh("echo $$; exec sleep 30");
+        let pid: libc::pid_t = next_line(&mut rx)
+            .await
+            .expect("no pid line")
+            .parse()
+            .unwrap();
+
+        // SAFETY: plain libc queries on a live child.
+        let (pgid, sid, ours) = unsafe { (libc::getpgid(pid), libc::getsid(pid), libc::getsid(0)) };
+        assert_eq!(pgid, pid, "child does not lead its process group");
+        assert_eq!(sid, pid, "child does not lead its session");
+        assert_ne!(sid, ours);
+
+        handle.cancel();
+        assert_eq!(next_line(&mut rx).await, None);
+    }
+
+    /// A force-kill takes the child's whole process group, not just the
+    /// binary: a background grandchild (terraform's providers and
+    /// provisioner scripts, in real life) is gone afterwards too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_kill_takes_the_whole_process_group() {
+        // The shell ignores the interrupt, so it is still alive — and still
+        // the group leader — when the kill arrives.
+        let (mut handle, mut rx) = spawn_sh("trap '' INT; sleep 30 & echo $!; wait");
+        let grandchild: libc::pid_t = next_line(&mut rx)
+            .await
+            .expect("no grandchild pid")
+            .parse()
+            .unwrap();
+
+        handle.cancel();
+        handle.force_kill();
+        assert_eq!(next_line(&mut rx).await, None);
+
+        // Killed with the group; poll until init has reaped it.
+        let gone = async {
+            // SAFETY: signal 0 only checks that the process exists.
+            while unsafe { libc::kill(grandchild, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("grandchild survived the force-kill");
     }
 }

@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod input;
 pub mod keybar;
 pub mod layout;
 pub mod output;
@@ -8,11 +9,13 @@ pub mod select;
 pub mod theme;
 pub mod widgets;
 
-/// Outcome of a screen-level key handler that the event loop must act on.
+/// Outcome of a key handler that the caller must act on.
 pub enum ScreenAction {
-    /// Nothing further for the loop to do.
+    /// Nothing further to do.
     None,
-    /// The user asked to quit (respect running tasks like the `q` binding).
+    /// From a screen's `handle_key`: the user pressed its quit key, which
+    /// `App::quit_step` then weighs against running tasks. From
+    /// `handle_key_event`: leave the event loop now.
     Quit,
 }
 
@@ -28,14 +31,28 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::{
     App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Screen,
+    SIGNAL_GRACE,
 };
+use crate::signals::{Signal, Signals};
 
-/// Run the full TUI event loop until the user quits.
-pub fn run_tui(app: &mut App) -> Result<()> {
+/// How long one event-loop pass waits for input before draining task events
+/// and signals again.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Run the full TUI event loop until the user quits or a signal stops rug.
+/// Returns the signal in the second case, once the tasks it interrupted are
+/// gone and the terminal is restored.
+pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
+    // Installed before the terminal is touched: from here on SIGINT, SIGTERM
+    // and SIGHUP are events for the loop below instead of an instant death
+    // that would leave the shell in raw mode on the alternate screen and
+    // orphan (or, on a hangup, kill) every running terraform.
+    let mut signals = Signals::install()?;
+
     // A panic unwinds past the restore below; without this hook it would
     // leave the shell in raw mode on the alternate screen with mouse capture
     // on, and the panic message would be invisible.
@@ -65,20 +82,30 @@ pub fn run_tui(app: &mut App) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = event_loop(&mut terminal, app);
+    // After the probe above, which reads its reply through the same reader.
+    let input = input::spawn(TICK);
+    let result = event_loop(&mut terminal, app, &mut signals, &input);
+    drop(input);
 
+    // Every step is attempted and none can fail the exit: after a hangup
+    // these writes all error, and a `?` on the first would skip the rest.
     // Pop before leaving the alternate screen (terminals may keep per-screen
-    // flag stacks); never let a failed pop skip restoring the terminal.
+    // flag stacks).
     if kitty_keys {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     }
-    disable_raw_mode()?;
-    execute!(
+    let _ = disable_raw_mode();
+    let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    );
+    let _ = terminal.show_cursor();
+    // Everything `Terminal`'s own drop would do is done. Left to run, it
+    // retries a failed `show_cursor` and reports the failure with
+    // `eprintln!` — which panics once stderr is gone too, turning a clean
+    // exit after a hangup into a crash.
+    std::mem::forget(terminal);
 
     result
 }
@@ -86,37 +113,99 @@ pub fn run_tui(app: &mut App) -> Result<()> {
 fn event_loop<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
-) -> Result<()> {
+    signals: &mut Signals,
+    input: &input::InputReader,
+) -> Result<Option<Signal>> {
+    // The first signal received; it decides the exit status.
+    let mut stopped_by: Option<Signal> = None;
+    // The error that took the terminal away, if that is what ended the run.
+    let mut terminal_error: Option<anyhow::Error> = None;
+    // The terminal is gone or presumed gone: stop drawing and reading, and
+    // only wait for the shutdown to finish.
+    let mut detached = false;
+
     loop {
         // Drain pending task events.
         app.drain_events();
 
-        terminal.draw(|f| draw(f, app))?;
+        while let Some(sig) = signals.try_recv() {
+            if stopped_by.is_none() {
+                stopped_by = Some(sig);
+                // A hangup means there is no terminal left to draw on.
+                detached |= sig == Signal::Hangup;
+                app.begin_shutdown(Instant::now() + SIGNAL_GRACE);
+            } else {
+                // A second signal is the sender running out of patience.
+                app.engine.force_shutdown();
+            }
+        }
 
-        // Poll for input events with a short timeout so we keep draining task events.
-        if event::poll(Duration::from_millis(100))? {
-            // Drain everything already queued before the next render, so a burst
-            // of input doesn't cost one full draw per event.
-            loop {
-                match event::read()? {
-                    Event::Mouse(mouse) => handle_mouse(app, mouse),
-                    Event::Key(key) => {
-                        // The kitty keyboard protocol (enabled in a follow-up) can
-                        // deliver Release events; Press and Repeat both act.
-                        let quit = key.kind != KeyEventKind::Release
-                            && matches!(handle_key_event(terminal, app, key), ScreenAction::Quit);
-                        if quit {
-                            return Ok(());
-                        }
-                    }
-                    _ => {}
-                }
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
+        if app.shutdown_tick(Instant::now()) {
+            return match (stopped_by, terminal_error) {
+                (None, Some(e)) => Err(e),
+                (sig, _) => Ok(sig),
+            };
+        }
+
+        if detached {
+            std::thread::sleep(TICK);
+            continue;
+        }
+
+        match draw_and_read(terminal, app, input) {
+            Ok(ScreenAction::Quit) => return Ok(stopped_by),
+            Ok(ScreenAction::None) => {}
+            // The terminal failed. On a hangup this can beat the SIGHUP
+            // here, so it gets the same treatment: returning the error
+            // straight away would drop the runtime and SIGKILL every child
+            // (`kill_on_drop`) instead of interrupting them.
+            Err(e) => {
+                detached = true;
+                terminal_error.get_or_insert(e);
+                app.begin_shutdown(Instant::now() + SIGNAL_GRACE);
             }
         }
     }
+}
+
+/// One interactive pass: draw, then handle whatever input arrives within
+/// `TICK`. `ScreenAction::Quit` means leave the event loop now; an error
+/// means the terminal is unusable.
+fn draw_and_read<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    input: &input::InputReader,
+) -> Result<ScreenAction> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    terminal.draw(|f| draw(f, app))?;
+
+    // Wait for input with a short timeout so we keep draining task events.
+    let mut next = match input.events.recv_timeout(TICK) {
+        Ok(first) => Some(first),
+        Err(RecvTimeoutError::Timeout) => None,
+        Err(RecvTimeoutError::Disconnected) => Some(input::Input::Closed),
+    };
+    // Drain everything already queued before the next render, so a burst of
+    // input doesn't cost one full draw per event.
+    while let Some(received) = next {
+        match received {
+            input::Input::Event(Event::Mouse(mouse)) => handle_mouse(app, mouse),
+            input::Input::Event(Event::Key(key)) => {
+                // The kitty keyboard protocol (enabled in a follow-up) can
+                // deliver Release events; Press and Repeat both act.
+                let quit = key.kind != KeyEventKind::Release
+                    && matches!(handle_key_event(terminal, app, key), ScreenAction::Quit);
+                if quit {
+                    return Ok(ScreenAction::Quit);
+                }
+            }
+            input::Input::Event(_) => {}
+            input::Input::Closed => anyhow::bail!("the terminal closed"),
+        }
+        next = input.events.try_recv().ok();
+    }
+    Ok(ScreenAction::None)
 }
 
 /// Dispatch one key event against the app. Returns `ScreenAction::Quit`
@@ -126,15 +215,23 @@ fn handle_key_event<B: ratatui::backend::Backend>(
     app: &mut App,
     key: event::KeyEvent,
 ) -> ScreenAction {
-    // Ctrl-C: quit immediately if no tasks are running, otherwise
-    // surface the same confirmation overlay as `q`. A second Ctrl-C
-    // while the overlay is up forces the quit through.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        if matches!(app.modal, Some(Modal::Quit)) || app.active_tasks().is_empty() {
-            return ScreenAction::Quit;
+    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+
+    // A shutdown owns the keyboard, whatever is on screen: the tasks are
+    // already interrupted, so nothing can be started or backed out of. The
+    // quit keys escalate to a kill; everything else is swallowed. Leaving is
+    // the event loop's call (`App::shutdown_tick`), once the tasks are gone.
+    if app.engine.is_shutting_down() {
+        if ctrl_c || key.code == KeyCode::Char('q') {
+            app.quit_step();
         }
-        app.modal = Some(Modal::Quit);
         return ScreenAction::None;
+    }
+
+    // Ctrl-C works from anywhere and is `q` by another name: quit at once if
+    // no tasks are running, otherwise one step through the Quit modal.
+    if ctrl_c {
+        return quit_key(app);
     }
 
     // Min-size guard: below 40×10 the UI can't render, so swallow
@@ -145,10 +242,19 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         .unwrap_or(false)
     {
         if key.code == KeyCode::Char('q') {
-            if app.active_tasks().is_empty() {
-                return ScreenAction::Quit;
-            }
-            app.modal = Some(Modal::Quit);
+            return quit_key(app);
+        }
+        return ScreenAction::None;
+    }
+
+    // The Quit modal can go up over anything (Ctrl-C, above), including the
+    // fullscreen output and the state explorer, so it is handled before
+    // either: `q` confirms, Esc backs out and leaves the tasks running.
+    if matches!(app.modal, Some(Modal::Quit)) {
+        match key.code {
+            KeyCode::Char('q') => return quit_key(app),
+            KeyCode::Esc => app.modal = None,
+            _ => {}
         }
         return ScreenAction::None;
     }
@@ -196,17 +302,11 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         return ScreenAction::None;
     }
 
-    // Modal overlay intercepts all keys: Quit (q force-quits, Esc
-    // cancels); Confirm/CancelTasks/ClearTasks/Reset (y/Y/Enter act,
-    // anything else dismisses); Help (any key closes).
+    // Modal overlay intercepts all keys (Quit was handled above):
+    // Confirm/CancelTasks/ClearTasks/Reset (y/Y/Enter act, anything else
+    // dismisses); Help (any key closes).
     if app.modal.is_some() {
-        if matches!(app.modal, Some(Modal::Quit)) {
-            match key.code {
-                KeyCode::Char('q') => return ScreenAction::Quit,
-                KeyCode::Esc => app.modal = None,
-                _ => {}
-            }
-        } else if matches!(app.modal, Some(Modal::Confirm(_))) {
+        if matches!(app.modal, Some(Modal::Confirm(_))) {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     app.confirm_execute();
@@ -408,16 +508,19 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         Screen::Run => run::handle_key(app, key),
     };
     match action {
-        ScreenAction::Quit => {
-            if app.active_tasks().is_empty() {
-                return ScreenAction::Quit;
-            }
-            app.modal = Some(Modal::Quit);
-        }
-        ScreenAction::None => {}
+        ScreenAction::Quit => quit_key(app),
+        ScreenAction::None => ScreenAction::None,
     }
+}
 
-    ScreenAction::None
+/// A quit key was pressed: take one `App::quit_step`, and leave the event
+/// loop if that says nothing is left to wait for.
+fn quit_key(app: &mut App) -> ScreenAction {
+    if app.quit_step() {
+        ScreenAction::Quit
+    } else {
+        ScreenAction::None
+    }
 }
 
 /// Esc while the Run session is fullscreen: clear an active selection first;
@@ -653,6 +756,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     // Fullscreen output (Run session) takes over the full window.
     if app.session.as_ref().map(|s| s.fullscreen).unwrap_or(false) {
         run::render_fullscreen_output(f, area, app);
+        render_quit_over_takeover(f, area, app);
         return;
     }
 
@@ -675,6 +779,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
                 render_plan_queued_notice(f, area);
             }
         }
+        render_quit_over_takeover(f, area, app);
         return;
     }
 
@@ -1292,6 +1397,20 @@ fn render_reset_confirm(
     );
 }
 
+/// The Quit modal over a view that takes the whole window (fullscreen output,
+/// state explorer). It is the one modal that can be up there: Ctrl-C and a
+/// termination signal raise it from anywhere, and a shutdown that is waiting
+/// on tasks must say so whatever was on screen.
+fn render_quit_over_takeover(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
+    if matches!(app.modal, Some(Modal::Quit)) {
+        render_quit_wait(f, area, app);
+    }
+}
+
+/// The Quit modal. Three faces, following `App::quit_step`: a confirmation
+/// while tasks are still running untouched, the list of tasks rug is waiting
+/// on once they have been interrupted, and a plain "quit?" if they all
+/// finished while the confirmation was up.
 fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::{
         layout::Alignment,
@@ -1302,22 +1421,52 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
 
     let active = app.active_tasks();
     let all_done = active.is_empty();
+    let shutting_down = app.engine.is_shutting_down();
 
-    // Dynamic width: fit the longest name + command.
+    let header = if all_done {
+        "  All tasks finished — quit?"
+    } else if shutting_down {
+        "  Interrupted — waiting for tasks"
+    } else {
+        "  Tasks still running — quit?"
+    };
+
+    let bold = |color: Color| Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let footer: Vec<Span> = if all_done {
+        vec![
+            Span::styled("[q] Quit", bold(Color::Green)),
+            Span::raw("   "),
+            Span::styled("[Esc] Cancel", bold(Color::Green)),
+        ]
+    } else if shutting_down {
+        // No way back: the tasks have their interrupt already.
+        vec![
+            Span::styled("[q] Kill now", bold(Color::Red)),
+            Span::styled(" (can leave locks)", theme::dim()),
+        ]
+    } else {
+        vec![
+            Span::styled("[q] Cancel & quit", bold(Color::Yellow)),
+            Span::raw("   "),
+            Span::styled("[Esc] Stay", bold(Color::Green)),
+        ]
+    };
+
+    // Dynamic width: fit the longest task row, the header and the footer.
     let name_width = active
         .iter()
         .map(|t| t.module_name.len())
         .max()
         .unwrap_or(0);
     let cmd_width = active.iter().map(|t| t.command.len()).max().unwrap_or(0);
-    // 5 = "  X " icon prefix; 31 = footer width.
-    let content_w = (5 + name_width + 1 + cmd_width).max(31);
-
-    let header = if all_done {
-        "  All tasks finished — quit?"
-    } else {
-        "  Tasks still running — quit?"
-    };
+    let footer_w: usize = 2 + footer
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum::<usize>();
+    // 4 = "  X " icon prefix; 1 = gap between name and command.
+    let content_w = (4 + name_width + 1 + cmd_width)
+        .max(header.chars().count())
+        .max(footer_w);
 
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
@@ -1331,43 +1480,29 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
         lines.push(Line::from(vec![
             Span::raw(format!("  {} ", theme::status_icon(&task.status))),
             Span::styled(
-                format!("{:<width$}", task.module_name, width = name_width),
+                format!("{:<width$} ", task.module_name, width = name_width),
                 Style::default().fg(Color::Cyan),
             ),
             Span::raw(task.command.clone()),
         ]));
     }
 
-    let (quit_label, quit_color) = if all_done {
-        ("[q] Quit", Color::Green)
-    } else {
-        ("[q] Force quit", Color::Red)
-    };
-
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            quit_label,
-            Style::default().fg(quit_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled(
-            "[Esc] Cancel",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
+    let mut footer_line = vec![Span::raw("  ")];
+    footer_line.extend(footer);
+    lines.push(Line::from(footer_line));
 
     let title = if all_done {
         " Quit? ".to_string()
-    } else {
+    } else if shutting_down {
         format!(" Quitting — {} task(s) remaining ", active.len())
+    } else {
+        format!(" Quit? — {} task(s) running ", active.len())
     };
 
     let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
+    // +1: a column of breathing room before the right border.
+    let width = (content_w + 3).min(area.width as usize) as u16;
     let popup = layout::popup_rect(width, height, area);
 
     f.render_widget(Clear, popup);
@@ -3609,5 +3744,66 @@ mod tests {
             !app.session.as_ref().unwrap().fullscreen,
             "second Esc should exit fullscreen"
         );
+    }
+
+    // ── Quit modal ─────────────────────────────────────────────────────────
+
+    /// A Run session with one fake running task (no process behind it).
+    fn quit_demo_app() -> App {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, vec!["working".to_string()]);
+        app
+    }
+
+    /// Each face of the Quit modal draws at every size, down to the 40×10
+    /// floor, with its action label intact: the confirmation, the wait after
+    /// the tasks have been interrupted, and "all finished".
+    #[test]
+    fn quit_modal_renders_at_all_sizes() {
+        for &(w, h) in SIZES {
+            let mut app = quit_demo_app();
+            assert!(!app.quit_step());
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("Tasks still running"), "confirm at {w}×{h}");
+            assert!(s.contains("[q] Cancel & quit"), "confirm keys at {w}×{h}");
+            assert!(s.contains("[Esc] Stay"), "confirm keys at {w}×{h}");
+            assert!(s.contains("mod0 apply"), "task row at {w}×{h}");
+
+            assert!(!app.quit_step());
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("waiting for tasks"), "shutdown at {w}×{h}");
+            assert!(s.contains("[q] Kill now"), "shutdown keys at {w}×{h}");
+            assert!(s.contains("1 task(s) remaining"), "title at {w}×{h}");
+            // The tasks are already interrupted: there is nothing to go back to.
+            assert!(!s.contains("[Esc]"), "no way back at {w}×{h}");
+
+            let mut app = quit_demo_app();
+            assert!(!app.quit_step());
+            app.engine.tasks[0].status = TaskStatus::Success;
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("All tasks finished"), "done at {w}×{h}");
+            assert!(s.contains("[q] Quit"), "done keys at {w}×{h}");
+        }
+    }
+
+    /// The Quit modal shows over the views that take the whole window, since
+    /// Ctrl-C and a termination signal can raise it there.
+    #[test]
+    fn quit_modal_shows_over_fullscreen_and_explorer() {
+        let mut app = quit_demo_app();
+        app.session.as_mut().unwrap().fullscreen = true;
+        app.begin_shutdown(Instant::now());
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("[q] Kill now"), "over fullscreen at {w}×{h}");
+        }
+
+        let mut app = demo_explorer_app();
+        app.modal = Some(Modal::Quit);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("[q] Quit"), "over explorer at {w}×{h}");
+        }
     }
 }

@@ -6,6 +6,7 @@ mod lock;
 mod module;
 mod plan_cache;
 mod runner;
+mod signals;
 mod state;
 mod task;
 mod ui;
@@ -13,7 +14,9 @@ mod util;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use app::App;
 use config::Config;
@@ -105,8 +108,11 @@ fn raise_nofile_soft_limit() {
     }
 }
 
+/// Exit status: `0` on success; `1` for any error (`Err`, printed as
+/// `Error: …`); `128 + signal` when a signal ended the run, returned as a
+/// value so the terminal is restored and every child reaped before rug goes.
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     #[cfg(unix)]
     raise_nofile_soft_limit();
 
@@ -132,7 +138,11 @@ async fn main() -> Result<()> {
                 anyhow::bail!("No terraform root modules found under {}", root.display());
             }
             let mut app = App::new(config, root.clone(), root_modules);
-            ui::run_tui(&mut app)?;
+            if let Some(sig) = ui::run_tui(&mut app)? {
+                // The terminal is restored by now, so this is safe to print.
+                warn(&format!("rug: stopped by {}", sig.name()));
+                return Ok(ExitCode::from(sig.exit_code()));
+            }
         }
 
         Some(Commands::List) => {
@@ -151,13 +161,13 @@ async fn main() -> Result<()> {
         }
 
         Some(Commands::Init(args)) => {
-            run_headless_cmd(&config, &all_modules, "init", &[], &args, false).await?;
+            return run_headless_cmd(&config, &all_modules, "init", &[], &args, false).await;
         }
         Some(Commands::Plan(args)) => {
-            run_headless_cmd(&config, &all_modules, "plan", &[], &args, false).await?;
+            return run_headless_cmd(&config, &all_modules, "plan", &[], &args, false).await;
         }
         Some(Commands::Apply(args)) => {
-            run_headless_cmd(
+            return run_headless_cmd(
                 &config,
                 &all_modules,
                 "apply",
@@ -165,10 +175,10 @@ async fn main() -> Result<()> {
                 &args,
                 true,
             )
-            .await?;
+            .await;
         }
         Some(Commands::Destroy(args)) => {
-            run_headless_cmd(
+            return run_headless_cmd(
                 &config,
                 &all_modules,
                 "destroy",
@@ -176,7 +186,7 @@ async fn main() -> Result<()> {
                 &args,
                 true,
             )
-            .await?;
+            .await;
         }
         Some(Commands::Exec(e)) => {
             let ra = RunArgs {
@@ -184,11 +194,29 @@ async fn main() -> Result<()> {
                 filter: e.filter,
                 yes: true,
             };
-            run_headless_cmd(&config, &all_modules, &e.subcommand, &e.extra, &ra, false).await?;
+            return run_headless_cmd(&config, &all_modules, &e.subcommand, &e.extra, &ra, false)
+                .await;
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Write one line to stdout, ignoring a failed write.
+///
+/// `println!` panics when stdout is gone, and headless mode has to keep
+/// draining after exactly that: on a SIGHUP the terminal is dead while the
+/// children are still shutting down. A panic there would drop the runtime
+/// and SIGKILL them (`kill_on_drop`) halfway through releasing their locks.
+fn emit(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+/// `emit` for stderr: rug's own notices, kept out of the per-module stream.
+fn warn(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 async fn run_headless_cmd(
@@ -198,7 +226,7 @@ async fn run_headless_cmd(
     extra_args: &[String],
     run_args: &RunArgs,
     needs_confirm: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let filter = run_args.filter.as_deref().unwrap_or("");
     let modules: Vec<&module::Module> = all_modules
         .iter()
@@ -261,14 +289,29 @@ fn confirm_headless(command: &str, modules: &[&module::Module]) -> Result<()> {
 ///   here, because every module in `modules` has a distinct path, so at most
 ///   one task per module is ever pushed — semantics match the old
 ///   implementation, which had no queueing at all.
+///
+/// SIGINT, SIGTERM and SIGHUP do not end the run by themselves: the first
+/// one interrupts every task (`TaskEngine::shutdown`) and the loop keeps
+/// streaming until the children have exited; a second one SIGKILLs them.
+/// There is deliberately no timer between the two — whoever sent the signal
+/// (a person, a CI runner with its own kill timeout) owns the decision to
+/// stop waiting for terraform. An interrupted run returns `128 + signal`
+/// whatever the individual tasks did: it did not finish, and a caller needs
+/// to tell that from terraform failing (`1`).
 async fn run_headless(
     config: &Config,
     modules: &[&module::Module],
     command: &str,
     extra_args: &[String],
-) -> Result<()> {
+) -> Result<ExitCode> {
     use engine::{EngineUpdate, TaskEngine, TaskSpec};
     use task::TaskStatus;
+
+    // Before the first spawn, so there is never a child without a handler
+    // looking after it — and after the confirmation prompt, where Ctrl-C
+    // should still just abort.
+    let mut signals = signals::Signals::install().context("installing signal handlers")?;
+    let mut stopped_by = None;
 
     let mut engine = TaskEngine::new(config.binary.clone(), config.parallelism);
 
@@ -288,33 +331,60 @@ async fn run_headless(
         .collect();
 
     while engine.has_active_tasks() {
-        match engine.next_update().await {
-            Some(EngineUpdate::Line { task_id }) => {
-                if let Some(task) = engine.task(task_id) {
-                    if let Some(line) = task.output_lines.last() {
-                        println!("[{}] {}", task.module_name, line);
+        tokio::select! {
+            update = engine.next_update() => match update {
+                Some(EngineUpdate::Line { task_id }) => {
+                    if let Some(task) = engine.task(task_id) {
+                        if let Some(line) = task.output_lines.last() {
+                            emit(&format!("[{}] {}", task.module_name, line));
+                        }
                     }
                 }
+                Some(EngineUpdate::Started { .. }) | Some(EngineUpdate::Finished { .. }) => {}
+                // Channel closed unexpectedly (shouldn't happen — the engine
+                // holds its own sender for as long as it's alive).
+                None => break,
+            },
+            sig = signals.recv() => {
+                if stopped_by.is_none() {
+                    stopped_by = Some(sig);
+                    engine.shutdown();
+                    // A terminal echoes Ctrl-C as `^C` with no newline.
+                    if sig == signals::Signal::Interrupt && std::io::stderr().is_terminal() {
+                        warn("");
+                    }
+                    warn(&format!(
+                        "rug: {} received: interrupting tasks and waiting for them to exit \
+                         (signal again to kill them)",
+                        sig.name()
+                    ));
+                } else {
+                    engine.force_shutdown();
+                    warn(&format!("rug: {} received again: killing tasks", sig.name()));
+                }
             }
-            Some(EngineUpdate::Started { .. }) | Some(EngineUpdate::Finished { .. }) => {}
-            // Channel closed unexpectedly (shouldn't happen — the engine
-            // holds its own sender for as long as it's alive).
-            None => break,
         }
     }
 
-    let failed = task_ids
-        .iter()
-        .filter(|&&id| {
-            engine
-                .task(id)
-                .map(|t| t.status == TaskStatus::Failed)
-                .unwrap_or(false)
-        })
-        .count();
+    let count = |status: TaskStatus| {
+        task_ids
+            .iter()
+            .filter(|&&id| engine.task(id).is_some_and(|t| t.status == status))
+            .count()
+    };
+    let failed = count(TaskStatus::Failed);
+
+    if let Some(sig) = stopped_by {
+        warn(&format!(
+            "rug: stopped by {}: {} task(s) cancelled, {failed} failed",
+            sig.name(),
+            count(TaskStatus::Cancelled),
+        ));
+        return Ok(ExitCode::from(sig.exit_code()));
+    }
 
     if failed > 0 {
         anyhow::bail!("{failed} task(s) failed");
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

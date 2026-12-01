@@ -33,7 +33,7 @@ authoritative. `--skip-checks` is a recovery flag, not a workflow.
 ## Testing
 
 **All tests are inline**, in a `mod tests` at the bottom of the file they
-test — 13 files, ~155 `#[test]` plus 10 `#[tokio::test]`, no `tests/`
+test — 17 files, ~160 `#[test]` plus 22 `#[tokio::test]`, no `tests/`
 directory. Don't add a `tests/` file for something that could be a `mod tests`.
 
 **Seams are pure functions with the environment passed in.** `config.rs`
@@ -48,7 +48,12 @@ Filesystem tests build a `tempfile::tempdir()` and pass it in.
 `"false"` stand in for terraform (the `engine.rs` tests, `app.rs`'s
 `echo_app_at`); the
 tests are `#[cfg(unix)]` and every drain sits under a 10s
-`tokio::time::timeout` so a stuck engine fails instead of hanging.
+`tokio::time::timeout` so a stuck engine fails instead of hanging. Signal
+behaviour is tested with `sh -c` scripts (`engine.rs`'s `sh_spec`): a `trap`
+makes a child that cleans up on SIGINT or ignores it, and the script prints
+`ready` once the trap is installed so the test never signals too early. A
+script that should die on SIGINT must `exec` its last command — a shell
+interrupted between two commands waits for the next one to finish.
 
 **The render path is tested through `TestBackend`.** `ui/mod.rs` tests draw
 the real `draw()` into `ratatui::backend::TestBackend` (`draw_at`,
@@ -85,7 +90,9 @@ No `thiserror`. Three shapes, don't mix them:
   (`"no matching root modules found"`, `"{failed} task(s) failed"`), `.context`
   to name the phase or file; a present-but-malformed `rug.toml` is an error
   that names its path (`Config::from_file`). Headless exits `1` via `main`'s
-  `Result`, never `process::exit` (`main::run_headless`).
+  `Result`, never `process::exit` (`main::run_headless`); a run stopped by a
+  signal returns `ExitCode` `128 + signal` through the same path, so the
+  terminal is restored and children reaped before the process ends.
 - **Failure is data inside the TUI.** There is no statusline or message
   field. A failed read is a variant the draw pass renders:
   `StateContent::Error(String)` (drawn by the explorer in `ui/mod.rs`),
@@ -100,7 +107,10 @@ No `thiserror`. Three shapes, don't mix them:
 
 Don't `println!`/`eprintln!` from the TUI — the terminal is in raw mode. The
 only prints are headless (`main.rs`); the confirmation prompt goes to stderr so
-stdout stays a clean per-module stream.
+stdout stays a clean per-module stream. Anything printed while tasks may be
+running goes through `main::emit` / `main::warn`, which ignore a failed
+write: `println!` panics when the terminal is gone, and a panic there
+SIGKILLs the children a hangup was supposed to interrupt.
 
 ## Modules and visibility
 
@@ -108,9 +118,11 @@ Single crate. `main.rs` declares the modules and holds the clap surface and
 the headless driver; `app.rs` is the UI-agnostic state machine (`App`,
 `RunSession`, `StateExplorer`, `Modal`); `engine.rs` / `runner.rs` /
 `task.rs` / `plan_cache.rs` are the execution layer both front ends share;
+`signals.rs` turns SIGINT/SIGTERM/SIGHUP into values both front ends poll;
 `ui/mod.rs` owns terminal setup, the event loop, `draw` dispatch and every
 overlay, with `ui/select.rs` and `ui/run.rs` as the two screens (each exports
-`render` + `handle_key`). A new `ui/` module gets a `pub mod` line at the top
+`render` + `handle_key`) and `ui/input.rs` reading the terminal on its own
+thread. A new `ui/` module gets a `pub mod` line at the top
 of `ui/mod.rs` and nothing else.
 
 Visibility is **`pub` by default**: ~185 `pub fn` against 4 `pub(crate) fn`

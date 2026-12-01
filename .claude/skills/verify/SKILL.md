@@ -44,3 +44,25 @@ set winsize via TIOCSWINSZ, feed master output to `pyte.ByteStream`, snapshot
   (Esc clears an active selection first, then backs out / exits fullscreen)
 - Fullscreen: Enter on the board → bordered viewer; same selection/Esc rules
 - Quit paths: `q` from Select, Ctrl-C, quit modal when tasks are running
+  (`q` asks, `q` again interrupts and waits, a third `q` kills)
+- Signals: `kill -TERM`/`-INT` the rug pid, or close the pty master for a real
+  hangup (SIGHUP). rug must interrupt its tasks, restore the terminal (check
+  for `ESC[?1049l` and cooked termios on the pty) and exit `128 + signal`
+
+## Shutdown gotchas
+
+- **Real terraform stops too fast to watch.** To see rug wait, or escalate,
+  point `TF_BINARY` at a shell script that traps SIGINT: one that sleeps a
+  few seconds in the trap before exiting (slow shutdown), one with
+  `trap '' INT` (ignores the interrupt, so only the kill ends it). Have it
+  append to a log file — after a hangup that is the only output you can read.
+- **Headless Ctrl-C needs a pty.** Write `\x03` to the pty master so the tty
+  itself raises SIGINT; `kill -INT` skips the foreground-group delivery that
+  the double-interrupt hazard is about. Real tofu prints `Two interrupts
+  received` if it ever gets a second one.
+- **Check for leftovers by process group.** Each task's child leads its own
+  session, so list `ps -o pid,pgid,command` rows whose pgid is one of rug's
+  child pids, before and after. Other worktrees run `tofu` on this machine
+  too: never `pkill tofu`.
+- **A hung-up terminal is where crossterm spins.** After closing the pty,
+  check rug's `%cpu` stays near zero while it waits for its tasks.

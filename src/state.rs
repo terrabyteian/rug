@@ -335,11 +335,23 @@ fn is_remote_backend(module_path: &Path) -> bool {
 }
 
 /// Fetch state from a remote backend by running `<binary> state pull`.
+///
+/// Like a task's child, this one must not reach the terminal the TUI is
+/// drawing on: stdin is null and the binary is told not to prompt, so a
+/// backend that wants input fails with its error instead of waiting on
+/// keystrokes meant for rug. Unlike a task it is short, read-only and takes
+/// no state lock, so it stays in rug's process group and gets no cancel path.
 fn pull_remote_state(module_path: &Path, binary: &str) -> StateContent {
-    let output = std::process::Command::new(binary)
-        .args(["state", "pull"])
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(["state", "pull"])
         .current_dir(module_path)
-        .output();
+        .stdin(std::process::Stdio::null());
+    if let Some((key, value)) =
+        crate::runner::no_prompt_env(std::env::var_os("TF_INPUT").as_deref())
+    {
+        cmd.env(key, value);
+    }
+    let output = cmd.output();
 
     match output {
         Ok(out) if out.status.success() => {

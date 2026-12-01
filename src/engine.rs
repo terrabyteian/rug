@@ -83,6 +83,8 @@ pub struct TaskEngine {
     /// At most one pending task per module, waiting for the running task to
     /// finish. A new enqueue replaces (and cancels) any existing entry.
     module_queues: HashMap<PathBuf, QueuedTask>,
+    /// Set by `shutdown` and never cleared: from then on nothing new spawns.
+    shutting_down: bool,
 }
 
 impl TaskEngine {
@@ -98,6 +100,7 @@ impl TaskEngine {
             binary,
             running_modules: HashSet::new(),
             module_queues: HashMap::new(),
+            shutting_down: false,
         }
     }
 
@@ -105,9 +108,33 @@ impl TaskEngine {
     /// module is idle) or slot it as the single pending task for the module
     /// (replacing and cancelling any previously-queued task). Returns the
     /// new task's id.
+    ///
+    /// Once `shutdown` has been called the task is recorded as `Cancelled`
+    /// and never spawns.
     pub fn push_task(&mut self, spec: TaskSpec) -> usize {
         let task_id = self.next_task_id;
         self.next_task_id += 1;
+
+        if self.shutting_down {
+            // The spec's plan handles drop here (fd closed): a terminal row
+            // must not hold one.
+            self.tasks.push(Task {
+                id: task_id,
+                module_path: spec.module_path,
+                module_name: spec.module_name,
+                command: spec.command,
+                status: TaskStatus::Cancelled,
+                output_lines: Vec::new(),
+                started_at: None,
+                finished_at: Some(std::time::Instant::now()),
+                plan_output: None,
+                targets: spec.targets,
+                apply_plan: None,
+                resource_counts: None,
+                cancel_handle: None,
+            });
+            return task_id;
+        }
 
         let child_fd = spec.plan_output.clone().or_else(|| spec.apply_plan.clone());
 
@@ -354,6 +381,46 @@ impl TaskEngine {
         }
     }
 
+    /// Begin shutting the engine down: the first cancel level for every
+    /// active task (SIGINT to what is running, queued tasks dropped), and no
+    /// new task spawns from here on — a follow-up a front end chains off a
+    /// `Finished` update would otherwise outlive the shutdown that was meant
+    /// to end it. Tasks already `Cancelling` are left alone, so calling this
+    /// again never escalates. Both front ends leave through here; the caller
+    /// keeps draining events until `has_active_tasks` is false.
+    pub fn shutdown(&mut self) {
+        self.shutting_down = true;
+        let ids: Vec<usize> = self
+            .tasks
+            .iter()
+            .filter(|t| !t.status.is_terminal() && t.status != TaskStatus::Cancelling)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.cancel_task(id);
+        }
+    }
+
+    /// Escalate a shutdown: SIGKILL every task still `Cancelling`. A task
+    /// that was never interrupted is not touched — the engine never sends
+    /// SIGKILL first — so this is a no-op before `shutdown`.
+    pub fn force_shutdown(&mut self) {
+        let ids: Vec<usize> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Cancelling)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.cancel_task(id);
+        }
+    }
+
+    /// True once `shutdown` has been called.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
     pub fn task(&self, id: usize) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
     }
@@ -544,5 +611,171 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), drain)
             .await
             .expect("engine did not settle within 10s");
+    }
+
+    /// A `sh -c <script>` task in `dir`: the engine runs `binary command
+    /// args…`, so the binary is `sh` and the command is `-c`.
+    #[cfg(unix)]
+    fn sh_spec(dir: &std::path::Path, script: &str) -> TaskSpec {
+        TaskSpec {
+            module_path: dir.to_path_buf(),
+            module_name: "m".to_string(),
+            command: "-c".to_string(),
+            args: vec![script.to_string()],
+            plan_output: None,
+            targets: Vec::new(),
+            apply_plan: None,
+        }
+    }
+
+    /// Drain updates until task `id` has printed `line`, so a test only
+    /// signals a child whose traps are already installed.
+    #[cfg(unix)]
+    async fn wait_for_line(engine: &mut TaskEngine, id: usize, line: &str) {
+        let wait = async {
+            while !engine
+                .task(id)
+                .unwrap()
+                .output_lines
+                .iter()
+                .any(|l| l == line)
+            {
+                engine.next_update().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("child did not print the expected line within 10s");
+    }
+
+    /// Drain updates until nothing is active.
+    #[cfg(unix)]
+    async fn settle(engine: &mut TaskEngine) {
+        let drain = async {
+            while engine.has_active_tasks() {
+                engine.next_update().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("engine did not settle within 10s");
+    }
+
+    /// Keep draining for `window`; used to show a task is *still* running.
+    #[cfg(unix)]
+    async fn drain_for(engine: &mut TaskEngine, window: Duration) {
+        let _ = tokio::time::timeout(window, async {
+            loop {
+                engine.next_update().await;
+            }
+        })
+        .await;
+    }
+
+    /// The first cancel is an interrupt the child can act on: it runs its
+    /// cleanup, its output keeps streaming, and the task ends `Cancelled`
+    /// (not `Success`, even though the child exited 0).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_cancel_interrupts_and_lets_the_child_clean_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+        let id = engine.push_task(sh_spec(
+            tmp.path(),
+            "trap 'echo released; exit 0' INT; echo ready; while :; do sleep 0.05; done",
+        ));
+        wait_for_line(&mut engine, id, "ready").await;
+
+        engine.cancel_task(id);
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelling);
+        settle(&mut engine).await;
+
+        let task = engine.task(id).unwrap();
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        assert!(task.output_lines.iter().any(|l| l == "released"));
+    }
+
+    /// Cancel escalation: a child that ignores SIGINT survives the first
+    /// cancel (so level one really is not a kill) and stays `Cancelling`;
+    /// only the second cancel SIGKILLs it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_cancel_escalates_to_sigkill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+        let id = engine.push_task(sh_spec(tmp.path(), "trap '' INT; echo ready; sleep 30"));
+        wait_for_line(&mut engine, id, "ready").await;
+
+        engine.cancel_task(id);
+        drain_for(&mut engine, Duration::from_millis(300)).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelling);
+
+        engine.cancel_task(id);
+        settle(&mut engine).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    /// `shutdown` reaches every kind of active task — running, waiting for a
+    /// parallelism slot, and queued behind its module — and afterwards a new
+    /// task is recorded as `Cancelled` without ever spawning.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_every_task_and_refuses_new_ones() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+
+        let running = engine.push_task(sh_spec(a_dir.path(), "echo ready; exec sleep 30"));
+        let queued = engine.push_task(sh_spec(a_dir.path(), "echo must-not-run"));
+        let waiting = engine.push_task(sh_spec(b_dir.path(), "echo must-not-run"));
+        wait_for_line(&mut engine, running, "ready").await;
+
+        assert!(!engine.is_shutting_down());
+        engine.shutdown();
+        assert!(engine.is_shutting_down());
+        // Never spawned, so there is nothing to wait for.
+        assert_eq!(engine.task(queued).unwrap().status, TaskStatus::Cancelled);
+        settle(&mut engine).await;
+
+        for id in [running, queued, waiting] {
+            let task = engine.task(id).unwrap();
+            assert_eq!(task.status, TaskStatus::Cancelled);
+            assert!(!task.output_lines.iter().any(|l| l == "must-not-run"));
+        }
+
+        let handle = PlanHandle::anonymous().unwrap();
+        let mut late_spec = sh_spec(b_dir.path(), "echo must-not-run");
+        late_spec.plan_output = Some(handle.clone());
+        let late = engine.push_task(late_spec);
+        assert_eq!(engine.task(late).unwrap().status, TaskStatus::Cancelled);
+        assert!(!engine.has_active_tasks());
+        // The refused task kept no clone of its plan handle.
+        assert_eq!(handle.ref_count(), 1);
+    }
+
+    /// Shutdown escalation, and the "never SIGKILL first" commitment:
+    /// `force_shutdown` leaves an uninterrupted task alone, a repeated
+    /// `shutdown` does not escalate, and `force_shutdown` after `shutdown`
+    /// kills a child that ignored the interrupt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_shutdown_only_kills_what_was_interrupted_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+        let id = engine.push_task(sh_spec(tmp.path(), "trap '' INT; echo ready; sleep 30"));
+        wait_for_line(&mut engine, id, "ready").await;
+
+        engine.force_shutdown();
+        drain_for(&mut engine, Duration::from_millis(300)).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Running);
+
+        engine.shutdown();
+        engine.shutdown();
+        drain_for(&mut engine, Duration::from_millis(300)).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelling);
+
+        engine.force_shutdown();
+        settle(&mut engine).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelled);
     }
 }
