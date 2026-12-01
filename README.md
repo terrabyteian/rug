@@ -21,6 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
 
+The installer checks the download against the release's published SHA-256 checksums and aborts on a mismatch. It needs `sha256sum` or `shasum`. Releases up to v0.13.3 predate published checksums, so pinning one of them installs with a warning that the download was not verified.
+
 **Build from source** (requires Rust):
 
 ```sh
