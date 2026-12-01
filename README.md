@@ -9,6 +9,16 @@ across them: an interactive TUI by default, a headless CLI for scripts and CI.
 
 ## Install
 
+**Homebrew** (macOS on Apple Silicon, Linux):
+
+```sh
+brew install terrabyteian/tap/rug
+```
+
+Upgrade with `brew upgrade rug`. Use either Homebrew or the install script, not both: the script's copy in `~/.local/bin` usually comes first on `PATH` and hides the Homebrew one.
+
+**Install script:**
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | sh
 ```

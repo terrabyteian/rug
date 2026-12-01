@@ -35,6 +35,9 @@ script:
    release with `--generate-notes` and the three archives plus `SHA256SUMS`
    attached.
 6. Verifies the release has exactly those four assets.
+7. Regenerates `Formula/<name>.rb` in the Homebrew tap (`TAP_REPO` in the
+   config block) from `SHA256SUMS` and pushes it, so
+   `brew install terrabyteian/tap/<name>` picks up the new version.
 
 If anything fails before step 5 the version bump is reverted and nothing has
 been pushed. Release notes come from commit messages, so write them for a
@@ -55,6 +58,40 @@ It must be run from the default branch. The bump commit and tag are pushed as
 `github-actions[bot]`. The workflow adds nothing to the process: it installs
 the prerequisites above and calls `scripts/release.sh`. If a run fails after
 the tag was pushed, recover locally with `--assets-only` as described below.
+
+## Homebrew tap
+
+The formula lives in [`terrabyteian/homebrew-tap`](https://github.com/terrabyteian/homebrew-tap)
+as `Formula/<name>.rb`. It is generated, never hand-edited: it installs the
+prebuilt release archives (darwin-arm64, linux-arm64, linux-x86_64), refuses
+Intel Macs via `depends_on arch: :arm64`, and its test runs `<name> --version`.
+The text comes from `update_tap` in `release.sh`; `FORMULA_DESC` in the config
+block is its `desc` (keep it under 80 characters, with no leading article and
+without the formula name, or `brew audit` complains). Set `TAP_REPO=""` to
+skip the step in a repo that has no formula.
+
+It is pushed as the last step of a release and of `--assets-only` (rebuilt
+archives change the hashes). If that push fails the GitHub release is
+already out; republish just the formula from the release's own `SHA256SUMS`:
+
+```bash
+scripts/release.sh --tap-only v0.9.0
+```
+
+Locally the push uses your normal git credentials for github.com. In CI the
+job token cannot write to another repo, so the workflow pushes over SSH with
+a write deploy key on the tap repo; its private half is the
+`TAP_DEPLOY_KEY` Actions secret on this repo. To rotate it:
+
+```bash
+ssh-keygen -t ed25519 -N '' -f tap_key
+gh repo deploy-key add tap_key.pub --repo terrabyteian/homebrew-tap --allow-write --title "rug release workflow"
+gh secret set TAP_DEPLOY_KEY --repo terrabyteian/rug < tap_key
+rm tap_key tap_key.pub   # then delete the old key under the tap's Settings -> Deploy keys
+```
+
+To check a formula change: `brew audit --strict --online --tap terrabyteian/tap`
+and `brew reinstall terrabyteian/tap/<name> && brew test terrabyteian/tap/<name>`.
 
 ## Dry run
 

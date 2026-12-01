@@ -2,7 +2,8 @@ name: Release
 
 # Runs scripts/release.sh on a runner instead of the maintainer's Mac. The
 # script is still the whole process (bump, checks, build, commit, tag, push,
-# GitHub release); this workflow only provides the toolchain and credentials.
+# GitHub release, Homebrew formula); this workflow only provides the
+# toolchain and credentials.
 #
 # Start it by hand: Actions -> Release -> Run workflow, or
 #   gh workflow run release.yml -f version=X.Y.Z [-f dry_run=true]
@@ -67,6 +68,23 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # The job token cannot push to another repo, so the formula update in
+      # terrabyteian/homebrew-tap goes over SSH with a write deploy key on
+      # that repo; its private half is the TAP_DEPLOY_KEY secret. The host
+      # key is GitHub's published ed25519 key (api.github.com/meta).
+      - name: Load Homebrew tap deploy key
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          [ -n "$TAP_DEPLOY_KEY" ] || { echo "::error::TAP_DEPLOY_KEY secret is not set"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$TAP_DEPLOY_KEY" > ~/.ssh/tap_deploy_key
+          chmod 600 ~/.ssh/tap_deploy_key
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/tap_known_hosts
+          echo "TAP_REMOTE=git@github.com:terrabyteian/homebrew-tap.git" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/tap_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/tap_known_hosts" >> "$GITHUB_ENV"
 
       - name: Run scripts/release.sh
         run: |

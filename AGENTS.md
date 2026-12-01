@@ -32,6 +32,10 @@ so write them for a changelog reader.
   exit.
 - `--assets-only vX.Y.Z`: rebuild and re-upload archives and `SHA256SUMS`
   to an existing release (recovery path for wrong/missing assets).
+- `--tap-only vX.Y.Z`: regenerate and push the Homebrew formula
+  (`terrabyteian/homebrew-tap`, `Formula/rug.rb`) for an existing release.
+  A normal release and `--assets-only` already do this as their last step;
+  never edit the formula by hand.
 - `--skip-checks`: bypass fmt/clippy/test.
 
 Archive names are load-bearing: `install.sh` reconstructs
