@@ -174,10 +174,57 @@ pub enum Modal {
 pub struct ResourceDetail {
     /// Address displayed in the sub-title.
     pub address: String,
-    /// Pre-formatted lines of the instance JSON body.
+    /// The raw instance, kept so `lines` can be rebuilt when the mask toggles.
+    instance: crate::state::StateResource,
+    /// Pre-formatted lines of the instance JSON body, masked unless
+    /// `revealed`. The only copy of the body the UI sees, so nothing can
+    /// render or copy an unmasked value without going through the toggle.
     pub lines: Vec<String>,
     /// Number of lines scrolled from the top.
     pub scroll: usize,
+    /// Sensitive values are shown in clear. Always starts `false`: reveal
+    /// lives and dies with this one detail view.
+    pub revealed: bool,
+    /// How many values the mask hides (0 ⇒ nothing to toggle).
+    pub sensitive_count: usize,
+}
+
+impl ResourceDetail {
+    pub fn new(resource: crate::state::StateResource) -> Self {
+        let mut detail = ResourceDetail {
+            address: resource.address.clone(),
+            instance: resource,
+            lines: Vec::new(),
+            scroll: 0,
+            revealed: false,
+            sensitive_count: 0,
+        };
+        detail.rebuild_lines();
+        detail
+    }
+
+    fn rebuild_lines(&mut self) {
+        let (masked, count) = self.instance.masked_instance();
+        self.sensitive_count = count;
+        let body = if self.revealed {
+            &self.instance.instance
+        } else {
+            &masked
+        };
+        let json = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".to_string());
+        self.lines = json.lines().map(|l| l.to_string()).collect();
+        // Masking collapses objects to one line, so the body length changes.
+        self.scroll = self.scroll.min(self.lines.len().saturating_sub(1));
+    }
+
+    /// Show or hide sensitive values. A no-op when there are none.
+    pub fn toggle_reveal(&mut self) {
+        if self.sensitive_count == 0 {
+            return;
+        }
+        self.revealed = !self.revealed;
+        self.rebuild_lines();
+    }
 }
 
 /// Which state-explorer operation is being confirmed / run.
@@ -1869,28 +1916,29 @@ impl App {
     /// Open the detail view for the currently selected filtered resource.
     pub fn open_resource_detail(&mut self) {
         // Gather data under an immutable borrow first.
-        let result: Option<(String, Vec<String>)> = (|| {
+        let resource: Option<crate::state::StateResource> = (|| {
             let explorer = self.state_explorer.as_ref()?;
             // Headers have no detail view — only resource rows drill down.
             let res_idx = match explorer.selected_row()? {
                 ExplorerRow::Resource { res_idx, .. } => res_idx,
                 ExplorerRow::ModuleHeader { .. } => return None,
             };
-            let resources = explorer.resources()?;
-            let resource = resources.get(res_idx)?;
-            let address = resource.address.clone();
-            let json = serde_json::to_string_pretty(&resource.instance)
-                .unwrap_or_else(|_| "{}".to_string());
-            let lines = json.lines().map(|l| l.to_string()).collect();
-            Some((address, lines))
+            explorer.resources()?.get(res_idx).cloned()
         })();
 
-        if let (Some(explorer), Some((address, lines))) = (&mut self.state_explorer, result) {
-            explorer.detail_view = Some(ResourceDetail {
-                address,
-                lines,
-                scroll: 0,
-            });
+        if let (Some(explorer), Some(resource)) = (&mut self.state_explorer, resource) {
+            explorer.detail_view = Some(ResourceDetail::new(resource));
+        }
+    }
+
+    /// Show or hide sensitive values in the open detail view.
+    pub fn resource_detail_toggle_reveal(&mut self) {
+        if let Some(detail) = self
+            .state_explorer
+            .as_mut()
+            .and_then(|e| e.detail_view.as_mut())
+        {
+            detail.toggle_reveal();
         }
     }
 
@@ -2609,6 +2657,47 @@ mod tests {
         app.state_explorer.as_mut().unwrap().selected = 1;
         app.open_resource_detail();
         assert!(app.state_explorer.as_ref().unwrap().detail_view.is_some());
+    }
+
+    /// The detail view masks sensitive values by default, `toggle_reveal`
+    /// shows them, and reveal never outlives the detail view it was set in.
+    #[test]
+    fn detail_masks_sensitive_until_revealed_and_resets_on_reopen() {
+        let mut app = test_app();
+        let mut ex = explorer_with(&["random_password.pw"]);
+        ex.content = StateContent::Resources(vec![crate::state::StateResource {
+            address: "random_password.pw".to_string(),
+            instance: serde_json::json!({
+                "attributes": {"result": "s3cret", "length": 16},
+                "sensitive_attributes": [[{"type": "get_attr", "value": "result"}]]
+            }),
+        }]);
+        app.state_explorer = Some(ex);
+        let body = |app: &App| {
+            let detail = app.state_explorer.as_ref().unwrap().detail_view.as_ref();
+            detail.unwrap().lines.join("\n")
+        };
+
+        app.open_resource_detail();
+        assert!(!body(&app).contains("s3cret"));
+        assert!(body(&app).contains(crate::state::SENSITIVE_PLACEHOLDER));
+        assert_eq!(
+            app.state_explorer
+                .as_ref()
+                .unwrap()
+                .detail_view
+                .as_ref()
+                .unwrap()
+                .sensitive_count,
+            1
+        );
+
+        app.resource_detail_toggle_reveal();
+        assert!(body(&app).contains("s3cret"));
+
+        app.close_resource_detail();
+        app.open_resource_detail();
+        assert!(!body(&app).contains("s3cret"));
     }
 
     // ── Targeted plan/apply threading (Package 2) ─────────────────────────────

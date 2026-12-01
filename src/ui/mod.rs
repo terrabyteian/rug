@@ -323,6 +323,9 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                 KeyCode::Char('G') => {
                     app.resource_detail_go_last();
                 }
+                KeyCode::Char('v') => {
+                    app.resource_detail_toggle_reveal();
+                }
                 _ => {}
             }
         } else if filter_active {
@@ -1678,9 +1681,10 @@ fn render_resource_detail(
 
     let mut lines: Vec<Line> = Vec::new();
 
-    // Address header.
+    // Address header, with the mask state beside it whenever there is
+    // anything sensitive, so a revealed view is never mistaken for a masked one.
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
+    let mut header = vec![
         Span::raw("  "),
         Span::styled(
             detail.address.clone(),
@@ -1688,7 +1692,21 @@ fn render_resource_detail(
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]));
+    ];
+    if detail.revealed {
+        header.push(Span::raw("   "));
+        header.push(Span::styled(
+            "SENSITIVE VALUES SHOWN",
+            Style::default().fg(theme::ERR).add_modifier(Modifier::BOLD),
+        ));
+    } else if detail.sensitive_count > 0 {
+        header.push(Span::raw("   "));
+        header.push(Span::styled(
+            format!("{} sensitive hidden", detail.sensitive_count),
+            theme::dim(),
+        ));
+    }
+    lines.push(Line::from(header));
     // Separator spanning the full inner width.
     lines.push(Line::from(Span::styled(
         "  ".to_string() + &"─".repeat(sep_width),
@@ -1723,16 +1741,29 @@ fn render_resource_detail(
         Span::raw("  "),
         Span::styled("[j/k] Scroll", theme::dim()),
         Span::raw("   "),
+        Span::styled(
+            match (detail.sensitive_count, detail.revealed) {
+                (0, _) => "",
+                (_, false) => "[v] Show sensitive   ",
+                (_, true) => "[v] Hide sensitive   ",
+            },
+            theme::dim(),
+        ),
         Span::styled("[Esc] Back to list", theme::dim()),
     ]));
 
+    let border = if detail.revealed {
+        theme::overlay_border_danger()
+    } else {
+        theme::overlay_border_explorer()
+    };
     f.render_widget(
         Paragraph::new(lines)
             .block(
                 Block::default()
                     .title(format!(" State: {} ", module_name))
                     .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_explorer()),
+                    .border_style(border),
             )
             .alignment(Alignment::Left),
         area,
@@ -1798,6 +1829,15 @@ fn json_value_span(v: &str) -> ratatui::text::Span<'static> {
         "true" | "false" => Span::styled(v.to_string(), Style::default().fg(Color::Magenta)),
         "null" => Span::styled(v.to_string(), Style::default().fg(Color::DarkGray)),
         "{" | "[" | "}" | "]" => Span::styled(v.to_string(), Style::default().fg(Color::DarkGray)),
+        // The mask placeholder reads as a marker, not as a string value.
+        _ if v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            == Some(crate::state::SENSITIVE_PLACEHOLDER) =>
+        {
+            Span::styled(
+                v.to_string(),
+                theme::dim().add_modifier(ratatui::style::Modifier::ITALIC),
+            )
+        }
         _ if v.starts_with('"') => Span::styled(v.to_string(), Style::default().fg(Color::Green)),
         _ => Span::styled(v.to_string(), Style::default().fg(Color::Cyan)),
     }
@@ -2860,6 +2900,46 @@ mod tests {
     #[test]
     fn explorer_renders_at_all_sizes() {
         let mut app = demo_explorer_app();
+        for &(w, h) in SIZES {
+            draw_at(&mut app, w, h);
+        }
+    }
+
+    /// The detail view shows the placeholder and a hidden count by default,
+    /// and says loudly when values are revealed; both render at every size.
+    #[test]
+    fn resource_detail_masks_and_flags_reveal() {
+        let mut app = demo_explorer_app();
+        {
+            let ex = app.state_explorer.as_mut().unwrap();
+            ex.content = crate::state::StateContent::Resources(vec![crate::state::StateResource {
+                address: "random_password.pw".to_string(),
+                instance: serde_json::json!({
+                    "attributes": {"result": "s3cret", "length": 16},
+                    "sensitive_attributes": [[{"type": "get_attr", "value": "result"}]]
+                }),
+            }]);
+            ex.selected = 0;
+        }
+        app.open_resource_detail();
+
+        let s = render_to_string(&mut app, 120, 35);
+        assert!(s.contains("(sensitive)"), "placeholder missing");
+        assert!(!s.contains("s3cret"), "secret rendered while masked");
+        assert!(s.contains("1 sensitive hidden"), "hidden count missing");
+        assert!(s.contains("[v] Show sensitive"), "reveal hint missing");
+        for &(w, h) in SIZES {
+            draw_at(&mut app, w, h);
+        }
+
+        app.resource_detail_toggle_reveal();
+        let s = render_to_string(&mut app, 120, 35);
+        assert!(s.contains("s3cret"), "secret missing once revealed");
+        assert!(
+            s.contains("SENSITIVE VALUES SHOWN"),
+            "reveal warning missing"
+        );
+        assert!(s.contains("[v] Hide sensitive"), "hide hint missing");
         for &(w, h) in SIZES {
             draw_at(&mut app, w, h);
         }
