@@ -2683,13 +2683,13 @@ mod tests {
         s[..byte_idx].chars().count()
     }
 
-    /// A module name longer than the tier's cap is truncated with a trailing
+    /// A module name longer than the tier's cap is truncated with a leading
     /// '…' so it still occupies exactly `name_w` cells — later columns must
     /// not shift because of an oversized name.
     #[test]
     fn run_board_truncates_long_module_name() {
         let root = PathBuf::from("/tmp/rug-ui-test-truncate");
-        let long_name = "a".repeat(50); // longer than every tier's name cap
+        let long_name = format!("{}/data", "a".repeat(45)); // longer than every tier's name cap
         let modules = vec![Module {
             path: root.join("mod0"),
             display_name: long_name,
@@ -2713,14 +2713,60 @@ mod tests {
             .unwrap_or_else(|| panic!("expected a truncated module name row"));
         let name_field: String = row.chars().skip(3).take(36).collect();
         assert_eq!(name_field.chars().count(), 36);
-        assert!(
-            name_field.ends_with('…'),
-            "truncated name should end with an ellipsis: {name_field:?}"
-        );
-        assert!(
-            name_field.starts_with(&"a".repeat(35)),
-            "truncated name should keep its prefix: {name_field:?}"
-        );
+        assert_eq!(name_field, format!("…{}/data", "a".repeat(30)));
+    }
+
+    #[test]
+    fn hidden_marks_and_scope_stay_visible_at_every_size() {
+        let mut app = demo_app(3);
+        app.multi_select = vec![0, 1];
+        app.filter = "mod1".into();
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("● infra/network/mod1"));
+            assert!(s.contains("2 selected · 1 hidden"));
+            assert!(s.contains("? help"));
+        }
+        app.enter_run();
+        app.session.as_mut().unwrap().selected.push(0);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("1/2 selected"));
+            assert!(s.contains("? help"));
+            assert!(s.contains("esc back"));
+            if h >= 15 {
+                assert!(s.contains("p plan selected"));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_header_preserves_results_and_wide_names_keep_columns_aligned() {
+        let mut app = demo_app_with_varied_modules();
+        let compact = render_to_string(&mut app, 40, 10);
+        let header = compact.lines().next().unwrap();
+        assert!(header.contains("✗1") && header.contains("✓1"), "{header}");
+        app.session.as_mut().unwrap().modules[0].name = "地域/データ".into();
+        let screen = render_to_string(&mut app, 80, 24);
+        // The flattened buffer includes a spacer cell after each wide glyph.
+        let column = |label: &str| {
+            screen
+                .lines()
+                .find_map(|line| line.split_once(label))
+                .unwrap()
+                .0
+                .chars()
+                .count()
+        };
+        assert_eq!(column("COMMAND"), column("apply"));
+    }
+
+    #[test]
+    fn empty_discovery_and_empty_search_offer_different_recovery() {
+        assert!(render_to_string(&mut demo_app(0), 40, 10).contains("rescan"));
+        let mut app = demo_app(2);
+        app.filter = "missing".into();
+        assert!(render_to_string(&mut app, 40, 10).contains("clear filter"));
     }
 
     #[test]

@@ -293,6 +293,11 @@ the whole session or a marked subset; the `Shift` variant targets just the
 highlighted row. `Esc` returns to Select while tasks keep running; `Tab` jumps
 back into the running session. The minimum usable terminal size is 40×10.
 
+Filtering or limiting depth keeps marked modules selected. The Select footer
+shows how many are hidden and your position in the visible list. On Run,
+`2/5 selected` means lowercase actions target the two marked modules.
+The output pane still follows the highlighted row.
+
 **Select screen**
 
 | Key | Action |

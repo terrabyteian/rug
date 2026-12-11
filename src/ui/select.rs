@@ -13,7 +13,7 @@ use ratatui::{
 use crate::app::{App, Modal, Screen};
 use crate::ui::keybar::render_keybar;
 use crate::ui::theme;
-use crate::ui::widgets::count_spans;
+use crate::ui::widgets::{count_spans, module_spans, path_tail, screen_title};
 use crate::ui::ScreenAction;
 
 /// Render the Select screen into `area`, recording the list viewport height for
@@ -49,12 +49,17 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let visible = app.visible_module_indices();
     let visible_count = visible.len();
 
+    let mut hidden = app.multi_select.len();
     if visible.is_empty() {
+        let message = if app.modules.is_empty() {
+            "No root modules. Press r to rescan."
+        } else if app.max_depth.is_some() {
+            "No matches. Check depth and filter."
+        } else {
+            "No matches. Press Esc to clear filter."
+        };
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "  no modules match the current filter",
-                theme::dim(),
-            ))),
+            Paragraph::new(Span::styled(message, theme::dim())).centered(),
             list_area,
         );
     } else {
@@ -66,33 +71,15 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
                 let is_cursor = pos == app.selected_module;
                 let is_multi = app.multi_select.contains(&real_idx);
 
-                let mut spans: Vec<Span> = Vec::new();
-                // Cursor bar.
-                if is_cursor {
-                    spans.push(Span::styled(
-                        theme::CURSOR_BAR,
-                        Style::default().fg(theme::ACCENT),
-                    ));
-                } else {
-                    spans.push(Span::raw(" "));
+                if is_multi {
+                    hidden -= 1;
                 }
-                // Multi-select mark.
-                if !minimal {
-                    if is_multi {
-                        spans.push(Span::styled("● ", theme::multi_select_marker()));
-                    } else {
-                        spans.push(Span::raw("  "));
-                    }
-                } else {
-                    spans.push(Span::raw(" "));
-                }
-                // Name.
-                let name_style = if is_multi {
-                    theme::multi_select_item()
-                } else {
-                    Style::default()
-                };
-                spans.push(Span::styled(module.display_name.clone(), name_style));
+                let mut spans = module_spans(
+                    &module.display_name,
+                    w.saturating_sub(3) as usize,
+                    is_cursor,
+                    is_multi,
+                );
                 // Running activity indicator.
                 if let Some((frame, command)) = app.module_activity(&module.path) {
                     let glyph = theme::SPINNER_FRAMES[frame];
@@ -145,20 +132,36 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         app.viewport.list_offset = state.offset() as u16;
     }
 
-    // Status line.
-    let k = app.multi_select.len();
-    let status = if k > 0 {
-        Line::from(Span::styled(
-            format!("●{k} selected"),
-            theme::multi_select_item(),
-        ))
-    } else {
-        Line::from(Span::styled(
-            format!("{visible_count} modules"),
+    // Filtering and folding preserve marks, including ones outside this list.
+    let mut status = Vec::new();
+    if !app.multi_select.is_empty() {
+        status.push(Span::styled(
+            format!(" ● {} selected", app.multi_select.len()),
+            theme::multi_select_marker(),
+        ));
+        if hidden > 0 {
+            status.push(Span::styled(
+                format!(" · {hidden} hidden"),
+                theme::multi_select_item(),
+            ));
+        }
+    } else if visible_count > 0 {
+        status.push(Span::styled(
+            format!(" {visible_count} visible"),
             theme::dim(),
-        ))
-    };
-    f.render_widget(Paragraph::new(status), status_area);
+        ));
+    }
+    let position = format!(
+        "{} / {visible_count} ",
+        (app.selected_module + 1).min(visible_count)
+    );
+    if status.iter().map(Span::width).sum::<usize>() + position.len() < w as usize {
+        f.render_widget(
+            Paragraph::new(Span::styled(position, theme::dim())).right_aligned(),
+            status_area,
+        );
+    }
+    f.render_widget(Line::from(status), status_area);
 
     // Keybar (or inline filter input).
     if app.filter_active {
@@ -175,13 +178,12 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             keybar_area,
             &[
                 ("j/k", "move"),
-                ("space", "select"),
-                ("*", "all"),
-                ("/", "filter"),
+                ("space", "mark"),
                 ("enter", "run"),
+                ("/", "filter"),
+                ("*", "all"),
                 ("i/p/a/d", "act"),
                 ("s", "state"),
-                ("?", "help"),
                 ("q", "quit"),
             ],
         );
@@ -192,40 +194,42 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
-    // Line 1: app title + root.
-    let h1 = Line::from(vec![
-        Span::styled("rug", theme::app_title()),
-        Span::raw("  "),
-        Span::styled(app.root.to_string_lossy().into_owned(), theme::dim()),
-    ]);
-    f.render_widget(Paragraph::new(h1), header1);
-
-    // Line 1 right: session indicator.
-    if let Some((n, r)) = app.session_indicator() {
-        let running = r > 0;
-        let text = if header1.width < 80 {
-            format!("{} {r}/{n} ⇥", if running { "⟳" } else { "✓" })
-        } else if running {
-            format!("⟳ session · {n} modules · {r} running  ⇥")
+    let mut title = screen_title("Select");
+    let mut width =
+        (header1.width as usize).saturating_sub(title.iter().map(Span::width).sum::<usize>());
+    if let Some((n, running)) = app.session_indicator() {
+        let label = if running > 0 {
+            format!(" {running}/{n} active ")
         } else {
-            format!("✓ session · {n} modules · done  ⇥")
+            format!(" {n} module{} ", if n == 1 { "" } else { "s" })
         };
-        let style = if running {
-            Style::default().fg(theme::MARK)
-        } else {
-            Style::default()
-                .fg(theme::OK)
-                .add_modifier(ratatui::style::Modifier::DIM)
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(text, style)))
-                .alignment(ratatui::layout::Alignment::Right),
-            header1,
-        );
+        let resume = Line::from(vec![
+            Span::styled("tab", theme::app_title()),
+            Span::raw(" resume"),
+            Span::styled(
+                label,
+                if running > 0 {
+                    theme::multi_select_item()
+                } else {
+                    theme::dim()
+                },
+            ),
+        ]);
+        width = width.saturating_sub(resume.width() + 1);
+        f.render_widget(resume.right_aligned(), header1);
     }
+    title.push(Span::styled(
+        path_tail(&app.root.to_string_lossy(), width),
+        theme::dim(),
+    ));
+    f.render_widget(Line::from(title), header1);
 
-    // Line 2: binary · N modules · depth/filter tags.
-    let mut h2 = format!("{} · {} modules", app.config.binary, app.modules.len());
+    let n = app.modules.len();
+    let mut h2 = format!(
+        " {} · {n} module{}",
+        app.config.binary,
+        if n == 1 { "" } else { "s" }
+    );
     if let Some(d) = app.max_depth {
         h2.push_str(&format!(" · [depth:{d}]"));
     }
@@ -238,16 +242,6 @@ fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
     );
 }
 
-/// Keep `selected_module` within the visible list bounds.
-fn clamp_selection(app: &mut App) {
-    let count = app.visible_module_indices().len();
-    if count == 0 {
-        app.selected_module = 0;
-    } else if app.selected_module >= count {
-        app.selected_module = count - 1;
-    }
-}
-
 /// Handle a key on the Select screen. Filter input is handled internally.
 pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
     // Inline filter input mode.
@@ -256,18 +250,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
             KeyCode::Esc => {
                 app.filter_active = false;
                 app.filter.clear();
-                clamp_selection(app);
+                app.clamp_module_selection();
             }
             KeyCode::Enter => {
                 app.filter_active = false;
             }
             KeyCode::Backspace => {
                 app.filter.pop();
-                clamp_selection(app);
+                app.clamp_module_selection();
             }
             KeyCode::Char(c) => {
                 app.filter.push(c);
-                clamp_selection(app);
+                app.clamp_module_selection();
             }
             _ => {}
         }
@@ -322,7 +316,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
         }
         KeyCode::Esc => {
             app.filter.clear();
-            clamp_selection(app);
+            app.clamp_module_selection();
         }
 
         // Depth limiter.

@@ -669,6 +669,13 @@ impl App {
     pub fn decrease_depth(&mut self) {
         let current = self.max_depth.unwrap_or_else(|| self.max_module_depth());
         self.max_depth = Some(current.saturating_sub(1).max(1));
+        self.clamp_module_selection();
+    }
+
+    /// A narrower filter or depth limit can remove the cursor's row.
+    pub fn clamp_module_selection(&mut self) {
+        let last = self.visible_module_indices().len().saturating_sub(1);
+        self.selected_module = self.selected_module.min(last);
     }
 
     pub fn increase_depth(&mut self) {
@@ -749,13 +756,7 @@ impl App {
         };
         self.modules = modules.into_iter().filter(|m| m.is_root()).collect();
         self.multi_select.clear();
-        let visible_count = self.visible_module_indices().len();
-        if visible_count == 0 {
-            self.selected_module = 0;
-        } else if self.selected_module >= visible_count {
-            self.selected_module = visible_count - 1;
-        }
-
+        self.clamp_module_selection();
         self.remap_session();
     }
 
@@ -3338,5 +3339,15 @@ mod tests {
 
         drain_engine(&mut app).await;
         assert!(app.shutdown_tick(Instant::now()));
+    }
+
+    #[test]
+    fn folding_keeps_the_highlight_actionable() {
+        let mut app = multi_module_app(2);
+        app.modules[0].display_name = "root".into();
+        app.modules[1].display_name = "root/nested".into();
+        app.selected_module = 1;
+        app.decrease_depth();
+        assert_eq!(app.target_indices(), vec![0]);
     }
 }

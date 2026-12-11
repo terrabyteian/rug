@@ -79,21 +79,19 @@ pub fn cursor_row(line: Line<'static>, width: u16) -> Line<'static> {
     line.style(row_cursor())
 }
 
-/// Column-header style: dim, underlined.
+/// Keep labels distinct without drawing a rule through the column gaps.
 pub fn col_header() -> Style {
-    Style::default()
-        .fg(MUTED)
-        .add_modifier(Modifier::UNDERLINED)
+    Style::default().fg(MUTED).add_modifier(Modifier::BOLD)
 }
 
-/// A single key-hint fragment: bold accent key + muted label.
+/// A single key-hint fragment: bold accent key + terminal-default label.
 pub fn key_hint(key: &str, label: &str) -> Vec<Span<'static>> {
     vec![
         Span::styled(
             key.to_string(),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" {label}"), muted()),
+        Span::raw(format!(" {label}")),
     ]
 }
 

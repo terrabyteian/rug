@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
@@ -17,8 +17,9 @@ use crate::ui::keybar::render_keybar;
 use crate::ui::layout::{Breakpoints, HeightTier, WidthTier};
 use crate::ui::output_layout;
 use crate::ui::theme;
-use crate::ui::widgets::count_spans;
+use crate::ui::widgets::{count_spans, module_spans, screen_title};
 use crate::ui::ScreenAction;
+use unicode_width::UnicodeWidthStr;
 
 /// Render the Run screen (non-fullscreen).
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
@@ -179,26 +180,52 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let secs = session.created_at.elapsed().as_secs();
-    let mmss = format!("{:02}:{:02}", secs / 60, secs % 60);
-
-    let left = Line::from(vec![
-        Span::styled("Run", theme::app_title()),
-        Span::styled(
-            format!(" · {n} modules · {running} running · "),
+    let mut header = screen_title("Run");
+    let marked = session.selected.len();
+    if marked > 0 {
+        header.push(Span::styled(
+            format!("{marked}/{n} selected"),
+            theme::multi_select_marker(),
+        ));
+    } else {
+        header.push(Span::raw(format!(
+            "{n} module{}",
+            if n == 1 { "" } else { "s" }
+        )));
+    }
+    let wide = area.width >= 60;
+    for (count, icon, label, color) in [
+        (failed, "✗", "failed", theme::ERR),
+        (running, "◐", "active", theme::MARK),
+        (ok, "✓", "done", theme::OK),
+    ] {
+        if count > 0 {
+            let suffix = if wide {
+                format!(" {label}")
+            } else {
+                String::new()
+            };
+            header.push(Span::styled(
+                format!("  {icon}{count}{suffix}"),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    let header = Line::from(header);
+    let free = (area.width as usize).saturating_sub(header.width());
+    let mut right = Vec::new();
+    if free >= 18 {
+        let secs = session.created_at.elapsed().as_secs();
+        right.push(Span::styled(
+            format!("{:02}:{:02}  ", secs / 60, secs % 60),
             theme::dim(),
-        ),
-        Span::styled(format!("✓{ok}"), Style::default().fg(theme::OK)),
-        Span::raw(" "),
-        Span::styled(format!("✗{failed}"), Style::default().fg(theme::ERR)),
-        Span::styled(format!(" · {mmss}"), theme::dim()),
-    ]);
-    f.render_widget(Paragraph::new(left), area);
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled("esc back", theme::dim())))
-            .alignment(Alignment::Right),
-        area,
-    );
+        ));
+    }
+    if free >= 10 {
+        right.extend(theme::key_hint("esc", "back"));
+    }
+    f.render_widget(header, area);
+    f.render_widget(Line::from(right).right_aligned(), area);
 }
 
 /// Fixed width of the padded TIME/elapsed column (rows and header agree).
@@ -239,7 +266,7 @@ impl BoardLayout {
         let name_w = session
             .modules
             .iter()
-            .map(|m| m.name.chars().count())
+            .map(|m| m.name.width())
             .max()
             .unwrap_or(0)
             .clamp(Self::NAME_MIN, name_cap);
@@ -285,25 +312,13 @@ fn command_group_len(t: &Task) -> usize {
     n
 }
 
-/// Pad or truncate `s` to exactly `w` character cells: shorter strings are
-/// right-padded with spaces; longer ones are truncated with a trailing '…'
-/// (via `truncate`) so later columns land at the same x-offset on every row.
-fn pad_or_truncate(s: &str, w: usize) -> String {
-    let len = s.chars().count();
-    if len > w {
-        truncate(s, w)
-    } else {
-        format!("{s}{}", " ".repeat(w - len))
-    }
-}
-
 fn render_col_header(f: &mut Frame, area: Rect, w: WidthTier, layout: &BoardLayout) {
     // 3-space prefix mirrors the row's cursor bar (1 cell) + multi-select
     // mark (2 cells); each title then sits over the column `board_row` pads
     // to the same width.
     let mut text = format!("   {:<name_w$}", "MODULE", name_w = layout.name_w);
     match w {
-        WidthTier::W1 => text.push_str(&format!(
+        WidthTier::W1 | WidthTier::W2 => text.push_str(&format!(
             "  {:<cmd_w$}  {:<status_w$}  {:<time_w$}  CHANGES",
             "COMMAND",
             "STATUS",
@@ -311,13 +326,6 @@ fn render_col_header(f: &mut Frame, area: Rect, w: WidthTier, layout: &BoardLayo
             cmd_w = layout.cmd_w,
             status_w = layout.status_w,
             time_w = ELAPSED_W,
-        )),
-        WidthTier::W2 => text.push_str(&format!(
-            "  {:<cmd_w$}  {:<status_w$}  TIME",
-            "COMMAND",
-            "STATUS",
-            cmd_w = layout.cmd_w,
-            status_w = layout.status_w,
         )),
         WidthTier::W3 => text.push_str(&format!(
             "  {:<status_w$}  TIME",
@@ -372,25 +380,11 @@ fn board_row(
     w: WidthTier,
     layout: &BoardLayout,
 ) -> Line<'static> {
-    let mut spans: Vec<Span> = Vec::new();
-
-    // Cursor bar.
-    if is_cursor {
-        spans.push(Span::styled(
-            theme::CURSOR_BAR,
-            Style::default().fg(theme::ACCENT),
-        ));
-    } else {
-        spans.push(Span::raw(" "));
-    }
-    // Multi-select mark.
-    if is_multi {
-        spans.push(Span::styled("● ", theme::multi_select_marker()));
-    } else {
-        spans.push(Span::raw("  "));
-    }
-    // Name, padded/truncated to the shared column width.
-    spans.push(Span::raw(pad_or_truncate(&sm.name, layout.name_w)));
+    let mut spans = module_spans(&sm.name, layout.name_w, is_cursor, is_multi);
+    let used = spans.iter().map(Span::width).sum::<usize>();
+    spans.push(Span::raw(
+        " ".repeat((3 + layout.name_w).saturating_sub(used)),
+    ));
 
     let task = display.map(|(t, _)| t);
     let is_prev = display.map(|(_, p)| p).unwrap_or(false);
@@ -528,27 +522,28 @@ fn status_word_max_len() -> usize {
 }
 
 fn render_separator(f: &mut Frame, area: Rect, app: &App) {
-    let title = app
-        .run_cursor_path()
-        .map(|p| {
-            let name = app
-                .session
-                .as_ref()
-                .and_then(|s| s.modules.iter().find(|m| m.path == p))
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-            let (cmd, status) = match app.display_task_for(&p) {
-                Some((t, _)) => (cmd_label(t), status_word(&t.status).to_string()),
-                None => ("—".to_string(), "idle".to_string()),
-            };
-            format!(" {name} · {cmd} · {status} ")
-        })
-        .unwrap_or_default();
+    let Some(module) = app.session.as_ref().and_then(|s| s.modules.get(s.cursor)) else {
+        return;
+    };
+    let mut title = vec![
+        Span::styled(" Output ", theme::app_title()),
+        Span::styled(format!(" {} ", module.name), theme::title()),
+    ];
+    if let Some((task, _)) = app.display_task_for(&module.path) {
+        title.push(Span::styled(
+            format!(" {} ", cmd_label(task)),
+            theme::command_text(),
+        ));
+        title.push(Span::styled(
+            format!("{} ", status_word(&task.status)),
+            theme::status_style(&task.status),
+        ));
+    }
     f.render_widget(
         Block::default()
             .borders(Borders::TOP)
             .border_style(theme::dim())
-            .title(Span::styled(title, theme::dim())),
+            .title(Line::from(title)),
         area,
     );
 }
@@ -596,6 +591,26 @@ fn render_output(f: &mut Frame, area: Rect, app: &mut App) {
         s.output_scroll = scroll;
     }
     let first_row = max_scroll.saturating_sub(scroll);
+
+    if total == 0 && app.run_display_task_id().is_none() {
+        let scope = if app.session.as_ref().is_some_and(|s| !s.selected.is_empty()) {
+            "plan selected"
+        } else {
+            "plan all"
+        };
+        let mut hint = theme::key_hint("p", scope);
+        hint.push(Span::raw("    "));
+        hint.extend(theme::key_hint("P", "plan highlighted"));
+        f.render_widget(
+            Line::from(hint).centered(),
+            Rect {
+                y: area.y + area.height / 2,
+                height: 1,
+                ..area
+            },
+        );
+        return;
+    }
 
     let selection = run_selection_arg(app);
     let rows = output_layout::visible_lines(
@@ -686,14 +701,12 @@ fn render_run_keybar(f: &mut Frame, area: Rect) {
             ("a", "apply"),
             ("i", "init"),
             ("d", "destroy"),
-            ("P/A", "one"),
             ("space", "subset"),
             ("C", "cancel"),
             ("enter", "output"),
+            ("P/A", "one"),
             ("y/Y", "copy"),
             ("s", "state"),
-            ("esc", "back"),
-            ("?", "help"),
         ],
     );
 }
