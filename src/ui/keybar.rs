@@ -16,12 +16,16 @@ pub fn render_keybar(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
     if area.height == 0 {
         return;
     }
-    let help = Line::from(theme::key_hint("?", "help"));
+    f.buffer_mut().set_style(area, theme::bar());
+    let help = Line::from(vec![Span::styled("?", theme::badge()), Span::raw(" help")]);
     let max = (area.width as usize).saturating_sub(help.width() + 2);
     let mut spans = Vec::new();
     let mut width = 0;
     for (key, label) in hints {
-        let hint = theme::key_hint(key, label);
+        let hint = [
+            Span::styled(*key, theme::bar_key()),
+            Span::raw(format!(" {label}")),
+        ];
         let sep = if spans.is_empty() { 0 } else { 2 };
         width += sep + hint.iter().map(Span::width).sum::<usize>();
         if width > max {

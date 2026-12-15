@@ -899,7 +899,7 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
         layout::Alignment,
         style::{Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let (entries, title): (&[(&str, &str)], &str) = match screen {
@@ -927,12 +927,12 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
         for (i, &(k, d)) in left.iter().enumerate() {
             let mut spans = vec![
                 Span::styled(format!("{:<lk$}", k), key_style),
-                Span::styled(format!("  {:<ld$}", d), theme::dim()),
+                Span::styled(format!("  {:<ld$}", d), Style::default()),
             ];
             if let Some(&(k2, d2)) = right.get(i) {
-                spans.push(Span::raw("   "));
+                spans.push(Span::styled(" │ ", theme::dim()));
                 spans.push(Span::styled(format!("{:<rk$}", k2), key_style));
-                spans.push(Span::styled(format!("  {d2}"), theme::dim()));
+                spans.push(Span::styled(format!("  {d2}"), Style::default()));
             }
             lines.push(Line::from(spans));
         }
@@ -946,7 +946,7 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
             .map(|&(k, d)| {
                 Line::from(vec![
                     Span::styled(format!("{:<kw$}", k), key_style),
-                    Span::styled(format!("  {d}"), theme::dim()),
+                    Span::styled(format!("  {d}"), Style::default()),
                 ])
             })
             .collect();
@@ -960,12 +960,7 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(rows)
-            .block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
-            )
+            .block(widgets::panel(theme::overlay_border_accent()).title(title))
             .alignment(Alignment::Left),
         popup,
     );
@@ -976,7 +971,7 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let label = confirm.kind.label();
@@ -1158,10 +1153,7 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     f.render_widget(
         Paragraph::new(lines)
             .block(
-                Block::default()
-                    .title(format!(" Confirm {label} "))
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_danger()),
+                widgets::panel(theme::overlay_border_danger()).title(format!(" Confirm {label} ")),
             )
             .alignment(Alignment::Left),
         popup,
@@ -1177,7 +1169,7 @@ fn render_cancel_task_confirm(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let n = tasks.len();
@@ -1229,10 +1221,7 @@ fn render_cancel_task_confirm(
     f.render_widget(
         Paragraph::new(lines)
             .block(
-                Block::default()
-                    .title(format!(" Cancel {n} Task(s) "))
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
+                widgets::panel(theme::overlay_border_warn()).title(format!(" Cancel {n} Task(s) ")),
             )
             .alignment(Alignment::Left),
         popup,
@@ -1249,7 +1238,7 @@ fn render_clear_tasks_confirm(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let completed_noun = if completed == 1 { "task" } else { "tasks" };
@@ -1300,12 +1289,7 @@ fn render_clear_tasks_confirm(
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(" Clear Completed Tasks ")
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
-            )
+            .block(widgets::panel(theme::overlay_border_warn()).title(" Clear Completed Tasks "))
             .alignment(Alignment::Left),
         popup,
     );
@@ -1322,7 +1306,7 @@ fn render_reset_confirm(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let plan_noun = if plans == 1 { "plan" } else { "plans" };
@@ -1386,12 +1370,7 @@ fn render_reset_confirm(
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(" Reset Session ")
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
-            )
+            .block(widgets::panel(theme::overlay_border_warn()).title(" Reset Session "))
             .alignment(Alignment::Left),
         popup,
     );
@@ -1416,7 +1395,7 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let active = app.active_tasks();
@@ -1508,12 +1487,7 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
-            )
+            .block(widgets::panel(theme::overlay_border_warn()).title(title))
             .alignment(Alignment::Left),
         popup,
     );
@@ -1536,7 +1510,7 @@ fn render_state_explorer(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Paragraph},
+        widgets::Paragraph,
     };
 
     // Reserve rows: 2 border + 1 blank top + 1 blank before hint + 1 hint + 1 counter (worst case).
@@ -1775,7 +1749,7 @@ fn render_state_explorer(
     };
 
     let border_style = if explorer.filter_active {
-        theme::overlay_border_filter()
+        theme::overlay_border_accent()
     } else {
         theme::overlay_border_explorer()
     };
@@ -1783,10 +1757,8 @@ fn render_state_explorer(
     f.render_widget(
         Paragraph::new(lines)
             .block(
-                Block::default()
-                    .title(format!(" State: {}{} ", explorer.module_name, title_suffix))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
+                widgets::panel(border_style)
+                    .title(format!(" State: {}{} ", explorer.module_name, title_suffix)),
             )
             .alignment(Alignment::Left),
         area,
@@ -1803,7 +1775,7 @@ fn render_resource_detail(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Paragraph},
+        widgets::Paragraph,
     };
 
     // Reserve: 2 border + 1 blank + 1 address + 1 separator + 1 blank + 1 hint.
@@ -1894,12 +1866,7 @@ fn render_resource_detail(
     };
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(format!(" State: {} ", module_name))
-                    .borders(Borders::ALL)
-                    .border_style(border),
-            )
+            .block(widgets::panel(border).title(format!(" State: {} ", module_name)))
             .alignment(Alignment::Left),
         area,
     );
@@ -2008,7 +1975,7 @@ fn render_plan_queued_notice(f: &mut ratatui::Frame, area: ratatui::layout::Rect
         layout::Alignment,
         style::{Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let lines: Vec<Line> = vec![
@@ -2032,12 +1999,7 @@ fn render_plan_queued_notice(f: &mut ratatui::Frame, area: ratatui::layout::Rect
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(" Plan Queued ")
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_success()),
-            )
+            .block(widgets::panel(theme::overlay_border_success()).title(" Plan Queued "))
             .alignment(Alignment::Left),
         popup,
     );
@@ -2053,7 +2015,7 @@ fn render_op_confirm(
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let n = targets.len();
@@ -2115,12 +2077,7 @@ fn render_op_confirm(
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(kind.confirm_title())
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_danger()),
-            )
+            .block(widgets::panel(theme::overlay_border_danger()).title(kind.confirm_title()))
             .alignment(Alignment::Left),
         popup,
     );
@@ -2131,7 +2088,7 @@ fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     // Dynamic width: fit the longest address across done/running/queued.
@@ -2184,12 +2141,7 @@ fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(pt.kind.progress_title())
-                    .borders(Borders::ALL)
-                    .border_style(theme::overlay_border_warn()),
-            )
+            .block(widgets::panel(theme::overlay_border_warn()).title(pt.kind.progress_title()))
             .alignment(Alignment::Left),
         popup,
     );
@@ -2200,7 +2152,7 @@ fn render_op_result(f: &mut ratatui::Frame, area: ratatui::layout::Rect, result:
         layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph},
+        widgets::{Clear, Paragraph},
     };
 
     let all_ok = result.entries.iter().all(|(_, ok)| *ok);
@@ -2248,12 +2200,7 @@ fn render_op_result(f: &mut ratatui::Frame, area: ratatui::layout::Rect, result:
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(result.kind.result_title(all_ok))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            )
+            .block(widgets::panel(border_style).title(result.kind.result_title(all_ok)))
             .alignment(Alignment::Left),
         popup,
     );
@@ -2796,10 +2743,26 @@ mod tests {
         }
     }
 
-    /// The cursor bar is bg = MUTED, and ratatui draws span foregrounds over it
-    /// (spans carry bg = None), so a MUTED fg lands MUTED-on-MUTED and vanishes —
-    /// which is what made the Run board's elapsed timer invisible.
-    ///
+    /// The header, cursor and keybar each have their own fill. Plain task
+    /// output must still inherit the terminal background.
+    #[test]
+    fn screen_styling_stays_out_of_task_output() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, vec!["plain output".into()]);
+        for (w, h) in [(80, 24), (120, 30)] {
+            let buf = draw_buffer(&mut app, w, h);
+            let top = app.viewport.output_top;
+            assert_eq!(Some(buf[(0, 0)].bg), theme::badge().bg);
+            assert_eq!(Some(buf[(w - 1, 0)].bg), theme::bar().bg);
+            assert_eq!(buf[(w - 1, app.viewport.board_top)].bg, theme::CURSOR_BG);
+            assert_eq!(Some(buf[(0, top - 1)].bg), theme::badge().bg);
+            assert_eq!(buf[(0, top)].symbol(), "p");
+            assert_eq!(buf[(0, top)].bg, ratatui::style::Color::Reset);
+            assert_eq!(Some(buf[(0, h - 1)].bg), theme::bar().bg);
+        }
+    }
+
     /// The invariant checked is `lift_color(fg) == fg`: every fg on the bar must
     /// already be a lifted colour. That is stricter than `fg != bg` — it also
     /// rejects merely-dark foregrounds such as plain `Blue` — and it needs no
@@ -2813,7 +2776,7 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let cell = &buffer[(x, y)];
-                if cell.bg != theme::MUTED || cell.symbol().trim().is_empty() {
+                if cell.bg != theme::CURSOR_BG || cell.symbol().trim().is_empty() {
                     continue;
                 }
                 if theme::lift_color(cell.fg) != cell.fg {
@@ -3064,7 +3027,7 @@ mod tests {
             (0..35).any(|y| {
                 (0..120u16).any(|x| {
                     let c = &buffer[(x, y)];
-                    c.bg == theme::MUTED && c.fg == want
+                    c.bg == theme::CURSOR_BG && c.fg == want
                 })
             })
         };

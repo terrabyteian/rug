@@ -180,6 +180,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
+    f.buffer_mut().set_style(area, theme::bar());
     let mut header = screen_title("Run");
     let marked = session.selected.len();
     if marked > 0 {
@@ -207,7 +208,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
             };
             header.push(Span::styled(
                 format!("  {icon}{count}{suffix}"),
-                Style::default().fg(color),
+                theme::title().fg(theme::lift_color(color)),
             ));
         }
     }
@@ -218,7 +219,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         let secs = session.created_at.elapsed().as_secs();
         right.push(Span::styled(
             format!("{:02}:{:02}  ", secs / 60, secs % 60),
-            theme::dim(),
+            theme::bar_detail(),
         ));
     }
     if free >= 10 {
@@ -526,7 +527,7 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let mut title = vec![
-        Span::styled(" Output ", theme::app_title()),
+        Span::styled(" Output ", theme::badge()),
         Span::styled(format!(" {} ", module.name), theme::title()),
     ];
     if let Some((task, _)) = app.display_task_for(&module.path) {
@@ -656,9 +657,7 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .unwrap_or_else(|| " output ".to_string());
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim());
+    let block = crate::ui::widgets::panel(theme::overlay_border_accent());
     let inner = block.inner(area);
 
     app.sync_output_layout(inner.width, wrap);

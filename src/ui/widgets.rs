@@ -3,6 +3,7 @@
 use ratatui::{
     style::{Color, Style},
     text::Span,
+    widgets::{Block, BorderType},
 };
 
 use crate::task::ResourceCounts;
@@ -96,9 +97,9 @@ pub fn module_spans(name: &str, width: usize, cursor: bool, marked: bool) -> Vec
     spans.push(Span::styled(
         leaf.to_owned(),
         if marked {
-            theme::multi_select_item()
+            theme::multi_select_marker()
         } else {
-            Style::default()
+            theme::title()
         },
     ));
     spans
@@ -106,10 +107,14 @@ pub fn module_spans(name: &str, width: usize, cursor: bool, marked: bool) -> Vec
 
 pub fn screen_title(screen: &'static str) -> Vec<Span<'static>> {
     vec![
-        Span::styled(
-            " rug ",
-            theme::app_title().add_modifier(ratatui::style::Modifier::REVERSED),
-        ),
+        Span::styled(" rug ", theme::badge()),
         Span::styled(format!(" {screen}  "), theme::title()),
     ]
+}
+
+pub fn panel(border: Style) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title_style(border.patch(theme::title()))
 }

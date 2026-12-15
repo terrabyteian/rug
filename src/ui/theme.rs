@@ -2,12 +2,34 @@ use crate::task::TaskStatus;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+// Pair foregrounds and backgrounds on painted surfaces. The list and task
+// output keep the terminal's own background and ANSI palette.
+const SURFACE: Color = Color::Indexed(234);
+const MINT: Color = Color::Indexed(80);
+pub const CURSOR_BG: Color = Color::Indexed(236);
 pub const ACCENT: Color = Color::Cyan;
+
 pub const MUTED: Color = Color::DarkGray;
 pub const MARK: Color = Color::Yellow;
 pub const OK: Color = Color::Green;
 pub const ERR: Color = Color::Red;
 pub const WARN: Color = Color::Magenta;
+
+pub fn bar() -> Style {
+    Style::default().bg(SURFACE).fg(Color::Indexed(252))
+}
+
+pub fn badge() -> Style {
+    title().bg(MINT).fg(SURFACE)
+}
+
+pub fn bar_key() -> Style {
+    title().fg(MINT)
+}
+
+pub fn bar_detail() -> Style {
+    Style::default().fg(Color::Indexed(248))
+}
 
 /// Cursor bar drawn to the left of the highlighted row.
 pub const CURSOR_BAR: &str = "▍";
@@ -29,16 +51,11 @@ pub fn muted() -> Style {
 
 /// Highlighted-row background (used on borderless list rows).
 pub fn row_cursor() -> Style {
-    Style::default().bg(MUTED).add_modifier(Modifier::BOLD)
+    title().bg(CURSOR_BG).fg(Color::Indexed(255))
 }
 
-/// The brighter twin of `c`, for text drawn on the cursor row's `MUTED` bar.
-///
-/// `row_cursor()` paints bg = `MUTED` across the row and ratatui then draws each
-/// span's fg over it (spans carry bg = None, so the bar survives underneath).
-/// Any fg too dark to read against `MUTED` — above all `MUTED` itself — has to
-/// be lifted. Already-bright colors and `Reset` pass through unchanged, which
-/// makes `lift_color(fg) == fg` the invariant every cursor-row cell must hold.
+/// Lift dim ANSI foregrounds over the cursor fill. This must be idempotent
+/// because a row can already contain bright colours.
 pub(crate) fn lift_color(c: Color) -> Color {
     match c {
         Color::DarkGray => Color::Gray,
@@ -55,7 +72,7 @@ pub(crate) fn lift_color(c: Color) -> Color {
 
 /// Lift every span's fg to its bright twin, for a row about to be painted with
 /// `row_cursor()`. Spans with no explicit fg are left alone — they inherit the
-/// terminal default, which already contrasts with the bar.
+/// cursor row's explicit foreground.
 pub fn lift_fg(mut line: Line<'static>) -> Line<'static> {
     for span in &mut line.spans {
         if let Some(fg) = span.style.fg {
@@ -81,7 +98,7 @@ pub fn cursor_row(line: Line<'static>, width: u16) -> Line<'static> {
 
 /// Keep labels distinct without drawing a rule through the column gaps.
 pub fn col_header() -> Style {
-    Style::default().fg(MUTED).add_modifier(Modifier::BOLD)
+    title().fg(Color::Indexed(109))
 }
 
 /// A single key-hint fragment: bold accent key + terminal-default label.
@@ -102,7 +119,7 @@ pub fn spinner(tick: u8) -> &'static str {
 
 pub fn overlay_border_warn() -> Style {
     Style::default().fg(Color::Yellow)
-} // cancel/clear/reset/quit/help
+} // cancel/clear/reset/quit
 pub fn overlay_border_danger() -> Style {
     Style::default().fg(Color::Red)
 } // destructive confirms
@@ -110,9 +127,9 @@ pub fn overlay_border_success() -> Style {
     Style::default().fg(Color::Green)
 }
 pub fn overlay_border_explorer() -> Style {
-    Style::default().fg(Color::Blue)
+    Style::default().fg(Color::LightBlue)
 }
-pub fn overlay_border_filter() -> Style {
+pub fn overlay_border_accent() -> Style {
     Style::default().fg(ACCENT)
 }
 
@@ -182,7 +199,7 @@ pub const COUNT_NONE: Color = Color::DarkGray;
 mod tests {
     use super::*;
 
-    /// Every colour this theme can put in a foreground. `lift_color` is the one
+    /// ANSI foregrounds used on selectable rows. `lift_color` is the one
     /// funnel cursor-row text passes through, so proving the mapping here covers
     /// every producer that feeds it.
     const PALETTE: &[Color] = &[
@@ -206,14 +223,13 @@ mod tests {
         Color::LightBlue,
     ];
 
-    /// The bug this guards: `row_cursor()` paints bg = MUTED, so any fg that
-    /// stays MUTED is invisible on the highlighted row.
+    /// No foreground should disappear into the cursor fill.
     #[test]
     fn lift_color_never_yields_the_cursor_background() {
         for &c in PALETTE {
             assert_ne!(
                 lift_color(c),
-                MUTED,
+                CURSOR_BG,
                 "{c:?} lifts to the cursor bar's own colour — it would be invisible"
             );
         }
@@ -247,7 +263,7 @@ mod tests {
     fn cursor_row_pads_to_the_full_width() {
         let row = cursor_row(Line::from(Span::raw("abc")), 10);
         assert_eq!(row.width(), 10);
-        assert_eq!(row.style.bg, Some(MUTED));
+        assert_eq!(row.style.bg, Some(CURSOR_BG));
     }
 
     /// Padding must never truncate or panic when the content already overflows.

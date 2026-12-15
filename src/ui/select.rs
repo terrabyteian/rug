@@ -165,11 +165,12 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
     // Keybar (or inline filter input).
     if app.filter_active {
+        f.buffer_mut().set_style(keybar_area, theme::bar());
         let line = Line::from(vec![
             Span::styled("/", Style::default().fg(theme::ACCENT)),
             Span::raw(app.filter.clone()),
             Span::styled("▌", Style::default().fg(theme::ACCENT)),
-            Span::styled("  enter keep · esc clear", theme::dim()),
+            Span::styled("  enter keep · esc clear", theme::bar_detail()),
         ]);
         f.render_widget(Paragraph::new(line), keybar_area);
     } else {
@@ -194,6 +195,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
+    f.buffer_mut().set_style(header1, theme::bar());
     let mut title = screen_title("Select");
     let mut width =
         (header1.width as usize).saturating_sub(title.iter().map(Span::width).sum::<usize>());
@@ -204,14 +206,14 @@ fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
             format!(" {n} module{} ", if n == 1 { "" } else { "s" })
         };
         let resume = Line::from(vec![
-            Span::styled("tab", theme::app_title()),
+            Span::styled("tab", theme::bar_key()),
             Span::raw(" resume"),
             Span::styled(
                 label,
                 if running > 0 {
-                    theme::multi_select_item()
+                    theme::multi_select_marker()
                 } else {
-                    theme::dim()
+                    theme::bar_detail()
                 },
             ),
         ]);
@@ -220,26 +222,26 @@ fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
     }
     title.push(Span::styled(
         path_tail(&app.root.to_string_lossy(), width),
-        theme::dim(),
+        theme::bar_detail(),
     ));
     f.render_widget(Line::from(title), header1);
 
     let n = app.modules.len();
-    let mut h2 = format!(
-        " {} · {n} module{}",
-        app.config.binary,
-        if n == 1 { "" } else { "s" }
-    );
+    let mut details = vec![
+        Span::styled(format!(" {}", app.config.binary), theme::command_text()),
+        Span::styled(" · ", theme::dim()),
+        Span::raw(format!("{n} module{}", if n == 1 { "" } else { "s" })),
+    ];
     if let Some(d) = app.max_depth {
-        h2.push_str(&format!(" · [depth:{d}]"));
+        details.push(Span::styled(format!(" · [depth:{d}]"), theme::app_title()));
     }
     if !app.filter.is_empty() {
-        h2.push_str(&format!(" · [/{}]", app.filter));
+        details.push(Span::styled(
+            format!(" · [/{}]", app.filter),
+            theme::app_title(),
+        ));
     }
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(h2, theme::dim()))),
-        header2,
-    );
+    f.render_widget(Line::from(details), header2);
 }
 
 /// Handle a key on the Select screen. Filter input is handled internally.
