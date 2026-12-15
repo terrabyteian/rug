@@ -13,6 +13,9 @@ bash scripts/record-demos.sh              # every tape
 bash scripts/record-demos.sh demo-hero    # only the named tapes
 ```
 
+If your shell sets `NO_COLOR`, run `env -u NO_COLOR bash scripts/record-demos.sh`
+so the recordings include the TUI colours and task highlights.
+
 The script builds the release binary, initialises `fixtures/`, and records
 each tape against a copy of the fixtures staged at `/tmp/acme/infra`, so the
 path rug shows on screen is a neutral one. Read-only tapes share one copy;

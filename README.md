@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.15.0 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.15.1 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -59,8 +59,9 @@ Everything below is real output, recorded against the fixture tree in this repo.
 ### Pick your modules fast
 
 Type `/` to narrow the list as you type, `Space` to mark modules, `*` to grab
-everything visible, and `[` / `]` to fold the tree by depth. Scope a run across
-a big monorepo in seconds — no cd-ing around.
+everything visible, and `[` / `]` to fold the tree by depth. The last part of
+each path is bold. A shaded row shows the cursor, and a dot marks each
+module you’ve selected.
 
 ![Filtering the module list live, multi-selecting, and folding the tree by depth](docs/demo-select.gif)
 
