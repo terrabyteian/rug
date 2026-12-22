@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.15.1 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.16.0 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -42,7 +42,7 @@ The installer checks the download against the release's published SHA-256 checks
 **Build from source** (requires Rust):
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
 
 Then point it at your infrastructure:
@@ -80,7 +80,8 @@ terraform shuts down gracefully and releases its state lock.
 
 A successful plan is saved per module and badged `P:{age}`. Apply consumes that
 saved plan instead of re-planning, and the confirm dialog shows which plan
-it will use and how old it is. No drift between what you reviewed and what ships.
+it will use and how old it is. If a new plan lands while the dialog is open,
+rug shows it and asks again. No drift between what you reviewed and what ships.
 
 Saved plans never touch disk — plan output can contain secrets. rug holds each
 plan in memory (Linux) or in an unlinked anonymous file (macOS) and hands it to
@@ -94,7 +95,8 @@ exits, even on a crash.
 Press `s` on any module to open the state explorer: resources grouped by child
 module, tainted resources flagged, `/` filtering by address, and `Enter` to
 inspect any resource's attributes as highlighted JSON. Values the state marks
-sensitive show as `(sensitive)` until you press `v`.
+sensitive show as `(sensitive)` until you press `v`. The explorer follows the
+active workspace, and reads a remote backend with `state pull`.
 
 ![Browsing 48 state resources grouped by module, filtering, and inspecting one](docs/demo-explorer.gif)
 
@@ -162,9 +164,9 @@ the exit code tells CI what happened.
 
 | Flag | Description |
 |---|---|
-| `--filter <string>` | Only run on modules whose path contains this substring |
+| `--filter <string>` | Only run on modules whose path, as shown by `rug list`, contains this substring. An empty value is an error, so an unset variable in a script cannot select everything |
 | `--all` | Run on all discovered root modules — also what happens when `--filter` is omitted |
-| `-y` / `--yes` | Skip confirmation prompt (apply and destroy) |
+| `-y` / `--yes` | Skip confirmation prompt (apply and destroy; not accepted by `exec`) |
 
 **Examples:**
 
@@ -209,6 +211,7 @@ the same rule for stderr. The TUI always shows colour.
 |---|---|
 | `0` | Every task succeeded |
 | `1` | A task failed, or no modules matched the filter — a failed plan fails the pipeline |
+| `2` | Invalid command line |
 | `130` / `143` / `129` | rug was stopped by SIGINT (`Ctrl-C`) / SIGTERM / SIGHUP: `128` plus the signal number |
 
 ### Stopping a headless run
@@ -225,6 +228,9 @@ hard kill: terraform gets no chance to clean up and can leave a state lock
 behind. rug never escalates by itself in headless mode, so if your CI kills a
 cancelled job after a grace period, make that period long enough for terraform
 to finish the operation it is in the middle of.
+
+`nohup rug …` survives a closed terminal: rug leaves SIGHUP ignored when it was
+started that way.
 
 ## Extra arguments, workspaces and ordering
 
@@ -256,14 +262,19 @@ rug reads `rug.toml` from the start directory (`--dir`, defaulting to the
 current directory) or the nearest ancestor that has one, stopping at the
 repository root (the directory holding `.git`) or your home directory — so one
 `rug.toml` at the top of the repo applies at any depth, and an unrelated
-project's config further up is never picked up. `rug list` prints which file
+project's config further up is never picked up. If none is found there, rug
+looks the same way from the current directory. `rug list` prints which file
 was used; a `rug.toml` that exists but can't be parsed is an error rather than
 being ignored.
+
+Because `binary` names a program to run, rug refuses a `rug.toml` owned by
+another user. It accepts your own, root's, and one owned by whoever owns the
+directory you started from, so a repo mounted into a container works.
 
 All fields are optional:
 
 ```toml
-# Path to the terraform/tofu binary.
+# Name on PATH, or absolute path, of the terraform/tofu binary.
 # Overridden by TF_BINARY env var; auto-detected if omitted.
 binary = "tofu"
 
@@ -299,6 +310,11 @@ shows how many are hidden and your position in the visible list. On Run,
 `2/5 selected` means lowercase actions target the two marked modules.
 The output pane still follows the highlighted row.
 
+Only `y` confirms a dialog; any other key, `Enter` included, backs out. Keys
+that arrive before a dialog has been on screen for a moment are dropped, and
+pasted text only goes into a filter, so neither a paste nor a fast burst of
+keys can confirm something you have not seen.
+
 **Select screen**
 
 | Key | Action |
@@ -308,10 +324,11 @@ The output pane still follows the highlighted row.
 | `g` / `G` | Jump to first / last |
 | `Space` | Toggle multi-select |
 | `Ctrl+Space` | Range-select |
-| `*` / `c` | Select all visible (again to unselect them) / clear selection |
+| `*` / `c` | Select all visible (again to unselect them) / clear selection and reset depth |
 | `/` | Filter modules by name (`Enter` keep, `Esc` clear) |
 | `Esc` | Clear the applied filter |
 | `[` / `]` | Decrease / increase depth |
+| Mouse wheel / click | Move cursor |
 | `Enter` | Run the current selection |
 | `Tab` | Resume the existing run session |
 | `i` / `u` | Init / init `-upgrade` |
@@ -335,10 +352,11 @@ The output pane still follows the highlighted row.
 | `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked) |
 | `I` / `P` / `A` / `D` | Same, highlighted row only |
 | `u` / `U` | Init `-upgrade` / force-unlock |
-| `C` | Cancel active tasks in scope |
+| `C` | Cancel active tasks in scope; once all are cancelling, offer to kill them |
 | `x` | Clear completed task history |
 | Mouse drag | Select output text (copied to clipboard on release) |
-| Mouse click | Clear the current selection |
+| Mouse click | Move the board cursor to that row / clear the current text selection |
+| Mouse wheel | Move the board cursor / scroll the output |
 | `y` | Re-copy current text selection |
 | `Y` | Copy the whole output of the highlighted task |
 | `Enter` | Fullscreen output |
@@ -355,13 +373,18 @@ To use the terminal emulator's native selection instead, hold `Shift` while
 dragging. Output wrap (`w`) breaks lines at character boundaries. A plain
 click (no drag) never starts a selection — it only clears the current one.
 
+`C` interrupts the tasks in scope that have not been interrupted yet. When all
+of them have been, it offers to kill them instead, which can leave a state lock
+behind.
+
 **State explorer**
 
 Resources are grouped by child module: a header row like `▸ module.net (3)`
 sits above its indented member resources. `Space` on a header selects the whole
 module as a single `-target=`; on a resource it selects that resource alone.
 Targeted operations act on the current selection, or the highlighted row if
-nothing is selected.
+nothing is selected. The confirm dialog counts every resource a module address
+covers, including those a filter hides.
 
 | Key | Action |
 |---|---|
@@ -421,6 +444,7 @@ tasks still running 30 seconds later are killed.
 | Linux | x86_64 |
 | Linux | arm64 |
 
+The Linux builds need glibc 2.30 or newer, so Alpine (musl) is not supported.
 There is no Intel Mac build.
 
 ## License

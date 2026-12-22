@@ -1,8 +1,8 @@
 terraform {
   required_version = ">= 0.12"
 
-  # No backend block and no lock file — detected as root module because
-  # terraform.tfstate exists on disk (old local-state workflow).
+  # No backend block — state sits next to the code in terraform.tfstate (old
+  # local-state workflow).
 
   required_providers {
     null = {

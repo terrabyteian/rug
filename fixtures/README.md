@@ -20,7 +20,7 @@ fixtures/
 │       ├── networking/       library (hidden by default)
 │       └── deployable-db/    root — has a backend block despite its path
 ├── legacy/
-│   └── monolith/         root only because terraform.tfstate is on disk
+│   └── monolith/         root with no backend block (state on disk)
 ├── platform/             root, with root modules nested beneath it
 │   ├── deep-tree/        3-level child modules + a for_each key with a dot;
 │   │                     exercises explorer grouping and module targeting
@@ -28,7 +28,7 @@ fixtures/
 │   └── networking/subnets/private/   a root module at every level
 ├── services/
 │   ├── all-operations/   one of every change type in the plan summary
-│   ├── api-gateway/      root only because .terraform.lock.hcl exists
+│   ├── api-gateway/      root with no backend block (lock file + state)
 │   ├── big-state/        hand-written 48-resource state for the explorer;
 │   │                     never init/plan it (no module sources)
 │   ├── slow-plan/        plan takes ~10s  (external data source)
@@ -137,6 +137,6 @@ docker compose down -v       # stop containers and delete state volume
 
 ## Locked state fixture
 
-`fixtures/apps/api/` has a fake `.state/apps-api.tfstate.lock.info` for
-testing the `U` (force-unlock) keybinding. The lock ID is
+`fixtures/reset.sh` creates a fake lock for `apps/api` at
+`fixtures/.state/apps-api.tfstate.lock.info` for testing the `U` (force-unlock) keybinding. The lock ID is
 `deadbeef-1234-5678-abcd-000000000000` held by `ian@devbox`.
