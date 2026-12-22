@@ -104,7 +104,6 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 /// `strip_ansi` that leaves the colours in: safe to print to a terminal.
-#[allow(dead_code)] // Headless output is about to use it.
 pub fn keep_sgr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for piece in pieces(s) {

@@ -90,8 +90,13 @@ pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
 
     // "Apply complete! Resources: N added, N changed, N destroyed[, ...]."
     // "Destroy complete! Resources: N destroyed."
-    if let Some(pos) = clean.find("Resources: ") {
-        let rest = &clean[pos + "Resources: ".len()..];
+    if let Some(rest) = [
+        "Apply complete! Resources: ",
+        "Destroy complete! Resources: ",
+    ]
+    .iter()
+    .find_map(|prefix| clean.strip_prefix(prefix))
+    {
         let mut counts = parse_segment(rest, "");
         counts.has_summary = true;
         return Some(counts);
@@ -299,5 +304,7 @@ mod tests {
     #[test]
     fn ordinary_line_returns_none() {
         assert!(parse_counts_from_line("Terraform will perform the following actions:").is_none());
+        // Provisioner output that happens to use the word.
+        assert!(parse_counts_from_line("x (local-exec): Resources: 9 added").is_none());
     }
 }

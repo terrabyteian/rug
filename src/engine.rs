@@ -17,7 +17,6 @@ use crate::task::{Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatu
 /// Parameters for a task that is queued behind a running task on the same module.
 struct QueuedTask {
     task_id: usize,
-    module_name: String,
     command: String,
     args: Vec<String>,
     /// The plan fd the child needs when this task eventually spawns (a
@@ -48,21 +47,9 @@ pub struct TaskSpec {
 /// for the parts already handled here.
 #[derive(Debug, Clone, Copy)]
 pub enum EngineUpdate {
-    // `task_id` isn't read by any caller (both the TUI and headless only
-    // react to `Line`/`Finished`, destructuring this variant with `{ .. }`
-    // rather than deleting it). Kept for Plan B: API symmetry with the other
-    // variants, and a natural hook for a future "started" indicator.
-    #[allow(dead_code)]
-    Started {
-        task_id: usize,
-    },
-    Line {
-        task_id: usize,
-    },
-    Finished {
-        task_id: usize,
-        success: bool,
-    },
+    Started,
+    Line { task_id: usize },
+    Finished { task_id: usize, success: bool },
 }
 
 /// Owns task execution: the task list, the plan cache, and per-module
@@ -96,7 +83,8 @@ impl TaskEngine {
             next_task_id: 0,
             event_tx,
             event_rx,
-            semaphore: Arc::new(Semaphore::new(parallelism)),
+            // `Semaphore::new` panics above its own maximum.
+            semaphore: Arc::new(Semaphore::new(parallelism.min(Semaphore::MAX_PERMITS))),
             binary,
             running_modules: HashSet::new(),
             module_queues: HashMap::new(),
@@ -160,7 +148,6 @@ impl TaskEngine {
             let handle = spawn_task(
                 task_id,
                 spec.module_path,
-                spec.module_name,
                 self.binary.clone(),
                 spec.command,
                 spec.args,
@@ -175,7 +162,6 @@ impl TaskEngine {
             spec.module_path,
             QueuedTask {
                 task_id,
-                module_name: spec.module_name,
                 command: spec.command,
                 args: spec.args,
                 plan_fd: child_fd,
@@ -226,10 +212,15 @@ impl TaskEngine {
         match event {
             TaskEvent::Started { task_id } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = TaskStatus::Running;
+                    // A cancel can land before this event is read. Going back
+                    // to `Running` would hide the task from `force_shutdown`
+                    // and record it as failed instead of cancelled.
+                    if task.status == TaskStatus::Pending {
+                        task.status = TaskStatus::Running;
+                    }
                     task.started_at = Some(std::time::Instant::now());
                 }
-                Some(EngineUpdate::Started { task_id })
+                Some(EngineUpdate::Started)
             }
             TaskEvent::Line { task_id, line } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
@@ -308,7 +299,6 @@ impl TaskEngine {
                         let handle = spawn_task(
                             queued.task_id,
                             path.clone(),
-                            queued.module_name,
                             self.binary.clone(),
                             queued.command,
                             queued.args,
@@ -713,6 +703,56 @@ mod tests {
         engine.cancel_task(id);
         settle(&mut engine).await;
         assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    /// A cancel issued before the engine has read the task's `Started` event
+    /// sticks: the task can still be force-killed and ends `Cancelled`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_before_started_is_read_is_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("up");
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+        let id = engine.push_task(sh_spec(tmp.path(), "trap '' INT; : > up; sleep 30"));
+        // Wait for the child without draining, so `Started` stays unread.
+        let up = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), up)
+            .await
+            .expect("child did not start within 10s");
+
+        engine.shutdown();
+        drain_for(&mut engine, Duration::from_millis(200)).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelling);
+        engine.force_shutdown();
+        settle(&mut engine).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    /// A child that exited but left a background process holding its output
+    /// pipes does not make the task uncancellable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_ends_a_task_whose_pipes_are_held_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = TaskEngine::new("sh".to_string(), 1);
+        let id = engine.push_task(sh_spec(tmp.path(), "sleep 30 & echo $!; echo ready"));
+        wait_for_line(&mut engine, id, "ready").await;
+        drain_for(&mut engine, Duration::from_millis(300)).await;
+        assert_eq!(engine.task(id).unwrap().status, TaskStatus::Running);
+
+        engine.cancel_task(id);
+        settle(&mut engine).await;
+        let task = engine.task(id).unwrap();
+        assert_eq!(task.status, TaskStatus::Cancelled);
+
+        // Don't leave the sleep behind.
+        let pid: libc::pid_t = task.output_lines[0].parse().unwrap();
+        // SAFETY: a plain kill of the process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 
     /// `shutdown` reaches every kind of active task — running, waiting for a

@@ -113,18 +113,19 @@ pub fn mask_sensitive(
         return (out, 0);
     };
 
-    // Resolve every path to a JSON location first (shortest first, so a
-    // masked parent swallows its listed children instead of counting them
-    // again), then mask.
-    let mut paths: Vec<&Vec<serde_json::Value>> =
-        raw_paths.iter().filter_map(|p| p.as_array()).collect();
-    paths.sort_by_key(|p| p.len());
+    // Resolve every path to JSON locations first, then mask shortest first,
+    // so a masked parent swallows its listed children instead of counting
+    // them again.
+    // Resolved against the original: masking one value must not change how the
+    // next path reads its surroundings.
+    let mut locations: Vec<Vec<String>> = Vec::new();
+    for raw in raw_paths.iter().filter_map(|p| p.as_array()) {
+        resolve_path(attributes, raw, Vec::new(), &mut locations);
+    }
+    locations.sort_by_key(Vec::len);
 
     let mut masked: Vec<Vec<String>> = Vec::new();
-    for raw in paths {
-        let Some(location) = resolve_path(&out, raw) else {
-            continue;
-        };
+    for location in locations {
         if masked
             .iter()
             .any(|m| location.len() >= m.len() && location[..m.len()] == m[..])
@@ -139,55 +140,58 @@ pub fn mask_sensitive(
     (out, masked.len())
 }
 
-/// Walk `raw` steps through `root`, returning the JSON location (object keys
-/// and array positions as strings) of the value to hide, or `None` when the
-/// path names a value that isn't present.
-fn resolve_path(root: &serde_json::Value, raw: &[serde_json::Value]) -> Option<Vec<String>> {
-    let mut node = root;
-    let mut location: Vec<String> = Vec::new();
-    for step in raw {
-        let Some(step) = parse_step(step) else {
-            return Some(location);
-        };
-        loop {
-            let next = match (&step, node) {
-                (PathStep::Key(k), serde_json::Value::Object(obj)) => {
-                    obj.get(k).map(|v| (v, k.clone()))
-                }
-                (PathStep::Index(i), serde_json::Value::Array(arr)) => {
-                    arr.get(*i).map(|v| (v, i.to_string()))
-                }
-                // Indexing into a scalar: not a shape the path can describe,
-                // so hide what we have.
-                (_, serde_json::Value::Object(_) | serde_json::Value::Array(_)) => None,
-                (_, serde_json::Value::Null) => return None,
-                _ => return Some(location),
-            };
-            if let Some((child, segment)) = next {
-                node = child;
-                location.push(segment);
-                break;
-            }
-            match dynamic_inner(node) {
-                Some(inner) => {
-                    node = inner;
-                    location.push("value".to_string());
-                }
-                // A key into a list or a position into an object is a shape
-                // we don't understand, so hide the container. A key or
-                // position that is merely absent has no value to leak.
-                None => {
-                    let mismatch = matches!(
-                        (&step, node),
-                        (PathStep::Key(_), serde_json::Value::Array(_))
-                            | (PathStep::Index(_), serde_json::Value::Object(_))
-                    );
-                    return mismatch.then_some(location);
-                }
+/// Walk `steps` down from `node` (which sits at `location`), pushing onto `out`
+/// the JSON location (object keys and array positions as strings) of each value
+/// to hide. Nothing is pushed when the path names a value that isn't present.
+///
+/// More than one location is possible because a dynamic attribute's
+/// `{"value", "type"}` wrapper looks just like a user's own object with those
+/// two keys, and a step named `value` or `type` fits both readings. Hiding what
+/// either one points at is the only choice that cannot show the secret.
+fn resolve_path(
+    node: &serde_json::Value,
+    steps: &[serde_json::Value],
+    location: Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    use serde_json::Value;
+
+    let Some((raw, rest)) = steps.split_first() else {
+        out.push(location);
+        return;
+    };
+    let Some(step) = parse_step(raw) else {
+        out.push(location);
+        return;
+    };
+    let below = |segment: String| {
+        let mut l = location.clone();
+        l.push(segment);
+        l
+    };
+
+    let wrapped = dynamic_inner(node);
+    if let Some(inner) = wrapped {
+        resolve_path(inner, steps, below("value".to_string()), out);
+    }
+    match (&step, node) {
+        (PathStep::Key(k), Value::Object(obj)) => {
+            if let Some(child) = obj.get(k) {
+                resolve_path(child, rest, below(k.clone()), out);
             }
         }
+        (PathStep::Index(i), Value::Array(arr)) => {
+            if let Some(child) = arr.get(*i) {
+                resolve_path(child, rest, below(i.to_string()), out);
+            }
+        }
+        (_, Value::Null) => {}
+        // A position into a dynamic wrapper only makes sense inside it.
+        (PathStep::Index(_), Value::Object(_)) if wrapped.is_some() => {}
+        // A key into a list, a position into an object, or any step into a
+        // scalar is a shape we don't understand, so hide what we have.
+        _ => out.push(location),
     }
-    Some(location)
 }
 
 fn pointer_mut<'a>(
@@ -293,45 +297,44 @@ pub enum StateContent {
 
 /// Read the terraform state for a module directory.
 ///
-/// Initialization check: `.terraform/` must exist, OR a local `terraform.tfstate`
-/// file must be present (handles modules whose `.terraform/` was cleaned up).
+/// Initialization check: `.terraform/` must exist, OR a local state file must
+/// be present (handles modules whose `.terraform/` was cleaned up).
 ///
-/// For remote backends (S3, GCS, Azure, Terraform Cloud, etc.) where no local
-/// state file is available, runs `<binary> state pull` to fetch the state.
+/// For remote backends (S3, GCS, Azure, Terraform Cloud, etc.) runs `<binary>
+/// state pull` to fetch the state, even when a local state file is lying
+/// around: that is what a migration leaves behind, and the explorer's taint,
+/// `state rm` and targeted commands would act on the remote one.
 pub fn read_state(module_path: &Path, binary: &str) -> StateContent {
-    let initialized = module_path.join(".terraform").exists();
-    let local_tfstate = module_path.join("terraform.tfstate");
-
-    if initialized {
-        if let Some(path) = resolve_state_path(module_path) {
-            return parse_state_content(&path);
-        }
-        // No local state file found — if this is a remote backend, pull it.
-        if is_remote_backend(module_path) {
-            return pull_remote_state(module_path, binary);
-        }
+    if let Some(path) = resolve_state_path(module_path) {
+        return parse_state_content(&path);
+    }
+    if initialized_backend(module_path).is_some_and(|b| b.is_remote()) {
+        return pull_remote_state(module_path, binary);
+    }
+    if module_path.join(".terraform").exists() {
         return StateContent::NoState;
     }
-
-    // Not initialized via init, but has a local state file (legacy / CI cleanup).
-    if local_tfstate.exists() {
-        return parse_state_content(&local_tfstate);
-    }
-
     StateContent::NotInitialized
 }
 
-/// Returns true if the module's initialized backend is not a local backend.
-fn is_remote_backend(module_path: &Path) -> bool {
-    let backend_meta = module_path.join(".terraform").join("terraform.tfstate");
-    if let Ok(content) = std::fs::read_to_string(&backend_meta) {
-        if let Ok(meta) = serde_json::from_str::<BackendMeta>(&content) {
-            if let Some(backend) = meta.backend {
-                return backend.backend_type != "local";
-            }
-        }
-    }
-    false
+/// The backend recorded by the module's last `init`; `None` when it has none
+/// (terraform's implicit local backend) or was never initialized.
+fn initialized_backend(module_path: &Path) -> Option<BackendConfig> {
+    let meta = module_path.join(".terraform").join("terraform.tfstate");
+    let content = std::fs::read_to_string(meta).ok()?;
+    serde_json::from_str::<BackendMeta>(&content).ok()?.backend
+}
+
+/// The workspace terraform would use in `module_path`: `TF_WORKSPACE`, else the
+/// one `workspace select` recorded, else `None` for the default. The variable
+/// is passed in so tests need not touch the process environment.
+fn active_workspace(module_path: &Path, tf_workspace: Option<&str>) -> Option<String> {
+    let selected = match tf_workspace {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => std::fs::read_to_string(module_path.join(".terraform").join("environment")).ok()?,
+    };
+    let name = selected.trim();
+    (!name.is_empty() && name != "default").then(|| name.to_string())
 }
 
 /// Fetch state from a remote backend by running `<binary> state pull`.
@@ -370,34 +373,31 @@ fn pull_remote_state(module_path: &Path, binary: &str) -> StateContent {
     }
 }
 
-/// Resolve which state file to read for an initialized module.
-///
-/// Priority:
-/// 1. Backend-configured local path from `.terraform/terraform.tfstate`
-/// 2. `terraform.tfstate` in the module directory
+/// The local state file terraform would use for this module, if it exists.
+/// Always `None` for a remote backend.
 pub(crate) fn resolve_state_path(module_path: &Path) -> Option<PathBuf> {
-    let backend_meta = module_path.join(".terraform").join("terraform.tfstate");
-    if let Ok(content) = std::fs::read_to_string(&backend_meta) {
-        if let Ok(meta) = serde_json::from_str::<BackendMeta>(&content) {
-            if let Some(backend) = meta.backend {
-                if backend.backend_type == "local" {
-                    if let Some(path_str) = backend.config.get("path").and_then(|v| v.as_str()) {
-                        let resolved = normalize_path(&module_path.join(path_str));
-                        if resolved.exists() {
-                            return Some(resolved);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let tf_workspace = std::env::var("TF_WORKSPACE").ok();
+    resolve_state_path_in(module_path, tf_workspace.as_deref())
+}
 
-    let default = module_path.join("terraform.tfstate");
-    if default.exists() {
-        return Some(default);
+/// Testable core of `resolve_state_path`. Follows the local backend: `path`
+/// (default `terraform.tfstate`) for the default workspace, and
+/// `<workspace_dir>/<name>/terraform.tfstate` for any other.
+fn resolve_state_path_in(module_path: &Path, tf_workspace: Option<&str>) -> Option<PathBuf> {
+    let backend = initialized_backend(module_path);
+    if backend.as_ref().is_some_and(|b| b.is_remote()) {
+        return None;
     }
+    let setting = |key: &str| backend.as_ref()?.config.get(key)?.as_str();
 
-    None
+    let relative = match active_workspace(module_path, tf_workspace) {
+        Some(name) => Path::new(setting("workspace_dir").unwrap_or("terraform.tfstate.d"))
+            .join(name)
+            .join("terraform.tfstate"),
+        None => PathBuf::from(setting("path").unwrap_or("terraform.tfstate")),
+    };
+    let path = normalize_path(&module_path.join(relative));
+    path.exists().then_some(path)
 }
 
 /// Parse a state file and return one `StateResource` per instance.
@@ -412,7 +412,13 @@ fn parse_state_content(path: &Path) -> StateContent {
 ///
 /// count/for_each resources with N instances produce N addresses, matching
 /// `terraform state list` output exactly.
+///
+/// Empty content is an empty state, as it is to terraform: `state pull` prints
+/// nothing for a workspace that was never applied.
 fn parse_state_from_str(content: &str) -> StateContent {
+    if content.trim().is_empty() {
+        return StateContent::NoState;
+    }
     let state = match serde_json::from_str::<TfState>(content) {
         Ok(s) => s,
         Err(e) => return StateContent::Error(format!("failed to parse state: {e}")),
@@ -512,6 +518,13 @@ struct BackendConfig {
     #[serde(rename = "type")]
     backend_type: String,
     config: serde_json::Value,
+}
+
+impl BackendConfig {
+    /// Whether state lives anywhere but in a local file.
+    fn is_remote(&self) -> bool {
+        self.backend_type != "local"
+    }
 }
 
 #[derive(Deserialize)]
@@ -697,6 +710,87 @@ mod tests {
         assert_eq!(addrs, vec!["aws_vpc.main"]);
     }
 
+    // ── Which state file ────────────────────────────────────────────────────
+
+    /// A module dir holding `files`, given as (relative path, content).
+    fn module_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for (rel, content) in files {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        tmp
+    }
+
+    /// The state file picked, relative to the module.
+    fn picked(module: &tempfile::TempDir, tf_workspace: Option<&str>) -> Option<String> {
+        resolve_state_path_in(module.path(), tf_workspace).map(|p| {
+            let rel = p.strip_prefix(module.path()).unwrap();
+            rel.to_string_lossy().into_owned()
+        })
+    }
+
+    /// The explorer must show the workspace its commands would act on: the
+    /// selected one, overridden by `TF_WORKSPACE`, and never a fallback to the
+    /// default workspace's file.
+    #[test]
+    fn state_path_follows_the_workspace() {
+        let m = module_with(&[
+            ("terraform.tfstate", "{}"),
+            ("terraform.tfstate.d/prod/terraform.tfstate", "{}"),
+            (".terraform/environment", "prod"),
+        ]);
+        let prod = Some("terraform.tfstate.d/prod/terraform.tfstate".to_string());
+        assert_eq!(picked(&m, None), prod);
+        assert_eq!(picked(&m, Some("")), prod);
+        assert_eq!(
+            picked(&m, Some("default")),
+            Some("terraform.tfstate".to_string())
+        );
+        assert_eq!(picked(&m, Some("staging")), None);
+    }
+
+    /// The local backend's own `path` and `workspace_dir` are honoured, with
+    /// no fallback to a stray `terraform.tfstate` when they are missing.
+    #[test]
+    fn state_path_follows_the_local_backend_config() {
+        let meta =
+            r#"{"backend":{"type":"local","config":{"path":"s/a.tfstate","workspace_dir":"ws"}}}"#;
+        let m = module_with(&[
+            (".terraform/terraform.tfstate", meta),
+            ("terraform.tfstate", "{}"),
+            ("ws/prod/terraform.tfstate", "{}"),
+        ]);
+        assert_eq!(picked(&m, None), None);
+        assert_eq!(
+            picked(&m, Some("prod")),
+            Some("ws/prod/terraform.tfstate".to_string())
+        );
+        std::fs::create_dir(m.path().join("s")).unwrap();
+        std::fs::write(m.path().join("s/a.tfstate"), "{}").unwrap();
+        assert_eq!(picked(&m, None), Some("s/a.tfstate".to_string()));
+    }
+
+    /// A state file left behind by a migration to a remote backend is not the
+    /// module's state: it is pulled instead (here by a binary that prints
+    /// nothing, i.e. an empty state).
+    #[cfg(unix)]
+    #[test]
+    fn remote_backend_ignores_a_leftover_local_state() {
+        let meta = r#"{"backend":{"type":"s3","config":{"bucket":"b"}}}"#;
+        let old = r#"{"resources":[{"mode":"managed","type":"t","name":"old","instances":[{}]}]}"#;
+        let m = module_with(&[
+            (".terraform/terraform.tfstate", meta),
+            ("terraform.tfstate", old),
+        ]);
+        assert_eq!(picked(&m, None), None);
+        assert!(matches!(
+            read_state(m.path(), "true"),
+            StateContent::NoState
+        ));
+    }
+
     // ── Sensitive masking ───────────────────────────────────────────────────
     // Path shapes below are copied from a state file written by tofu 1.13.
 
@@ -782,6 +876,34 @@ mod tests {
             })
         );
         assert_eq!(hidden, 2);
+    }
+
+    /// User keys named like the wrapper's own (`value`, `type`) are masked
+    /// inside the wrapper, where the secret is, not just on it.
+    #[test]
+    fn mask_user_keys_that_look_like_the_dynamic_wrapper() {
+        let attrs = json!({"input": {
+            "value": {"type": "s3cret", "name": "n"},
+            "type": ["object", {"type": "string", "name": "string"}]
+        }});
+        let (masked, _) = mask_sensitive(&attrs, &json!([[attr("input"), attr("type")]]));
+        assert_eq!(masked["input"]["value"], json!({"type": P, "name": "n"}));
+
+        let attrs = json!({"input": {
+            "value": {"value": {"sub": "s3cret"}},
+            "type": ["object", {"value": ["object", {"sub": "string"}]}]
+        }});
+        let paths = json!([[attr("input"), attr("value"), attr("sub")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked["input"]["value"], json!({"value": {"sub": P}}));
+        assert_eq!(hidden, 1);
+
+        // A plain nested block with exactly those two attributes.
+        let attrs = json!({"setting": [{"type": "db", "value": "s3cret"}]});
+        let paths = json!([[attr("setting"), idx(0), attr("value")]]);
+        let (masked, hidden) = mask_sensitive(&attrs, &paths);
+        assert_eq!(masked, json!({"setting": [{"type": "db", "value": P}]}));
+        assert_eq!(hidden, 1);
     }
 
     /// A whole dynamic attribute marked sensitive hides the wrapper, type

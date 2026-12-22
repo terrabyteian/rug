@@ -57,21 +57,34 @@ impl Signals {
     /// life (the default "die at once" disposition does not come back, so
     /// only install this once there is something to shut down). Must be
     /// called from inside the tokio runtime.
+    ///
+    /// Except a SIGHUP that was already ignored when rug started: that is
+    /// `nohup rug apply`, whose whole point is to survive the hangup.
     #[cfg(unix)]
     pub fn install() -> std::io::Result<Self> {
         use tokio::signal::unix::{signal, SignalKind};
 
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
-        let mut hangup = signal(SignalKind::hangup())?;
+        let mut hangup = if is_ignored(libc::SIGHUP) {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
+                let hung_up = async {
+                    match hangup.as_mut() {
+                        Some(h) => h.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let sig = tokio::select! {
                     _ = interrupt.recv() => Signal::Interrupt,
                     _ = terminate.recv() => Signal::Terminate,
-                    _ = hangup.recv() => Signal::Hangup,
+                    _ = hung_up => Signal::Hangup,
                 };
                 if tx.send(sig).is_err() {
                     break;
@@ -104,10 +117,34 @@ impl Signals {
     }
 }
 
+/// Whether `sig` is currently set to be ignored, which after an exec means the
+/// parent asked for it.
+#[cfg(unix)]
+fn is_ignored(sig: libc::c_int) -> bool {
+    // SAFETY: with a null new action, sigaction only writes the current one
+    // into `current`; an all-zero sigaction is a valid place to put it.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Uses a signal nothing else in the test binary touches.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_signal_is_recognised() {
+        assert!(!is_ignored(libc::SIGUSR2));
+        // SAFETY: plain libc calls on a signal no other test uses.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
+        assert!(is_ignored(libc::SIGUSR2));
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
+    }
 
     /// Exit statuses follow the shell's `128 + signal` convention.
     #[test]

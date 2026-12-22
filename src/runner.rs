@@ -75,7 +75,6 @@ const SIGKILL: i32 = 9;
 pub fn spawn_task(
     task_id: usize,
     module_path: std::path::PathBuf,
-    _module_name: String,
     binary: String,
     command: String,
     args: Vec<String>,
@@ -196,8 +195,17 @@ pub fn spawn_task(
         let success = tokio::select! {
             // Natural completion.
             status = child.wait() => {
-                out_task.await.ok();
-                err_task.await.ok();
+                // Its output normally ends with it, but a background process
+                // it left behind can hold the pipes open. Either cancel level
+                // stops the wait; like below, neither sends anything.
+                tokio::select! {
+                    _ = async {
+                        (&mut out_task).await.ok();
+                        (&mut err_task).await.ok();
+                    } => {},
+                    _ = &mut sigint_rx => {},
+                    _ = &mut sigkill_rx => {},
+                }
                 status.map(|s| s.success()).unwrap_or(false)
             },
 
@@ -321,7 +329,6 @@ mod tests {
         let handle = spawn_task(
             0,
             std::env::temp_dir(),
-            "m".to_string(),
             "sh".to_string(),
             "-c".to_string(),
             vec![script.to_string()],
