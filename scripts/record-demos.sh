@@ -5,6 +5,10 @@
 #
 # Prerequisites: vhs (brew install vhs), a terraform/tofu binary on PATH,
 # and docker NOT required (the tapes avoid the MinIO-backed fixture).
+# demo-ctl and demo-agent also need tmux (brew install tmux), and demo-agent
+# needs claude, signed in: it records a real Claude Code session, which uses
+# your plan and comes out a little different each time. Watch it before you
+# commit it.
 #
 # Tapes run against a copy of fixtures/ staged at /tmp/acme/infra, so the
 # path rug shows on screen is a neutral one rather than this checkout's.
@@ -22,7 +26,7 @@ command -v vhs >/dev/null 2>&1 || {
 }
 
 READ_ONLY=(demo-headless demo-select demo-explorer)
-MUTATING=(demo-hero demo-run demo-cached-plan demo-targeted)
+MUTATING=(demo-hero demo-run demo-cached-plan demo-targeted demo-ctl demo-agent)
 
 # Where the tapes `cd` to. Hardcoded in every tape; keep them in step.
 DEMO_ROOT=/tmp/acme/infra
@@ -35,6 +39,15 @@ wanted() {
   return 1
 }
 ONLY=("$@")
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "error: $2 needs $1, which was not found" >&2
+    exit 1
+  }
+}
+if wanted demo-ctl; then need tmux demo-ctl; fi
+if wanted demo-agent; then need tmux demo-agent; need claude demo-agent; fi
 
 # Copy fixtures/ to DEMO_ROOT, replacing what is there. `cp -c` clones on
 # APFS, so the provider binaries under .terraform/ cost no space or time.
@@ -70,7 +83,9 @@ for tape in "${MUTATING[@]}"; do
   stage
   vhs "tapes/$tape.tape"
 done
-rm -rf "$DEMO_ROOT"
+tmux -L rug-demo kill-server 2>/dev/null || true
+# bin and home are what tapes/agent-stage.sh puts beside the tree.
+rm -rf "$DEMO_ROOT" /tmp/acme/bin /tmp/acme/home
 
 echo "==> GIF sizes"
 status=0

@@ -15,7 +15,7 @@ cargo build                      # debug binary is fine
 ./target/debug/rug --dir fixtures   # fixtures/ needs no cloud creds (null provider; uses `tofu`)
 ```
 
-No tmux on this machine. Use a Python pty harness with `pyte` (pip3 install
+Use a Python pty harness with `pyte` (pip3 install
 --user pyte) to emulate the screen: fork `rug --dir fixtures` under `pty.fork()`,
 set winsize via TIOCSWINSZ, feed master output to `pyte.ByteStream`, snapshot
 `screen.display`. A working harness from a past session:

@@ -3,7 +3,8 @@
 **Run terraform/tofu across every module in your repo — in parallel, from one terminal.**
 
 rug discovers the root modules under a directory tree and multiplexes commands
-across them: an interactive TUI by default, a headless CLI for scripts and CI.
+across them: an interactive TUI by default, a headless CLI for scripts and CI,
+and `rug ctl`, so a coding agent can work in the TUI beside you.
 
 ![Eighteen terraform modules planned in parallel on the rug status board](docs/demo-hero.gif)
 
@@ -12,6 +13,32 @@ including [why rug](https://terrabyteian.github.io/rug/why/), a
 [first-session walkthrough](https://terrabyteian.github.io/rug/getting-started/),
 the [FAQ](https://terrabyteian.github.io/rug/faq/) and the
 [changelog](https://terrabyteian.github.io/rug/changelog/).
+
+## Work with your coding agent
+
+Tell your agent "open rug and plan the networking modules". It opens rug beside
+you, the plans run on a board you can watch, and it reports what they would
+change. Say "apply the first one" and rug asks *you*: nothing changes until you
+press `y`.
+
+![A coding agent opens rug, plans three modules, and asks to apply one, which runs once the user approves it in rug](docs/demo-agent.gif)
+
+*A real Claude Code session. The agent works on the left; the `o` and `y` on the
+right are the user's keys, pressed here by the recording script.*
+
+```sh
+rug skill install      # once: teaches your agents to use rug
+```
+
+- **Any agent with a shell.** Agents use the `rug ctl` command, so there is no
+  plugin or MCP server to run.
+- **One board for both of you.** The agent's tasks appear on your board, tagged
+  `·ctl`, and use the same cached plans.
+- **It can plan, but it can't approve.** Apply, destroy, `init -upgrade` and
+  force-unlock wait for your `y`, and an apply runs exactly the plan you were
+  shown.
+
+See [Agent control](#agent-control) for the commands and the limits.
 
 ## Install
 
@@ -32,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.16.0 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.17.0 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -129,9 +156,6 @@ covers — nothing sneaks in.
   matter where you run from. See [Configuration](#configuration).
 - **Arbitrary subcommands** — `rug exec validate --all` runs anything the
   binary supports.
-- **Works with coding agents** — ask one to plan some modules, watch the plans
-  on your own board, and approve what it wants to apply. See
-  [Agent control](#agent-control).
 - **Clean shutdown** — quitting, `Ctrl-C`, a `kill`, a CI cancel or a dropped
   ssh session interrupts running tasks so terraform can release its state
   locks before rug exits. See [Quitting](#quitting) and
@@ -241,6 +265,12 @@ started that way.
 in another terminal. It can see what ran, wait for it, and start plans and
 inits on your board. It can also ask to apply, destroy, upgrade or unlock, but
 none of that runs until you approve it in rug.
+
+![rug ctl adds a module to the user's board, is refused a plan the user made, and asks for a destroy that the user declines](docs/demo-ctl.gif)
+
+*`rug ctl` on the left, your rug on the right. The new module joins as a guest
+row (`+`), a plan you made is refused without `--replace`, and the destroy you
+decline exits `4`.*
 
 **Set up your agent** once:
 

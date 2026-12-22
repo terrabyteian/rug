@@ -17,7 +17,10 @@ headless CLI. Default branch is **master** (not main).
   `terrabyteian/terrabyteian.github.io` repo (`docs/rug/`). It covers the
   same ground as the README in more depth, plus a changelog. A change that
   touches the README usually needs the matching page there updated too, and
-  every release needs an entry in `docs/rug/changelog.md`.
+  every release needs an entry in `docs/rug/changelog.md`. The version the
+  site shows comes from the newest entry there.
+- `scripts/record-demos.sh` records the demos from `tapes/`. When one changes,
+  copy it to the site with its `scripts/sync-rug-demos.sh`.
 
 ## Release process
 
