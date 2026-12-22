@@ -23,6 +23,11 @@ pub fn badge() -> Style {
     title().bg(MINT).fg(SURFACE)
 }
 
+/// Something waits for the user. Louder than `badge`, which only labels.
+pub fn notice() -> Style {
+    title().bg(Color::Indexed(220)).fg(SURFACE)
+}
+
 pub fn bar_key() -> Style {
     title().fg(MINT)
 }

@@ -17,7 +17,7 @@ use crate::ui::keybar::render_keybar;
 use crate::ui::layout::{Breakpoints, HeightTier, WidthTier};
 use crate::ui::output_layout;
 use crate::ui::theme;
-use crate::ui::widgets::{count_spans, module_spans, screen_title};
+use crate::ui::widgets::{count_spans, module_spans, request_notice, screen_title};
 use crate::ui::ScreenAction;
 use unicode_width::UnicodeWidthStr;
 
@@ -180,6 +180,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
+    let area = request_notice(f, area, app.open_requests().count(), true);
     f.buffer_mut().set_style(area, theme::bar());
     let mut header = screen_title("Run");
     let marked = session.selected.len();
@@ -801,6 +802,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
                 s.output_wrap = !s.output_wrap;
             }
         }
+        // Review what `rug ctl` asked for.
+        KeyCode::Char('o') => app.open_oldest_request(),
         // State explorer for the cursor module.
         KeyCode::Char('s') => {
             if let Some(idx) = app.run_highlight_index() {

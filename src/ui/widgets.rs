@@ -1,9 +1,11 @@
 //! Small shared render helpers used by more than one screen.
 
 use ratatui::{
+    layout::Rect,
     style::{Color, Style},
     text::Span,
     widgets::{Block, BorderType},
+    Frame,
 };
 
 use crate::task::ResourceCounts;
@@ -110,6 +112,37 @@ pub fn screen_title(screen: &'static str) -> Vec<Span<'static>> {
         Span::styled(" rug ", theme::badge()),
         Span::styled(format!(" {screen}  "), theme::title()),
     ]
+}
+
+/// Say at the right end of `row` that `open` requests from `rug ctl` wait for
+/// the user, and return the rest of the row. Drawn first and given its room
+/// whatever else the row holds: nothing else announces a request. `reviewable`
+/// is whether `o` works in this view.
+pub fn request_notice(f: &mut Frame, row: Rect, open: usize, reviewable: bool) -> Rect {
+    if open == 0 {
+        return row;
+    }
+    let noun = if open == 1 { "request" } else { "requests" };
+    let text = match (reviewable, row.width >= 78) {
+        (true, true) => format!(" {open} {noun} · o to review "),
+        (true, false) => format!(" {open} {noun} · o "),
+        (false, _) => format!(" {open} {noun} waiting "),
+    };
+    let text = Span::styled(text, theme::notice());
+    let width = (text.width() as u16).min(row.width);
+    let rest = Rect {
+        width: row.width - width,
+        ..row
+    };
+    f.render_widget(
+        text,
+        Rect {
+            x: rest.right(),
+            width,
+            ..row
+        },
+    );
+    rest
 }
 
 pub fn panel(border: Style) -> Block<'static> {

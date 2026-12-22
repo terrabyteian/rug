@@ -136,6 +136,8 @@ pub struct ConfirmTarget {
     pub plan_task: Option<usize>,
     /// For Apply: `-target=` addresses of the cached plan (empty = full plan).
     pub plan_targets: Vec<String>,
+    /// For Apply: what the cached plan would change, if it said.
+    pub plan_changes: Option<ResourceCounts>,
     /// Lock ID (for ForceUnlock confirmations).
     pub lock_id: Option<String>,
     /// Lock holder (for ForceUnlock confirmations).
@@ -169,12 +171,70 @@ pub struct PendingConfirm {
     pub targets: Vec<ConfirmTarget>,
     /// This dialog replaced one whose cached plans changed while it was up.
     pub plans_changed: bool,
+    /// The `rug ctl` request this dialog answers; `None` if a key staged it.
+    pub request: Option<usize>,
+}
+
+/// A destructive command asked for through `rug ctl`. It runs only once the
+/// user opens it and presses `y`, and then exactly as it was asked: unlike a
+/// dialog of the user's own, it is never put up again with a newer plan.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// Shown as `r3`. Counts up from 1 for as long as rug runs.
+    pub id: usize,
+    pub kind: ConfirmKind,
+    pub targets: Vec<RequestTarget>,
+    pub state: RequestState,
+}
+
+/// One module of a `Request`, by path: the module list can be refreshed
+/// before the user gets to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTarget {
+    pub path: PathBuf,
+    pub name: String,
+    /// For Apply: the plan to apply, by the id of the task that made it.
+    pub plan_task: Option<usize>,
+    /// For ForceUnlock: the lock to remove.
+    pub lock_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestState {
+    /// Waiting for the user.
+    Open,
+    /// The user pressed `y`; these are the tasks that started.
+    Approved(Vec<usize>),
+    /// The user pressed `n`.
+    Declined,
+    /// Over without an answer.
+    Ended(RequestEnd),
+}
+
+/// Why a request ended without the user answering it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestEnd {
+    /// This module's cached plan is not the requested one any more.
+    PlanChanged(String),
+    /// This module's lock is gone, or is another one.
+    LockChanged(String),
+    /// This module is not in the list any more.
+    ModuleGone(String),
+    /// Taken back through `rug ctl cancel`.
+    Withdrawn,
+    /// The user reset the session.
+    Reset,
+    /// rug is closing.
+    Quit,
 }
 
 /// A single overlay modal. At most one is active at a time.
 pub enum Modal {
     Help,
     Confirm(PendingConfirm),
+    /// This request ended just as the user turned to it. Says so, because
+    /// otherwise their `o` or `y` would seem to have done nothing.
+    RequestEnded(usize),
     /// Task IDs staged to be interrupted. Always non-empty.
     CancelTasks(Vec<usize>),
     /// Task IDs that ignored their interrupt so far, staged for SIGKILL.
@@ -636,6 +696,9 @@ pub struct App {
     /// When the user last pressed a key, clicked or pasted. `rug ctl show`
     /// leaves the screen alone for `VIEW_QUIET` after that.
     pub last_input: Option<Instant>,
+    /// What `rug ctl` has asked the user to approve, oldest first. Answered
+    /// ones stay, so a client that comes back later still gets its answer.
+    pub requests: Vec<Request>,
 }
 
 impl App {
@@ -663,6 +726,7 @@ impl App {
             shutdown_deadline: None,
             control_status: ControlStatus::Off("not started".to_string()),
             last_input: None,
+            requests: Vec::new(),
         }
     }
 
@@ -1593,7 +1657,7 @@ impl App {
     /// otherwise fall back to `-auto-approve`. The cache entry is removed so
     /// the UI stops advertising a stale plan; the plan's fd closes (and its
     /// bytes are reclaimed) once the apply task reaches a terminal state.
-    fn enqueue_apply_for(&mut self, targets: &[usize]) -> Vec<usize> {
+    fn enqueue_apply_for(&mut self, targets: &[usize], origin: Origin) -> Vec<usize> {
         let mut ids = Vec::new();
         for &idx in targets {
             let module_path = self.modules[idx].path.clone();
@@ -1603,34 +1667,9 @@ impl App {
             } else {
                 (vec!["-auto-approve".to_string()], None)
             };
-            ids.push(self.push_task_for(
-                idx,
-                "apply",
-                args,
-                None,
-                Vec::new(),
-                apply_plan,
-                Origin::User,
-            ));
+            ids.push(self.push_task_for(idx, "apply", args, None, Vec::new(), apply_plan, origin));
         }
 
-        ids
-    }
-
-    /// Enqueue destroy for explicitly captured target indices.
-    fn enqueue_destroy_for(&mut self, targets: &[usize]) -> Vec<usize> {
-        let mut ids = Vec::new();
-        for &idx in targets {
-            ids.push(self.push_task_for(
-                idx,
-                "destroy",
-                vec!["-auto-approve".to_string()],
-                None,
-                Vec::new(),
-                None,
-                Origin::User,
-            ));
-        }
         ids
     }
 
@@ -1706,6 +1745,7 @@ impl App {
                     plan_age: entry.map(|e| e.age_str()),
                     plan_task: entry.map(|e| e.task_id),
                     plan_targets: entry.map(|e| e.targets.clone()).unwrap_or_default(),
+                    plan_changes: entry.and_then(|e| e.changes.clone()),
                     lock_id: None,
                     lock_who: None,
                 })
@@ -1716,6 +1756,7 @@ impl App {
                 plan_age: None,
                 plan_task: None,
                 plan_targets: Vec::new(),
+                plan_changes: None,
                 lock_id: None,
                 lock_who: None,
             }),
@@ -1727,6 +1768,7 @@ impl App {
                     plan_age: None,
                     plan_task: None,
                     plan_targets: Vec::new(),
+                    plan_changes: None,
                     lock_id: Some(lock.id),
                     lock_who: Some(lock.who),
                 })
@@ -1756,6 +1798,7 @@ impl App {
             kind,
             targets: confirm_targets,
             plans_changed: false,
+            request: None,
         }));
     }
 
@@ -1776,9 +1819,12 @@ impl App {
     ///
     /// An apply runs exactly the plans the dialog showed: if any of them has
     /// changed since, nothing runs and the dialog goes up again with what is
-    /// cached now.
+    /// cached now. A `rug ctl` request ends instead (`approve_request`).
     pub fn confirm_execute(&mut self) {
         match self.modal.take() {
+            Some(Modal::Confirm(confirm)) if confirm.request.is_some() => {
+                self.approve_request(confirm);
+            }
             Some(Modal::Confirm(confirm)) if self.confirmed_plans_changed(&confirm) => {
                 let indices: Vec<usize> = confirm.targets.iter().map(|t| t.module_idx).collect();
                 self.stage_module_confirm(confirm.kind, &indices);
@@ -1787,56 +1833,42 @@ impl App {
                 }
             }
             Some(Modal::Confirm(confirm)) => {
-                let ids = match confirm.kind {
-                    ConfirmKind::Apply => {
-                        let indices: Vec<usize> =
-                            confirm.targets.iter().map(|t| t.module_idx).collect();
-                        self.enqueue_apply_for(&indices)
-                    }
-                    ConfirmKind::Destroy => {
-                        let indices: Vec<usize> =
-                            confirm.targets.iter().map(|t| t.module_idx).collect();
-                        self.enqueue_destroy_for(&indices)
-                    }
-                    ConfirmKind::InitUpgrade => {
-                        let indices: Vec<usize> =
-                            confirm.targets.iter().map(|t| t.module_idx).collect();
-                        self.enqueue_init_upgrade_for(&indices)
-                    }
-                    ConfirmKind::ForceUnlock => {
-                        let pairs: Vec<(usize, String)> = confirm
-                            .targets
-                            .into_iter()
-                            .filter_map(|t| t.lock_id.map(|id| (t.module_idx, id)))
-                            .collect();
-                        self.enqueue_force_unlock_for(&pairs)
-                    }
-                };
+                let ids = self.run_confirmed(confirm, Origin::User);
                 self.record_session_tasks(&ids);
             }
             other => self.modal = other,
         }
     }
 
+    /// Start what a confirm dialog showed. Returns created ids.
+    fn run_confirmed(&mut self, confirm: PendingConfirm, origin: Origin) -> Vec<usize> {
+        let indices: Vec<usize> = confirm.targets.iter().map(|t| t.module_idx).collect();
+        let args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect();
+        match confirm.kind {
+            ConfirmKind::Apply => self.enqueue_apply_for(&indices, origin),
+            ConfirmKind::Destroy => {
+                self.enqueue_command("destroy", args(&["-auto-approve"]), &indices, origin)
+            }
+            ConfirmKind::InitUpgrade => {
+                self.enqueue_command("init", args(&["-upgrade"]), &indices, origin)
+            }
+            ConfirmKind::ForceUnlock => {
+                let mut ids = Vec::new();
+                for target in &confirm.targets {
+                    if let Some(lock) = &target.lock_id {
+                        let args = args(&["-force", lock]);
+                        let idx = [target.module_idx];
+                        ids.extend(self.enqueue_command("force-unlock", args, &idx, origin));
+                    }
+                }
+                ids
+            }
+        }
+    }
+
     /// Stage `init -upgrade` for confirmation against `targets`.
     pub fn request_init_upgrade_confirm(&mut self, targets: &[usize]) {
         self.stage_module_confirm(ConfirmKind::InitUpgrade, targets);
-    }
-
-    fn enqueue_init_upgrade_for(&mut self, targets: &[usize]) -> Vec<usize> {
-        let mut ids = Vec::new();
-        for &idx in targets {
-            ids.push(self.push_task_for(
-                idx,
-                "init",
-                vec!["-upgrade".to_string()],
-                None,
-                Vec::new(),
-                None,
-                Origin::User,
-            ));
-        }
-        ids
     }
 
     /// Detect a lock for a module by parsing the output of its most recent
@@ -1869,22 +1901,149 @@ impl App {
         self.stage_module_confirm(ConfirmKind::ForceUnlock, targets);
     }
 
-    /// Enqueue `force-unlock -force <lock_id>` for each (module_idx, lock_id) pair.
-    fn enqueue_force_unlock_for(&mut self, targets: &[(usize, String)]) -> Vec<usize> {
-        let mut ids = Vec::new();
-        for (idx, lock_id) in targets {
-            ids.push(self.push_task_for(
-                *idx,
-                "force-unlock",
-                vec!["-force".to_string(), lock_id.clone()],
-                None,
-                Vec::new(),
-                None,
-                Origin::User,
-            ));
-        }
-        ids
+    // ── Requests from `rug ctl` ──────────────────────────────────────────────
+
+    pub fn request(&self, id: usize) -> Option<&Request> {
+        self.requests.iter().find(|r| r.id == id)
     }
+
+    /// Requests the user has not answered, oldest first.
+    pub fn open_requests(&self) -> impl Iterator<Item = &Request> {
+        let requests = self.requests.iter();
+        requests.filter(|r| r.state == RequestState::Open)
+    }
+
+    /// What asking for `kind` in a module means right now: the plan or lock it
+    /// has at this moment, and no other. `None` if it is an unlock and there
+    /// is no lock.
+    pub fn request_target(&self, kind: &ConfirmKind, module_idx: usize) -> Option<RequestTarget> {
+        let module = self.modules.get(module_idx)?;
+        let target = self.annotate_confirm_target(kind, module_idx, module)?;
+        Some(RequestTarget {
+            path: module.path.clone(),
+            name: module.display_name.clone(),
+            plan_task: target.plan_task,
+            lock_id: target.lock_id,
+        })
+    }
+
+    /// Note a request for the user to review, and return its id. Nothing pops
+    /// up. Asking again for what is already waiting gives the same request: a
+    /// client that was cut off may well retry, and the user should not have to
+    /// answer twice.
+    pub fn add_request(&mut self, kind: ConfirmKind, targets: Vec<RequestTarget>) -> usize {
+        let same = |r: &&Request| r.kind == kind && r.targets == targets;
+        if let Some(open) = self.open_requests().find(same) {
+            return open.id;
+        }
+        let id = self.requests.len() + 1;
+        self.requests.push(Request {
+            id,
+            kind,
+            targets,
+            state: RequestState::Open,
+        });
+        id
+    }
+
+    /// `o`: put the oldest open request in the normal confirm dialog, or end
+    /// it and say why if it can't run as it was asked any more.
+    pub fn open_oldest_request(&mut self) {
+        let Some(request) = self.open_requests().next() else {
+            return;
+        };
+        let (id, kind) = (request.id, request.kind.clone());
+        match self.request_indices(request) {
+            Err(end) => self.end_seen_request(id, end),
+            Ok(indices) => {
+                self.stage_module_confirm(kind, &indices);
+                if let Some(Modal::Confirm(confirm)) = &mut self.modal {
+                    confirm.request = Some(id);
+                }
+            }
+        }
+    }
+
+    /// The modules of a request as indices, or why it can't run as asked.
+    fn request_indices(&self, request: &Request) -> Result<Vec<usize>, RequestEnd> {
+        let targets = request.targets.iter();
+        targets
+            .map(|t| {
+                let idx = self.modules.iter().position(|m| m.path == t.path);
+                let idx = idx.ok_or_else(|| RequestEnd::ModuleGone(t.name.clone()))?;
+                let now = self.request_target(&request.kind, idx);
+                if now.as_ref().and_then(|n| n.plan_task) != t.plan_task {
+                    return Err(RequestEnd::PlanChanged(t.name.clone()));
+                }
+                if now.and_then(|n| n.lock_id) != t.lock_id {
+                    return Err(RequestEnd::LockChanged(t.name.clone()));
+                }
+                Ok(idx)
+            })
+            .collect()
+    }
+
+    /// `y` on a request's dialog: start it if it still stands.
+    fn approve_request(&mut self, confirm: PendingConfirm) {
+        let request = confirm.request.and_then(|id| self.request(id));
+        let Some(request) = request.filter(|r| r.state == RequestState::Open) else {
+            return;
+        };
+        let id = request.id;
+        if let Err(end) = self.request_indices(request) {
+            self.end_seen_request(id, end);
+            return;
+        }
+        let ids = self.run_confirmed(confirm, Origin::Ctl);
+        self.record_ctl_tasks(&ids);
+        self.settle_request(id, RequestState::Approved(ids));
+    }
+
+    /// `n`: decline the request whose dialog is up.
+    pub fn decline_request(&mut self) {
+        if let Some(Modal::Confirm(PendingConfirm {
+            request: Some(id), ..
+        })) = self.modal
+        {
+            self.modal = None;
+            self.settle_request(id, RequestState::Declined);
+        }
+    }
+
+    /// `rug ctl cancel r3`. A dialog that shows the request comes down with
+    /// it, so a `y` on its way can't approve what was taken back.
+    pub fn withdraw_request(&mut self, id: usize) {
+        self.settle_request(id, RequestState::Ended(RequestEnd::Withdrawn));
+        let shown = matches!(&self.modal, Some(Modal::Confirm(c)) if c.request == Some(id));
+        if shown {
+            self.modal = Some(Modal::RequestEnded(id));
+        }
+    }
+
+    /// End every open request, because what they were asked of is going away.
+    pub fn end_open_requests(&mut self, end: RequestEnd) {
+        for request in &mut self.requests {
+            if request.state == RequestState::Open {
+                request.state = RequestState::Ended(end.clone());
+            }
+        }
+    }
+
+    /// End a request the user just turned to, and tell them.
+    fn end_seen_request(&mut self, id: usize, end: RequestEnd) {
+        self.settle_request(id, RequestState::Ended(end));
+        self.modal = Some(Modal::RequestEnded(id));
+    }
+
+    /// Give a request its final state. An answer already given stands.
+    fn settle_request(&mut self, id: usize, state: RequestState) {
+        let open = |r: &&mut Request| r.id == id && r.state == RequestState::Open;
+        if let Some(request) = self.requests.iter_mut().find(open) {
+            request.state = state;
+        }
+    }
+
+    // ── Cancelling and clearing tasks ────────────────────────────────────────
 
     /// Take the confirmed step for the staged tasks: interrupt them, or kill
     /// them. A task that is no longer at the stage the dialog showed is left
@@ -1960,8 +2119,8 @@ impl App {
 
     /// Reset session state to a fresh-launch feel, preserving only tasks that
     /// are currently executing. Cancels queued tasks, drops terminal-task
-    /// history, clears the plan cache, resets navigation/selection, and
-    /// dismisses any open overlays.
+    /// history, clears the plan cache, ends open `rug ctl` requests, resets
+    /// navigation/selection, and dismisses any open overlays.
     pub fn reset_session(&mut self) {
         let queued_ids: Vec<usize> = self
             .engine
@@ -1977,6 +2136,8 @@ impl App {
         self.engine.tasks.retain(|t| !t.status.is_terminal());
 
         self.engine.plan_cache.clear();
+
+        self.end_open_requests(RequestEnd::Reset);
 
         self.multi_select.clear();
         self.multi_select_anchor = None;
@@ -2795,6 +2956,7 @@ mod tests {
             app.engine.tasks[1].id,
             Vec::new(),
             Origin::User,
+            None,
         );
 
         assert!(app.ready_plan_for_task(&app.engine.tasks[0]).is_none());
@@ -3083,6 +3245,7 @@ mod tests {
             99,
             vec!["null_resource.a".into()],
             Origin::User,
+            None,
         );
         let before = app.engine.plan_cache.entry_count();
 
@@ -3127,6 +3290,7 @@ mod tests {
             7,
             vec!["module.net".into(), "null_resource.a".into()],
             Origin::User,
+            None,
         );
 
         app.request_apply_confirm(&[0]);
@@ -3625,9 +3789,14 @@ mod tests {
             let mut app = echo_app_at(path.clone());
             if let Some(targets) = shown.clone() {
                 let handle = PlanHandle::anonymous().unwrap();
-                app.engine
-                    .plan_cache
-                    .register(path.clone(), handle, 900, targets, Origin::User);
+                app.engine.plan_cache.register(
+                    path.clone(),
+                    handle,
+                    900,
+                    targets,
+                    Origin::User,
+                    None,
+                );
             }
             let plan_id = app.enqueue_plan(&[0], Origin::User)[0];
             app.request_apply_confirm(&[0]);

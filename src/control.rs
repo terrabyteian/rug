@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::app::App;
+use crate::app::{App, ConfirmKind, Request, RequestEnd, RequestState, RequestTarget};
 use crate::control_socket::Server;
 use crate::plan_cache::PlanEntry;
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
@@ -52,8 +52,13 @@ pub enum Command {
         tail: Option<usize>,
     },
     Wait {
+        /// Tasks.
         ids: Vec<usize>,
-        /// Answer with whatever state the tasks are in after this long.
+        /// Requests: wait for the user's answer, and if that is yes, for the
+        /// tasks it starts.
+        #[serde(default)]
+        requests: Vec<usize>,
+        /// Answer with whatever state things are in after this long.
         timeout_secs: Option<u64>,
     },
     /// Plan modules, caching each plan for a later apply.
@@ -64,14 +69,36 @@ pub enum Command {
         /// Put the first module's output on the screen.
         show: bool,
     },
-    /// `init` modules. Never `-upgrade`: that needs the user's `y`.
+    /// `init` modules. Never `-upgrade`: that is `InitUpgrade`, which needs
+    /// the user's `y`. A command of its own and not a field here, because a
+    /// rug that doesn't know a field ignores it and would run a plain `init`.
     Init {
         modules: Vec<String>,
         show: bool,
     },
-    /// Interrupt tasks started through `rug ctl`. Never kills.
+    /// Ask the user to apply these cached plans, named by the tasks that made
+    /// them. Like the three below, this only makes a request.
+    Apply {
+        plans: Vec<usize>,
+    },
+    /// Ask the user to destroy modules.
+    Destroy {
+        modules: Vec<String>,
+    },
+    /// Ask the user to run `init -upgrade`.
+    InitUpgrade {
+        modules: Vec<String>,
+    },
+    /// Ask the user to force-unlock modules.
+    Unlock {
+        modules: Vec<String>,
+    },
+    /// Interrupt tasks started through `rug ctl`, and take back requests.
+    /// Never kills.
     Cancel {
         ids: Vec<usize>,
+        #[serde(default)]
+        requests: Vec<usize>,
     },
     /// Put a module's output on the screen.
     Show {
@@ -94,7 +121,8 @@ pub struct Reply {
     pub version: String,
     pub root: String,
     /// The answer: `StatusInfo`, `ModulesInfo`, `OutputInfo`, `WaitInfo`,
-    /// `StartedInfo`, `CancelInfo` or `ShowInfo`, matching the command.
+    /// `StartedInfo`, `RequestedInfo`, `CancelInfo` or `ShowInfo`, matching
+    /// the command.
     /// Absent when `error` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<Value>,
@@ -127,6 +155,9 @@ pub struct StatusInfo {
     pub active: Vec<TaskInfo>,
     /// Cached plans, by module name.
     pub plans: Vec<PlanInfo>,
+    /// Requests the user has not answered, oldest first.
+    #[serde(default)]
+    pub requests: Vec<RequestInfo>,
     /// rug is on its way out and starts nothing new.
     pub shutting_down: bool,
 }
@@ -187,9 +218,49 @@ pub struct OutputInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WaitInfo {
-    /// The timeout passed with at least one task still active.
+    /// The timeout passed with a task still active or a request still open.
     pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestInfo>,
+    /// The tasks waited for, then those the approved requests started.
     pub tasks: Vec<TaskInfo>,
+}
+
+/// Something only the user can start, and what became of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestInfo {
+    /// `r3`: what `wait` and `cancel` take.
+    pub id: String,
+    /// The command it would run: `apply`, `destroy`, `init -upgrade` or
+    /// `force-unlock`.
+    pub command: String,
+    pub modules: Vec<String>,
+    /// For an apply: the plan for each of `modules`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<usize>,
+    pub state: RequestStatus,
+    /// Once approved: the tasks that started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<usize>,
+    /// Why it ended without an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Refusal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestStatus {
+    Open,
+    Approved,
+    Declined,
+    Ended,
+}
+
+/// The answer to `apply`, `destroy`, `init --upgrade` and `unlock`: nothing
+/// has started yet.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RequestedInfo {
+    pub request: RequestInfo,
 }
 
 /// The answer to `plan` and `init`.
@@ -207,6 +278,8 @@ pub struct StartedInfo {
 pub struct CancelInfo {
     /// Each task as it is after the cancel: `cancelling` until it has stopped.
     pub tasks: Vec<TaskInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -241,8 +314,12 @@ pub struct Control {
     server: Option<Server>,
 }
 
-/// A client waiting for tasks to finish.
+/// A client waiting for tasks to finish, or for the user to answer requests.
 struct Waiter {
+    requests: Vec<usize>,
+    /// Those of `requests` still open when last looked at. An approved one
+    /// adds its tasks to `tasks`.
+    unanswered: Vec<usize>,
     /// The last seen state of each task. A finished one is kept as it was:
     /// `x` can clear its row while the others are still running.
     tasks: Vec<TaskInfo>,
@@ -276,6 +353,11 @@ impl Control {
     /// handled: a task that just finished has to be noted here before `x` can
     /// clear it.
     pub fn tick(&mut self, app: &mut App, now: Instant) {
+        // Nothing starts any more, so nobody can say yes.
+        if app.engine.is_shutting_down() {
+            app.end_open_requests(RequestEnd::Quit);
+        }
+
         // Waits first, so one that arrives in this pass is looked at once.
         let mut still_waiting = Vec::new();
         for waiter in self.waiters.drain(..) {
@@ -294,9 +376,15 @@ impl Control {
                 Command::Output { of, tail } => {
                     output(app, &of, tail).and_then(|out| to_answer(&out))
                 }
-                Command::Wait { ids, timeout_secs } => match wait_tasks(app, &ids) {
+                Command::Wait {
+                    ids,
+                    requests,
+                    timeout_secs,
+                } => match wait_tasks(app, &ids, &requests) {
                     Ok(tasks) => {
                         let waiter = Waiter {
+                            unanswered: requests.clone(),
+                            requests,
                             tasks,
                             // A timeout too long to add is no timeout.
                             deadline: timeout_secs
@@ -319,7 +407,21 @@ impl Control {
                 Command::Init { modules, show } => {
                     start(app, Run::Init, &modules, show, now).and_then(|info| to_answer(&info))
                 }
-                Command::Cancel { ids } => cancel(app, &ids).and_then(|info| to_answer(&info)),
+                Command::Apply { plans } => {
+                    request_apply(app, &plans).and_then(|info| to_answer(&info))
+                }
+                Command::Destroy { modules } => {
+                    request(app, ConfirmKind::Destroy, &modules).and_then(|info| to_answer(&info))
+                }
+                Command::InitUpgrade { modules } => {
+                    request(app, ConfirmKind::InitUpgrade, &modules)
+                        .and_then(|info| to_answer(&info))
+                }
+                Command::Unlock { modules } => request(app, ConfirmKind::ForceUnlock, &modules)
+                    .and_then(|info| to_answer(&info)),
+                Command::Cancel { ids, requests } => {
+                    cancel(app, &ids, &requests).and_then(|info| to_answer(&info))
+                }
                 Command::Show { module } => {
                     show_module(app, &module, now).and_then(|info| to_answer(&info))
                 }
@@ -333,6 +435,9 @@ impl Control {
     /// ended after the last `tick`, and process exit would cut off answers
     /// still being written, so this settles both.
     pub fn close(mut self, app: &mut App) {
+        // Nothing is active by now. This makes the last tick refuse what it
+        // would have started, and end the open requests with the reason.
+        app.engine.shutdown();
         self.tick(app, Instant::now());
         // Dropping a waiter tells its client that rug is gone.
         self.waiters.clear();
@@ -350,6 +455,28 @@ impl Waiter {
         if self.answer.is_closed() {
             return None;
         }
+        let mut started = Vec::new();
+        self.unanswered.retain(|&id| {
+            let state = app.request(id).map(|r| &r.state);
+            if let Some(RequestState::Approved(ids)) = state {
+                started.extend(ids);
+            }
+            state == Some(&RequestState::Open)
+        });
+        for id in started {
+            if self.tasks.iter().any(|t| t.id == id) {
+                continue;
+            }
+            match app.engine.task(id) {
+                Some(task) => self.tasks.push(finished_info(task)),
+                // Approved a while ago, and cleared since: how it went is
+                // not known, so don't let it pass for a success.
+                None => {
+                    let _ = self.answer.send(Err(unknown_task(id)));
+                    return None;
+                }
+            }
+        }
         for seen in self.tasks.iter_mut().filter(|t| !t.status.is_terminal()) {
             match app.engine.task(seen.id) {
                 Some(task) => *seen = finished_info(task),
@@ -357,13 +484,14 @@ impl Waiter {
                 None => seen.status = TaskStatus::Cancelled,
             }
         }
-        let done = self.tasks.iter().all(|t| t.status.is_terminal());
+        let done = self.unanswered.is_empty() && self.tasks.iter().all(|t| t.status.is_terminal());
         let timed_out = !done && self.deadline.is_some_and(|d| now >= d);
         if !done && !timed_out {
             return Some(self);
         }
         let _ = self.answer.send(to_answer(&WaitInfo {
             timed_out,
+            requests: request_infos(app, &self.requests),
             tasks: self.tasks,
         }));
         None
@@ -386,6 +514,7 @@ fn status(app: &App) -> StatusInfo {
             .iter()
             .filter_map(|m| plan_info(app, &m.path, &m.display_name))
             .collect(),
+        requests: app.open_requests().map(request_info).collect(),
         shutting_down: app.engine.is_shutting_down(),
     }
 }
@@ -445,17 +574,8 @@ fn start(
     refuse_if_shutting_down(app)?;
     let targets = resolve(app, names)?;
     for &idx in &targets {
+        refuse_if_queued(app, idx)?;
         let module = &app.modules[idx];
-        // Pushing a task displaces the one queued, which may be the user's.
-        if app.engine.has_queued(&module.path) {
-            return Err(Refusal::new(
-                "busy",
-                format!(
-                    "{} already has a task waiting to run; wait for it to start",
-                    module.display_name
-                ),
-            ));
-        }
         if matches!(run, Run::Plan { replace: false }) && user_plan(app, &module.path) {
             return Err(Refusal::new(
                 "user_plan",
@@ -505,10 +625,80 @@ fn user_plan(app: &App, path: &Path) -> bool {
         })
 }
 
-/// Interrupt the tasks, all of them or none: each must be one `rug ctl`
-/// started. A task already being interrupted, or already done, is left alone:
-/// a second cancel would SIGKILL it, and only the user does that.
-fn cancel(app: &mut App, ids: &[usize]) -> Result<CancelInfo, Refusal> {
+/// Ask the user to apply cached plans. Each id has to be the plan its module's
+/// next apply would use, so what the user is asked is what the agent saw.
+fn request_apply(app: &mut App, plans: &[usize]) -> Result<RequestedInfo, Refusal> {
+    refuse_if_shutting_down(app)?;
+    if plans.is_empty() {
+        return Err(Refusal::new("bad_request", "no plans given"));
+    }
+    let mut targets = Vec::new();
+    for &id in plans {
+        let idx = app.modules.iter().position(|m| {
+            let cached = app.engine.plan_cache.get(&m.path);
+            cached.is_some_and(|entry| entry.task_id == id)
+        });
+        let idx = idx.ok_or_else(|| not_cached(app, id))?;
+        if !targets.contains(&idx) {
+            targets.push(idx);
+        }
+    }
+    add_request(app, ConfirmKind::Apply, &targets)
+}
+
+/// Why there is no cached plan with this id.
+fn not_cached(app: &App, id: usize) -> Refusal {
+    match app.engine.task(id) {
+        Some(t) if t.command == "plan" && !t.status.is_terminal() => Refusal::new(
+            "plan_running",
+            format!("plan {id} has not finished; `rug ctl wait {id}` first"),
+        ),
+        Some(t) if t.command == "plan" && t.status == TaskStatus::Success => Refusal::new(
+            "plan_changed",
+            format!(
+                "plan {id} is not the cached plan for {} any more; plan it again",
+                t.module_name
+            ),
+        ),
+        _ => Refusal::new(
+            "unknown_plan",
+            format!("no cached plan {id}; `rug ctl status` lists the cached plans"),
+        ),
+    }
+}
+
+/// Ask the user to run `kind` in every named module, or in none of them.
+fn request(app: &mut App, kind: ConfirmKind, names: &[String]) -> Result<RequestedInfo, Refusal> {
+    refuse_if_shutting_down(app)?;
+    let targets = resolve(app, names)?;
+    add_request(app, kind, &targets)
+}
+
+fn add_request(
+    app: &mut App,
+    kind: ConfirmKind,
+    modules: &[usize],
+) -> Result<RequestedInfo, Refusal> {
+    let mut targets: Vec<RequestTarget> = Vec::new();
+    for &idx in modules {
+        refuse_if_queued(app, idx)?;
+        targets.push(app.request_target(&kind, idx).ok_or_else(|| {
+            let name = &app.modules[idx].display_name;
+            Refusal::new("no_lock", format!("rug sees no state lock on {name}"))
+        })?);
+    }
+    let id = app.add_request(kind, targets);
+    let request = app.request(id).map(request_info);
+    let request = request.ok_or_else(|| Refusal::new("internal", "the request went away"))?;
+    Ok(RequestedInfo { request })
+}
+
+/// Interrupt the tasks and take back the requests, all of them or none. Each
+/// task must be one `rug ctl` started. One already being interrupted, or
+/// already done, is left alone: a second cancel would SIGKILL it, and only the
+/// user does that. A request the user said yes to can't be taken back, and
+/// saying so beats leaving the caller to think it was.
+fn cancel(app: &mut App, ids: &[usize], requests: &[usize]) -> Result<CancelInfo, Refusal> {
     for &id in ids {
         let task = app.engine.task(id).ok_or_else(|| unknown_task(id))?;
         if task.origin != Origin::Ctl {
@@ -517,6 +707,18 @@ fn cancel(app: &mut App, ids: &[usize]) -> Result<CancelInfo, Refusal> {
                 format!("task {id} was started in the TUI; only the user can cancel it"),
             ));
         }
+    }
+    for &id in requests {
+        let request = app.request(id).ok_or_else(|| unknown_request(id))?;
+        if let RequestState::Approved(_) = request.state {
+            return Err(Refusal::new(
+                "already_approved",
+                format!("the user already approved r{id}; cancel its tasks instead"),
+            ));
+        }
+    }
+    for &id in requests {
+        app.withdraw_request(id);
     }
     for &id in ids {
         let active = app
@@ -533,6 +735,7 @@ fn cancel(app: &mut App, ids: &[usize]) -> Result<CancelInfo, Refusal> {
             .filter_map(|&id| app.engine.task(id))
             .map(task_info)
             .collect(),
+        requests: request_infos(app, requests),
     })
 }
 
@@ -574,6 +777,21 @@ fn refuse_if_shutting_down(app: &App) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Pushing a task displaces the one queued, which may be the user's.
+fn refuse_if_queued(app: &App, idx: usize) -> Result<(), Refusal> {
+    let module = &app.modules[idx];
+    if app.engine.has_queued(&module.path) {
+        return Err(Refusal::new(
+            "busy",
+            format!(
+                "{} already has a task waiting to run; wait for it to start",
+                module.display_name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Indices into `app.modules` for exact names, in the order given and without
 /// repeats. Resolved per request: indices shift when the list is refreshed.
 fn resolve(app: &App, names: &[String]) -> Result<Vec<usize>, Refusal> {
@@ -595,7 +813,10 @@ fn resolve(app: &App, names: &[String]) -> Result<Vec<usize>, Refusal> {
 }
 
 /// The tasks a wait is for, or why it cannot start.
-fn wait_tasks(app: &App, ids: &[usize]) -> Result<Vec<TaskInfo>, Refusal> {
+fn wait_tasks(app: &App, ids: &[usize], requests: &[usize]) -> Result<Vec<TaskInfo>, Refusal> {
+    for &id in requests {
+        app.request(id).ok_or_else(|| unknown_request(id))?;
+    }
     ids.iter()
         .map(|&id| {
             let task = app.engine.task(id).ok_or_else(|| unknown_task(id))?;
@@ -609,6 +830,10 @@ fn unknown_task(id: usize) -> Refusal {
         "unknown_task",
         format!("no task {id}: it never existed, or was cleared in the TUI"),
     )
+}
+
+fn unknown_request(id: usize) -> Refusal {
+    Refusal::new("unknown_request", format!("no request r{id} in this rug"))
 }
 
 fn unknown_module(name: &str) -> Refusal {
@@ -635,10 +860,58 @@ fn plan_info(app: &App, path: &Path, name: &str) -> Option<PlanInfo> {
         module: name.to_string(),
         origin: entry.origin,
         age_seconds: entry.created_at.elapsed().as_secs(),
-        // Gone if the task's row was cleared; the plan is still good.
-        changes: app.engine.task(entry.task_id).and_then(changes),
+        changes: entry.changes.clone(),
         targets: entry.targets.clone(),
     })
+}
+
+fn request_infos(app: &App, ids: &[usize]) -> Vec<RequestInfo> {
+    let requests = ids.iter().filter_map(|&id| app.request(id));
+    requests.map(request_info).collect()
+}
+
+fn request_info(request: &Request) -> RequestInfo {
+    let command = match request.kind {
+        ConfirmKind::Apply => "apply",
+        ConfirmKind::Destroy => "destroy",
+        ConfirmKind::InitUpgrade => "init -upgrade",
+        ConfirmKind::ForceUnlock => "force-unlock",
+    };
+    let (state, tasks, reason) = match &request.state {
+        RequestState::Open => (RequestStatus::Open, Vec::new(), None),
+        RequestState::Approved(ids) => (RequestStatus::Approved, ids.clone(), None),
+        RequestState::Declined => (RequestStatus::Declined, Vec::new(), None),
+        RequestState::Ended(end) => (RequestStatus::Ended, Vec::new(), Some(end_reason(end))),
+    };
+    RequestInfo {
+        id: format!("r{}", request.id),
+        command: command.to_string(),
+        modules: request.targets.iter().map(|t| t.name.clone()).collect(),
+        plans: request.targets.iter().filter_map(|t| t.plan_task).collect(),
+        state,
+        tasks,
+        reason,
+    }
+}
+
+/// What the client hears about a request that ended unanswered.
+fn end_reason(end: &RequestEnd) -> Refusal {
+    match end {
+        RequestEnd::PlanChanged(module) => Refusal::new(
+            "plan_changed",
+            format!("the cached plan for {module} is not the requested one any more; plan again"),
+        ),
+        RequestEnd::LockChanged(module) => Refusal::new(
+            "lock_changed",
+            format!("the lock on {module} is gone, or is another one now"),
+        ),
+        RequestEnd::ModuleGone(module) => unknown_module(module),
+        RequestEnd::Withdrawn => Refusal::new("withdrawn", "taken back with `rug ctl cancel`"),
+        RequestEnd::Reset => Refusal::new("reset", "the user reset the session"),
+        RequestEnd::Quit => {
+            Refusal::new("shutting_down", "rug was closed before the user answered")
+        }
+    }
 }
 
 fn changes(task: &Task) -> Option<ResourceCounts> {
@@ -747,6 +1020,7 @@ mod tests {
     fn wait(ids: &[usize], timeout_secs: Option<u64>) -> Command {
         Command::Wait {
             ids: ids.to_vec(),
+            requests: Vec::new(),
             timeout_secs,
         }
     }
@@ -779,7 +1053,7 @@ mod tests {
             TaskStatus::Success,
             &["Plan: 1 to add, 0 to change, 0 to destroy."],
         );
-        app.engine.tasks[planned].resource_counts =
+        let counts =
             crate::task::parse_counts_from_line("Plan: 1 to add, 0 to change, 0 to destroy.");
         let running = push(&mut app, "b", TaskStatus::Running, &[]);
         let path = app.root.join("a");
@@ -789,6 +1063,7 @@ mod tests {
             planned,
             Vec::new(),
             Origin::User,
+            counts,
         );
 
         let info: StatusInfo =
@@ -802,11 +1077,11 @@ mod tests {
         );
         assert_eq!(info.plans[0].changes.as_ref().unwrap().add, 1);
 
-        // Clearing the row loses the counts, not the plan.
+        // Clearing the row loses neither the plan nor what it would change.
         app.clear_completed_tasks();
         let info: StatusInfo =
             serde_json::from_value(ask(&mut app, Command::Status).unwrap()).unwrap();
-        assert!(info.plans[0].changes.is_none());
+        assert_eq!(info.plans[0].changes.as_ref().unwrap().add, 1);
     }
 
     /// Output reaches the client as plain text, cut from the front.
@@ -934,15 +1209,15 @@ mod tests {
     /// Waits on the engine, so every pass of these tests has a deadline.
     const SETTLE: Duration = Duration::from_secs(10);
 
-    /// An app over real module directories in `dir`, run by `sh`: `plan` and
-    /// `init` are scripts in each module, so `sh plan -out /dev/fd/N` runs it.
+    /// An app over real module directories in `dir`, run by `sh`: each command
+    /// is a script in each module, so `sh plan -out /dev/fd/N` runs it.
     fn sh_app(dir: &Path, names: &[&str], script: &str) -> App {
         let modules = names
             .iter()
             .map(|n| {
                 let path = dir.join(n);
                 std::fs::create_dir_all(&path).unwrap();
-                for command in ["plan", "init"] {
+                for command in ["plan", "init", "apply", "destroy", "force-unlock"] {
                     std::fs::write(path.join(command), script).unwrap();
                 }
                 Module {
@@ -1145,7 +1420,10 @@ mod tests {
         let user = app.enqueue_command("init", Vec::new(), &[1], Origin::User)[0];
         until_ready(&mut app).await;
         let status = |app: &App, id| app.engine.task(id).unwrap().status.clone();
-        let cancel = |ids: &[usize]| Command::Cancel { ids: ids.to_vec() };
+        let cancel = |ids: &[usize]| Command::Cancel {
+            ids: ids.to_vec(),
+            requests: Vec::new(),
+        };
 
         let refused = ask(&mut app, cancel(&[ctl, user])).unwrap_err();
         assert_eq!(refused.code, "not_ctl");
@@ -1178,7 +1456,10 @@ mod tests {
         let mut app = sh_app(dir.path(), &["a"], "echo ready; sleep 0.3");
         app.enqueue_command("init", Vec::new(), &[0], Origin::User);
         let queued = ids(&started(ask(&mut app, plan(&["a"]))))[0];
-        let cancel = Command::Cancel { ids: vec![queued] };
+        let cancel = Command::Cancel {
+            ids: vec![queued],
+            requests: Vec::new(),
+        };
         let info: CancelInfo = serde_json::from_value(ask(&mut app, cancel).unwrap()).unwrap();
         assert_eq!(info.tasks[0].status, TaskStatus::Cancelled);
         settle(&mut app).await;
@@ -1238,6 +1519,375 @@ mod tests {
         assert!(info.not_shown.is_none());
         assert_eq!(app.screen, crate::app::Screen::Run);
         assert_eq!(app.run_display_task_id(), Some(info.tasks[0].id));
+        settle(&mut app).await;
+    }
+
+    // ── Requests ─────────────────────────────────────────────────────────────
+
+    use crate::app::Modal;
+
+    /// Prints the command line it was run with, and a plan summary.
+    const ECHO_SCRIPT: &str = r#"echo "$0 $*"; echo "Plan: 2 to add, 0 to change, 1 to destroy.""#;
+
+    fn requested(answer: Answer) -> RequestInfo {
+        let info: RequestedInfo = serde_json::from_value(answer.unwrap()).unwrap();
+        info.request
+    }
+
+    fn apply(plans: &[usize]) -> Command {
+        Command::Apply {
+            plans: plans.to_vec(),
+        }
+    }
+
+    fn wait_request(id: usize) -> Command {
+        Command::Wait {
+            ids: Vec::new(),
+            requests: vec![id],
+            timeout_secs: None,
+        }
+    }
+
+    fn withdraw(id: usize) -> Command {
+        Command::Cancel {
+            ids: Vec::new(),
+            requests: vec![id],
+        }
+    }
+
+    /// Plan `modules` as the agent, and return the plan ids once cached.
+    async fn planned(app: &mut App, modules: &[&str]) -> Vec<usize> {
+        let ids = ids(&started(ask(app, plan(modules))));
+        settle(app).await;
+        ids
+    }
+
+    fn commands(app: &App) -> Vec<&str> {
+        app.engine
+            .tasks
+            .iter()
+            .map(|t| t.command.as_str())
+            .collect()
+    }
+
+    /// Asking starts nothing and pops nothing up. The user's `y` applies the
+    /// very plan that was asked for, and the waiting client gets that apply.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approved_request_applies_the_plan_it_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a", "b"], ECHO_SCRIPT);
+        let plans = planned(&mut app, &["a", "b"]).await;
+
+        let request = requested(ask(&mut app, apply(&[plans[1]])));
+        assert_eq!(
+            (request.id.as_str(), request.state),
+            ("r1", RequestStatus::Open)
+        );
+        assert_eq!(
+            (request.modules, request.plans),
+            (names(&["b"]), vec![plans[1]])
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(commands(&app), ["plan", "plan"]);
+
+        let (mut control, tx) = control();
+        let mut rx = send(&tx, wait_request(1));
+        control.tick(&mut app, Instant::now());
+        assert!(rx.try_recv().is_err());
+
+        // Clearing the plan's row must not leave the dialog without its counts.
+        app.clear_completed_tasks();
+        app.open_oldest_request();
+        let Some(Modal::Confirm(confirm)) = &app.modal else {
+            panic!("no dialog for the request");
+        };
+        assert_eq!(confirm.request, Some(1));
+        let changes = confirm.targets[0].plan_changes.as_ref().unwrap();
+        assert_eq!((changes.add, changes.destroy), (2, 1));
+
+        app.confirm_execute();
+        assert!(app.modal.is_none());
+        control.tick(&mut app, Instant::now());
+        assert!(rx.try_recv().is_err(), "approved, but still running");
+        settle(&mut app).await;
+        control.tick(&mut app, Instant::now());
+        let info = wait_info(&mut rx);
+        assert_eq!(info.requests[0].state, RequestStatus::Approved);
+        assert_eq!(info.requests[0].tasks, [info.tasks[0].id]);
+        assert_eq!(info.tasks[0].status, TaskStatus::Success);
+        assert_eq!(info.tasks[0].origin, Origin::Ctl);
+
+        let task = app.engine.task(info.tasks[0].id).unwrap();
+        assert!(
+            task.output_lines[0].starts_with("apply /dev/fd/"),
+            "{task:?}",
+            task = task.output_lines
+        );
+        assert_eq!(task.module_name, "b");
+        // Only the plan that was named is used up.
+        assert!(app.engine.plan_cache.get(&app.modules[0].path).is_some());
+        assert!(app.engine.plan_cache.get(&app.modules[1].path).is_none());
+    }
+
+    /// The other kinds run what the user's own key would, in every module.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_requests_run_the_command_they_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], ECHO_SCRIPT);
+        std::fs::write(
+            dir.path().join("a/terraform.tfstate.lock.info"),
+            r#"{"ID":"lock-1","Who":"me","Operation":"apply"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a/terraform.tfstate"), "{}").unwrap();
+        let modules = || names(&["a"]);
+        for (command, shown, line) in [
+            (
+                Command::Destroy { modules: modules() },
+                "destroy",
+                "destroy -auto-approve",
+            ),
+            (
+                Command::InitUpgrade { modules: modules() },
+                "init -upgrade",
+                "init -upgrade",
+            ),
+            (
+                Command::Unlock { modules: modules() },
+                "force-unlock",
+                "force-unlock -force lock-1",
+            ),
+        ] {
+            assert_eq!(requested(ask(&mut app, command)).command, shown);
+            app.open_oldest_request();
+            app.confirm_execute();
+            settle(&mut app).await;
+            let task = app.engine.tasks.last().unwrap();
+            assert_eq!(task.output_lines[0], line);
+            assert_eq!(task.origin, Origin::Ctl);
+        }
+    }
+
+    /// A request is for the plan the agent saw. Another one in its place ends
+    /// it, whether that is noticed when asking, when opening or at the `y`,
+    /// and nothing is applied.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_plan_ends_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], ECHO_SCRIPT);
+        let first = planned(&mut app, &["a"]).await[0];
+        let second = planned(&mut app, &["a"]).await[0];
+        assert_eq!(
+            ask(&mut app, apply(&[first])).unwrap_err().code,
+            "plan_changed"
+        );
+        assert!(app.requests.is_empty());
+
+        for changed_under_dialog in [false, true] {
+            let current = app
+                .engine
+                .plan_cache
+                .get(&app.modules[0].path)
+                .unwrap()
+                .task_id;
+            assert!(current >= second);
+            requested(ask(&mut app, apply(&[current])));
+            if changed_under_dialog {
+                app.open_oldest_request();
+                assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+            }
+            planned(&mut app, &["a"]).await;
+            if changed_under_dialog {
+                app.confirm_execute();
+            } else {
+                app.open_oldest_request();
+            }
+            let id = app.requests.last().unwrap().id;
+            assert!(matches!(app.modal, Some(Modal::RequestEnded(shown)) if shown == id));
+            app.modal = None;
+
+            let (mut control, tx) = control();
+            let mut rx = send(&tx, wait_request(id));
+            control.tick(&mut app, Instant::now());
+            let info = wait_info(&mut rx);
+            assert_eq!(info.requests[0].state, RequestStatus::Ended);
+            assert_eq!(
+                info.requests[0].reason.as_ref().unwrap().code,
+                "plan_changed"
+            );
+            assert!(info.tasks.is_empty());
+        }
+        assert!(commands(&app).iter().all(|c| *c == "plan"));
+    }
+
+    /// A lock someone else took in the meantime is not the one to remove.
+    #[test]
+    fn a_changed_lock_ends_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], "");
+        let unlock = || Command::Unlock {
+            modules: names(&["a"]),
+        };
+        assert_eq!(ask(&mut app, unlock()).unwrap_err().code, "no_lock");
+
+        let lock = |id: &str| {
+            let info = format!(r#"{{"ID":"{id}","Who":"me","Operation":"apply"}}"#);
+            std::fs::write(dir.path().join("a/terraform.tfstate.lock.info"), info).unwrap();
+        };
+        std::fs::write(dir.path().join("a/terraform.tfstate"), "{}").unwrap();
+        lock("one");
+        requested(ask(&mut app, unlock()));
+        lock("two");
+        app.open_oldest_request();
+        let ended = RequestState::Ended(RequestEnd::LockChanged("a".to_string()));
+        assert_eq!(app.requests[0].state, ended);
+        assert!(app.engine.tasks.is_empty());
+    }
+
+    /// What can't be asked for is refused at once, and asks for nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn requests_are_refused_like_other_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a", "b"], "echo ready; sleep 0.3");
+        let destroy = |m: &[&str]| Command::Destroy { modules: names(m) };
+        let code = |answer: Answer| answer.unwrap_err().code;
+
+        assert_eq!(
+            code(ask(&mut app, destroy(&["a", "nope"]))),
+            "unknown_module"
+        );
+        assert_eq!(code(ask(&mut app, apply(&[7]))), "unknown_plan");
+        assert_eq!(code(ask(&mut app, wait_request(1))), "unknown_request");
+        assert_eq!(code(ask(&mut app, withdraw(1))), "unknown_request");
+
+        let running = ids(&started(ask(&mut app, plan(&["a"]))))[0];
+        assert_eq!(code(ask(&mut app, apply(&[running]))), "plan_running");
+        app.enqueue_command("init", Vec::new(), &[0], Origin::User);
+        assert_eq!(code(ask(&mut app, destroy(&["b", "a"]))), "busy");
+        assert!(app.requests.is_empty());
+
+        app.engine.shutdown();
+        assert_eq!(code(ask(&mut app, destroy(&["b"]))), "shutting_down");
+        settle(&mut app).await;
+    }
+
+    /// A client that was cut off and asks again gets the request it already
+    /// has. Once that is answered, asking again is a new one.
+    #[test]
+    fn asking_twice_is_one_request() {
+        let mut app = app(&["a", "b"]);
+        let destroy = |m: &str| Command::Destroy {
+            modules: names(&[m]),
+        };
+        assert_eq!(requested(ask(&mut app, destroy("a"))).id, "r1");
+        assert_eq!(requested(ask(&mut app, destroy("a"))).id, "r1");
+        assert_eq!(requested(ask(&mut app, destroy("b"))).id, "r2");
+        let info: StatusInfo =
+            serde_json::from_value(ask(&mut app, Command::Status).unwrap()).unwrap();
+        assert_eq!(info.requests.len(), 2);
+
+        app.open_oldest_request();
+        app.decline_request();
+        assert_eq!(requested(ask(&mut app, destroy("a"))).id, "r3");
+        app.open_oldest_request();
+        assert!(matches!(&app.modal, Some(Modal::Confirm(c)) if c.request == Some(2)));
+    }
+
+    /// A withdrawn request can't be approved by a `y` on its way: the dialog
+    /// is gone. One the user approved can't be withdrawn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn withdrawing_takes_the_dialog_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], "echo done");
+        let destroy = || Command::Destroy {
+            modules: names(&["a"]),
+        };
+        requested(ask(&mut app, destroy()));
+        app.open_oldest_request();
+        let info: CancelInfo = serde_json::from_value(ask(&mut app, withdraw(1)).unwrap()).unwrap();
+        assert_eq!(info.requests[0].reason.as_ref().unwrap().code, "withdrawn");
+        assert!(matches!(app.modal, Some(Modal::RequestEnded(1))));
+        app.confirm_execute();
+        assert!(app.engine.tasks.is_empty());
+        app.modal = None;
+
+        requested(ask(&mut app, destroy()));
+        app.open_oldest_request();
+        app.confirm_execute();
+        assert_eq!(
+            ask(&mut app, withdraw(2)).unwrap_err().code,
+            "already_approved"
+        );
+        settle(&mut app).await;
+        assert_eq!(app.engine.tasks[0].status, TaskStatus::Success);
+    }
+
+    /// `R` and leaving rug end what is open, and a waiting client hears which.
+    #[test]
+    fn reset_and_quit_end_open_requests_with_a_reason() {
+        let destroy = || Command::Destroy {
+            modules: names(&["a"]),
+        };
+        for (quit, code) in [(false, "reset"), (true, "shutting_down")] {
+            let mut app = app(&["a"]);
+            requested(ask(&mut app, destroy()));
+            let (mut control, tx) = control();
+            let mut rx = send(&tx, wait_request(1));
+            control.tick(&mut app, Instant::now());
+            assert!(rx.try_recv().is_err());
+            if quit {
+                control.close(&mut app);
+            } else {
+                app.reset_session();
+                control.tick(&mut app, Instant::now());
+            }
+            let info = wait_info(&mut rx);
+            assert_eq!(info.requests[0].reason.as_ref().unwrap().code, code);
+        }
+    }
+
+    /// A wait that starts after the approved task's row was cleared can't say
+    /// how it went, so it must not look like a success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_for_a_cleared_approval_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], "exit 1");
+        let modules = names(&["a"]);
+        requested(ask(&mut app, Command::Destroy { modules }));
+        app.open_oldest_request();
+        app.confirm_execute();
+        settle(&mut app).await;
+        app.clear_completed_tasks();
+        assert_eq!(
+            ask(&mut app, wait_request(1)).unwrap_err().code,
+            "unknown_task"
+        );
+    }
+
+    /// An approved request joins the user's session as a guest, like anything
+    /// else the agent starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approved_module_joins_as_a_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a", "b"], "echo done");
+        app.multi_select = vec![0];
+        app.enter_run();
+        let modules = names(&["b"]);
+        requested(ask(&mut app, Command::Destroy { modules }));
+        assert_eq!(rows(&app).len(), 1);
+        app.open_oldest_request();
+        app.confirm_execute();
+        assert_eq!(
+            rows(&app),
+            [("a".to_string(), false), ("b".to_string(), true)]
+        );
         settle(&mut app).await;
     }
 }
