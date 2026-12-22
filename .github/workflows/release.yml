@@ -36,21 +36,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The release job tests on macOS only; this covers the Linux-only code (the
+  # memfd plan cache) before anything ships.
+  check:
+    uses: ./.github/workflows/ci.yml
+
   release:
     name: release
+    needs: check
     # release.sh refuses to run off the default branch; fail early and clearly.
     if: github.ref == 'refs/heads/master'
     runs-on: macos-latest
     timeout-minutes: 45
     env:
-      GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
       DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history and tags: the script checks for an existing tag, and
-          # --generate-notes needs the previous one.
+          # --generate-notes needs the previous one. Credentials stay
+          # persisted because the script pushes the bump and tag.
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -59,8 +65,7 @@ jobs:
           components: rustfmt, clippy
           targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
+      # No build cache here: released binaries are always built from scratch.
       - name: Install zig and cargo-zigbuild
         run: brew install zig cargo-zigbuild
 
@@ -87,6 +92,8 @@ jobs:
           echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/tap_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/tap_known_hosts" >> "$GITHUB_ENV"
 
       - name: Run scripts/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             scripts/release.sh --dry-run "$VERSION"

@@ -8,6 +8,10 @@
 #   --skip-checks                             skip fmt/clippy/test (any mode)
 set -euo pipefail
 
+case "${1:-}" in
+  -h | --help) sed -n '2,8p' "$0"; exit 0 ;;   # before the cd: $0 may be relative
+esac
+
 # --- Project config ---------------------------------------------------------
 BINARY="rug"
 DEFAULT_BRANCH="master"
@@ -49,6 +53,13 @@ step() { echo "==> $*"; }
 update_tap() {
   local sums="$1" version="${TAG#v}" homepage class dir formula
   [[ -n "$TAP_REPO" ]] || { step "No TAP_REPO configured; skipping Homebrew formula"; return 0; }
+  # Repairing an older release must not downgrade everyone on Homebrew.
+  if $ASSETS_ONLY || $TAP_ONLY; then
+    local latest
+    latest="$(gh release view --json tagName -q .tagName)" || die "could not look up the latest release"
+    [[ "$TAG" == "$latest" ]] \
+      || { step "${TAG} is not the latest release (${latest}); leaving the formula alone"; return 0; }
+  fi
   homepage="$(grep -m1 '^repository' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
   [[ -n "$homepage" ]] || die "Cargo.toml has no repository field — the formula needs it for its URLs"
   class="$(tr '[:lower:]' '[:upper:]' <<<"${BINARY:0:1}")${BINARY:1}"
@@ -146,7 +157,6 @@ while [[ $# -gt 0 ]]; do
       TAG="${2:-}"
       [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--tap-only needs a tag like v0.8.0"
       shift 2 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     -*) die "unknown flag '$1'" ;;
     *)
       [[ -z "$NEW_VERSION" ]] || die "unexpected argument '$1'"
@@ -326,7 +336,7 @@ else
   git tag -a "$TAG" -m "${BINARY} ${TAG}"
 
   step "Pushing ${DEFAULT_BRANCH} and ${TAG}"
-  git push origin "$DEFAULT_BRANCH" "$TAG"
+  git push --atomic origin "$DEFAULT_BRANCH" "$TAG"   # never a tag without its commit on the branch
 
   step "Creating GitHub release ${TAG}"
   gh release create "$TAG" \

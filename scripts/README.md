@@ -25,7 +25,7 @@ script:
 3. Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
    (`--skip-checks` bypasses them).
 4. Builds darwin-arm64 natively and both Linux targets with `cargo zigbuild`,
-   packaging each as `dist/<name>-v0.9.0-<os>-<arch>.tar.gz`, then writes
+   packaging each as `dist/rug-v0.9.0-<os>-<arch>.tar.gz`, then writes
    `dist/SHA256SUMS` covering the three archives (with `sha256sum`, or
    `shasum -a 256` if that is missing) and checks it verifies.
 5. Only then commits the bump (`chore: bump version to 0.9.0`), creates the
@@ -33,9 +33,9 @@ script:
    release with `--generate-notes` and the three archives plus `SHA256SUMS`
    attached.
 6. Verifies the release has exactly those four assets.
-7. Regenerates `Formula/<name>.rb` in the Homebrew tap (`TAP_REPO` in the
+7. Regenerates `Formula/rug.rb` in the Homebrew tap (`TAP_REPO` in the
    config block) from `SHA256SUMS` and pushes it, so
-   `brew install terrabyteian/tap/<name>` picks up the new version.
+   `brew install terrabyteian/tap/rug` picks up the new version.
 
 If anything fails before step 5 the version bump is reverted and nothing has
 been pushed. Release notes come from commit messages, so write them for a
@@ -54,22 +54,25 @@ gh workflow run release.yml -f version=0.9.0 -f dry_run=true  # checks + builds 
 
 It must be run from the default branch. The bump commit and tag are pushed as
 `github-actions[bot]`. The workflow adds nothing to the process: it installs
-the prerequisites above and calls `scripts/release.sh`. If a run fails after
-the tag was pushed, recover locally with `--assets-only` as described below.
+the prerequisites above and calls `scripts/release.sh`, after the CI job has
+passed on Linux. If a run fails after the tag was pushed, check out the tag and
+recover locally with `--assets-only` as described below. If the GitHub release
+was never created, create it first:
+`gh release create vX.Y.Z --verify-tag --title "rug vX.Y.Z" --generate-notes`.
 
 ## Homebrew tap
 
 The formula lives in [`terrabyteian/homebrew-tap`](https://github.com/terrabyteian/homebrew-tap)
-as `Formula/<name>.rb`. It is generated, never hand-edited: it installs the
+as `Formula/rug.rb`. It is generated, never hand-edited: it installs the
 prebuilt release archives (darwin-arm64, linux-arm64, linux-x86_64), refuses
-Intel Macs via `depends_on arch: :arm64`, and its test runs `<name> --version`.
+Intel Macs via `depends_on arch: :arm64`, and its test runs `rug --version`.
 The text comes from `update_tap` in `release.sh`; `FORMULA_DESC` in the config
 block is its `desc` (keep it under 80 characters, with no leading article and
-without the formula name, or `brew audit` complains). Set `TAP_REPO=""` to
-skip the step in a repo that has no formula.
+without the formula name, or `brew audit` complains).
 
 It is pushed as the last step of a release and of `--assets-only` (rebuilt
-archives change the hashes). If that push fails the GitHub release is
+archives change the hashes), unless the tag is not the latest release: fixing
+up an old one never downgrades the formula. If that push fails the GitHub release is
 already out; republish just the formula from the release's own `SHA256SUMS`:
 
 ```bash
@@ -89,7 +92,7 @@ rm tap_key tap_key.pub   # then delete the old key under the tap's Settings -> D
 ```
 
 To check a formula change: `brew audit --strict --online --tap terrabyteian/tap`
-and `brew reinstall terrabyteian/tap/<name> && brew test terrabyteian/tap/<name>`.
+and `brew reinstall terrabyteian/tap/rug && brew test terrabyteian/tap/rug`.
 
 ## Dry run
 
@@ -110,22 +113,21 @@ scripts/release.sh --assets-only v0.9.0
 
 Rebuilds the three archives, regenerates `SHA256SUMS`, and uploads all four
 with `--clobber`. A rebuilt archive never matches the old checksums, so the
-two are always replaced together; this is also how to add `SHA256SUMS` to a
-release that predates it. Does not touch git. Run it from a clean checkout of the tag itself (`git checkout v0.9.0`):
+two are always replaced together. Does not touch git. Run it from a clean checkout of the tag itself (`git checkout v0.9.0`):
 it refuses to build any other commit, since the archives would then not match
 the release they are attached to. Combine with `--dry-run` to only rebuild into `dist/`.
 
 ## Artifact naming
 
 Asset names are load-bearing: `install.sh` reconstructs
-`<name>-<tag>-<os>-<arch>.tar.gz` to build its download URL, and fetches
+`rug-<tag>-<os>-<arch>.tar.gz` to build its download URL, and fetches
 `SHA256SUMS` from the same release. Never rename release assets by hand.
 
 | File | Target |
 |------|--------|
-| `<name>-vX.Y.Z-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
-| `<name>-vX.Y.Z-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
-| `<name>-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
+| `rug-vX.Y.Z-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
+| `rug-vX.Y.Z-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
+| `rug-vX.Y.Z-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
 | `SHA256SUMS` | SHA-256 of each archive above, `<hash>  <file>` per line |
 
 Each archive contains the binary plus `LICENSE-MIT` and `LICENSE-APACHE`. No darwin-x86_64 build is

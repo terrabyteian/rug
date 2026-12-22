@@ -1,8 +1,8 @@
 name: CI
 
 # Cost guard: one job on the standard Linux runner only. macOS minutes are
-# billed at a multiple on private repos, and the maintainer's Mac already runs
-# these same checks in scripts/release.sh. Do not add macOS or larger runners.
+# billed at a multiple on private repos, and scripts/release.sh already runs
+# these same checks on macOS. Do not add macOS or larger runners.
 on:
   push:
     branches: [master]
@@ -15,6 +15,8 @@ on:
       - "**.md"
       - "docs/**"
       - "tapes/**"
+  # release.yml runs this job before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
@@ -30,6 +32,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
