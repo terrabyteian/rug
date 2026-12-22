@@ -24,6 +24,9 @@ headless CLI. Default branch is **master** (not main).
 
 ## Release process
 
+To take a change all the way from the working tree to a release, the docs site
+and the local install, the user calls `/release` (`.claude/skills/release/`).
+
 `scripts/release.sh X.Y.Z` is the whole process; full mechanics are in
 `scripts/README.md`. Never release by hand. The `Release` workflow
 (`gh workflow run release.yml -f version=X.Y.Z`) runs the same script on a
