@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::task::Origin;
+
 /// A nameless file holding terraform plan bytes.
 ///
 /// Linux: a `memfd` — RAM-backed, never on any filesystem. Other unix: an
@@ -77,6 +79,9 @@ fn unlinked_tempfile() -> std::io::Result<OwnedFd> {
 pub struct PlanEntry {
     pub handle: PlanHandle,
     pub task_id: usize,
+    /// Who started the task that made the plan. Kept here because that
+    /// task's row can be cleared while the plan is still cached.
+    pub origin: Origin,
     pub created_at: Instant,
     /// Resource addresses this plan was scoped to via `-target=`. Empty for a
     /// full (non-targeted) plan.
@@ -121,12 +126,14 @@ impl PlanCache {
         handle: PlanHandle,
         task_id: usize,
         targets: Vec<String>,
+        origin: Origin,
     ) {
         self.entries.insert(
             module_path,
             PlanEntry {
                 handle,
                 task_id,
+                origin,
                 created_at: Instant::now(),
                 targets,
             },
@@ -166,7 +173,7 @@ mod tests {
 
         // Full plan: empty targets → not targeted.
         let handle = PlanHandle::anonymous().unwrap();
-        cache.register(module.clone(), handle, 1, Vec::new());
+        cache.register(module.clone(), handle, 1, Vec::new(), Origin::User);
         let entry = cache.get(&module).unwrap();
         assert!(entry.targets.is_empty());
         assert!(!entry.is_targeted());
@@ -178,6 +185,7 @@ mod tests {
             handle,
             2,
             vec!["module.net".to_string(), "null_resource.a".to_string()],
+            Origin::User,
         );
         let entry = cache.get(&module).unwrap();
         assert!(entry.is_targeted());
@@ -225,6 +233,7 @@ mod tests {
             PlanHandle::anonymous().unwrap(),
             1,
             Vec::new(),
+            Origin::User,
         );
 
         let taken = cache.take(&module).unwrap();

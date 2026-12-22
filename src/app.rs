@@ -10,7 +10,7 @@ use crate::lock::{parse_lock_from_output, read_lock_info};
 use crate::module::Module;
 use crate::plan_cache::PlanHandle;
 use crate::state::StateContent;
-use crate::task::{ResourceCounts, Task, TaskStatus};
+use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
 use crate::ui::output_layout::OutputLayout;
 
 /// The two top-level screens: the module picker and the run board.
@@ -27,6 +27,12 @@ pub struct SessionModule {
     pub module_idx: usize,
     pub path: PathBuf,
     pub name: String,
+    /// Added by `rug ctl` to a session the user already had. A guest row
+    /// works with the Shift keys, but a lowercase key reaches it only if it is
+    /// marked, and it does not count when `Enter` decides whether the user's
+    /// picks are the same session. Otherwise an agent adding a module would
+    /// widen the user's next `p` or `d` to it.
+    pub guest: bool,
 }
 
 /// The set of modules the user is running actions against on the Run screen,
@@ -627,6 +633,9 @@ pub struct App {
     pub shutdown_deadline: Option<Instant>,
     /// Whether `rug ctl` can reach this rug; shown in the help overlay.
     pub control_status: ControlStatus,
+    /// When the user last pressed a key, clicked or pasted. `rug ctl show`
+    /// leaves the screen alone for `VIEW_QUIET` after that.
+    pub last_input: Option<Instant>,
 }
 
 impl App {
@@ -653,6 +662,7 @@ impl App {
             output_layout: OutputLayout::default(),
             shutdown_deadline: None,
             control_status: ControlStatus::Off("not started".to_string()),
+            last_input: None,
         }
     }
 
@@ -830,12 +840,18 @@ impl App {
             .map(|&i| self.modules[i].path.clone())
             .collect();
 
+        // Guest rows are not the user's picks, so they neither stop a resume
+        // nor need picking to get one; a resumed session keeps them.
         let same = self
             .session
             .as_ref()
             .map(|s| {
-                let session_paths: HashSet<PathBuf> =
-                    s.modules.iter().map(|m| m.path.clone()).collect();
+                let session_paths: HashSet<PathBuf> = s
+                    .modules
+                    .iter()
+                    .filter(|m| !m.guest)
+                    .map(|m| m.path.clone())
+                    .collect();
                 session_paths == target_paths
             })
             .unwrap_or(false);
@@ -851,6 +867,7 @@ impl App {
                 module_idx: i,
                 path: self.modules[i].path.clone(),
                 name: self.modules[i].display_name.clone(),
+                guest: false,
             })
             .collect();
 
@@ -859,13 +876,15 @@ impl App {
     }
 
     /// Raw `app.modules` indices the next Run action should target: the board
-    /// multi-selected subset if non-empty, else ALL session modules.
+    /// multi-selected subset if non-empty, else every session module that is
+    /// not a guest row.
     pub fn run_scope_indices(&self) -> Vec<usize> {
         let Some(s) = &self.session else {
             return Vec::new();
         };
         if s.selected.is_empty() {
-            s.modules.iter().map(|m| m.module_idx).collect()
+            let own = s.modules.iter().filter(|m| !m.guest);
+            own.map(|m| m.module_idx).collect()
         } else {
             s.selected
                 .iter()
@@ -1340,42 +1359,116 @@ impl App {
     }
 
     /// Make an explorer-launched task first-class on the Run board: ensure the
-    /// module is part of a session and record the task as its latest.
-    ///
-    /// If no session exists one is created containing just this module WITHOUT
-    /// switching screens (the user stays where they are; Tab/Enter reach it as
-    /// usual). If a session exists but doesn't include the module, the module is
-    /// appended (a push keeps existing cursor/selected indices — which point at
-    /// earlier positions — valid). Either way `latest_task` is updated so the
-    /// board row shows the task.
+    /// module is part of a session and record the task as its latest. The
+    /// user stays where they are; Tab/Enter reach it as usual.
     fn record_explorer_task(&mut self, module_idx: usize, task_id: usize) {
+        self.join_session(module_idx, Some(task_id), false);
+    }
+
+    /// Put tasks started through `rug ctl` on the Run board, without
+    /// switching screens. With no session, their modules become one, with
+    /// normal rows. Otherwise a module the session lacks joins it as a guest
+    /// row (`SessionModule::guest`).
+    pub fn record_ctl_tasks(&mut self, ids: &[usize]) {
+        let guest = self.session.is_some();
+        for &id in ids {
+            let Some(path) = self.engine.task(id).map(|t| t.module_path.clone()) else {
+                continue;
+            };
+            if let Some(idx) = self.modules.iter().position(|m| m.path == path) {
+                self.join_session(idx, Some(id), guest);
+            }
+        }
+    }
+
+    /// Ensure a module is on the board and, given a task, that the row shows
+    /// it. With no session one is created holding just this module, as a
+    /// normal row whatever `guest` says. A module the session lacks is
+    /// appended, so existing cursor and selection indices stay valid.
+    fn join_session(&mut self, module_idx: usize, task_id: Option<usize>, guest: bool) {
         let Some(module) = self.modules.get(module_idx) else {
             return;
         };
-        let path = module.path.clone();
-        let name = module.display_name.clone();
-
-        match self.session.as_mut() {
+        let row = SessionModule {
+            module_idx,
+            path: module.path.clone(),
+            name: module.display_name.clone(),
+            guest,
+        };
+        let session = match self.session.as_mut() {
             Some(session) => {
-                if !session.modules.iter().any(|m| m.path == path) {
-                    session.modules.push(SessionModule {
-                        module_idx,
-                        path: path.clone(),
-                        name,
-                    });
+                if !session.modules.iter().any(|m| m.path == row.path) {
+                    session.modules.push(row.clone());
                 }
-                session.latest_task.insert(path, task_id);
+                session
             }
-            None => {
-                let mut session = RunSession::new(vec![SessionModule {
-                    module_idx,
-                    path: path.clone(),
-                    name,
-                }]);
-                session.latest_task.insert(path, task_id);
-                self.session = Some(session);
-            }
+            None => self.session.insert(RunSession::new(vec![SessionModule {
+                guest: false,
+                ..row.clone()
+            }])),
+        };
+        if let Some(id) = task_id {
+            session.latest_task.insert(row.path, id);
         }
+    }
+
+    /// Why `rug ctl show` must leave the screen alone right now, if it must:
+    /// the user is busy with something a jump would take away from them.
+    pub fn view_busy(&self, now: Instant) -> Option<&'static str> {
+        let session = self.session.as_ref();
+        if self
+            .last_input
+            .is_some_and(|at| now.saturating_duration_since(at) < VIEW_QUIET)
+        {
+            Some("the user pressed a key in the last two seconds")
+        } else if self.modal.is_some() {
+            Some("a dialog is open")
+        } else if self.state_explorer.is_some() {
+            Some("the state explorer is open")
+        } else if self.filter_active {
+            Some("the module filter is open")
+        } else if self.screen == Screen::Run && session.is_some_and(|s| s.fullscreen) {
+            Some("output is fullscreen")
+        } else if session.is_some_and(|s| s.selection.is_some() || s.pending_sel.is_some()) {
+            Some("output text is selected")
+        } else {
+            None
+        }
+    }
+
+    /// Put a module's output on the screen: the Run board, with the cursor
+    /// on its row and the output following the tail. A module that is not on
+    /// the board joins it like a `rug ctl` task's would, showing its newest
+    /// task. The caller checks `view_busy` first.
+    pub fn show_module(&mut self, module_idx: usize) {
+        let Some(path) = self.modules.get(module_idx).map(|m| m.path.clone()) else {
+            return;
+        };
+        let on_board = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.modules.iter().any(|m| m.path == path));
+        if !on_board {
+            let newest = self
+                .engine
+                .tasks
+                .iter()
+                .filter(|t| t.module_path == path)
+                .map(|t| t.id)
+                .max();
+            let guest = self.session.is_some();
+            self.join_session(module_idx, newest, guest);
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if let Some(pos) = session.modules.iter().position(|m| m.path == path) {
+            session.cursor = pos;
+        }
+        session.output_scroll = 0;
+        session.selection = None;
+        session.pending_sel = None;
+        self.screen = Screen::Run;
     }
 
     /// Re-resolve the session against the current module list after a refresh:
@@ -1403,6 +1496,7 @@ impl App {
                     module_idx: new_idx,
                     path: sm.path.clone(),
                     name: sm.name.clone(),
+                    guest: sm.guest,
                 });
             }
         }
@@ -1412,6 +1506,13 @@ impl App {
                 self.screen = Screen::Select;
             }
             return; // session already taken; stays None
+        }
+        // The user's own rows are gone: what is left is the whole session,
+        // or a lowercase key would reach nothing.
+        if kept.iter().all(|m| m.guest) {
+            for m in &mut kept {
+                m.guest = false;
+            }
         }
 
         let new_selected: Vec<usize> = session
@@ -1455,7 +1556,7 @@ impl App {
     /// Enqueue `plan` for `targets`, writing each plan into an anonymous fd
     /// (never a named file on disk) so it can be reused by a subsequent
     /// apply. Returns created ids.
-    pub fn enqueue_plan(&mut self, targets: &[usize]) -> Vec<usize> {
+    pub fn enqueue_plan(&mut self, targets: &[usize], origin: Origin) -> Vec<usize> {
         let mut ids = Vec::new();
         for &idx in targets {
             // Fresh anonymous fd per plan run: no stale content to truncate.
@@ -1465,7 +1566,7 @@ impl App {
                 // uncached plan rather than fail — still never touches disk.
                 Err(_) => (Vec::new(), None),
             };
-            ids.push(self.push_task_for(idx, "plan", args, handle, Vec::new(), None));
+            ids.push(self.push_task_for(idx, "plan", args, handle, Vec::new(), None, origin));
         }
         ids
     }
@@ -1476,10 +1577,12 @@ impl App {
         command: &str,
         extra_args: Vec<String>,
         targets: &[usize],
+        origin: Origin,
     ) -> Vec<usize> {
         let mut ids = Vec::new();
         for &idx in targets {
-            ids.push(self.push_task_for(idx, command, extra_args.clone(), None, Vec::new(), None));
+            let args = extra_args.clone();
+            ids.push(self.push_task_for(idx, command, args, None, Vec::new(), None, origin));
         }
         ids
     }
@@ -1500,7 +1603,15 @@ impl App {
             } else {
                 (vec!["-auto-approve".to_string()], None)
             };
-            ids.push(self.push_task_for(idx, "apply", args, None, Vec::new(), apply_plan));
+            ids.push(self.push_task_for(
+                idx,
+                "apply",
+                args,
+                None,
+                Vec::new(),
+                apply_plan,
+                Origin::User,
+            ));
         }
 
         ids
@@ -1517,6 +1628,7 @@ impl App {
                 None,
                 Vec::new(),
                 None,
+                Origin::User,
             ));
         }
         ids
@@ -1524,6 +1636,7 @@ impl App {
 
     /// Bridge from module-index-based call sites to the `TaskEngine`, which
     /// only knows about module path/name (not the `App`-level module list).
+    #[allow(clippy::too_many_arguments)] // the parts of a `TaskSpec` it does not fill in itself
     fn push_task_for(
         &mut self,
         module_idx: usize,
@@ -1532,6 +1645,7 @@ impl App {
         plan_output: Option<PlanHandle>,
         targets: Vec<String>,
         apply_plan: Option<PlanHandle>,
+        origin: Origin,
     ) -> usize {
         let module = &self.modules[module_idx];
         self.engine.push_task(TaskSpec {
@@ -1542,6 +1656,7 @@ impl App {
             plan_output,
             targets,
             apply_plan,
+            origin,
         })
     }
 
@@ -1718,6 +1833,7 @@ impl App {
                 None,
                 Vec::new(),
                 None,
+                Origin::User,
             ));
         }
         ids
@@ -1764,6 +1880,7 @@ impl App {
                 None,
                 Vec::new(),
                 None,
+                Origin::User,
             ));
         }
         ids
@@ -2157,7 +2274,15 @@ impl App {
         for addr in &targets {
             args.push(format!("-target={}", addr));
         }
-        let task_id = self.push_task_for(module_idx, "plan", args, handle, targets.clone(), None);
+        let task_id = self.push_task_for(
+            module_idx,
+            "plan",
+            args,
+            handle,
+            targets.clone(),
+            None,
+            Origin::User,
+        );
         self.record_explorer_task(module_idx, task_id);
         if let Some(explorer) = self.state_explorer.as_mut() {
             explorer.plan_queued_notice = true;
@@ -2215,6 +2340,7 @@ impl App {
                     None,
                     vec![first.clone()],
                     None,
+                    Origin::User,
                 );
                 self.record_explorer_task(module_idx, task_id);
                 if let Some(explorer) = self.state_explorer.as_mut() {
@@ -2243,8 +2369,15 @@ impl App {
                 } else {
                     format!("{} targeted addresses", n)
                 };
-                let task_id =
-                    self.push_task_for(module_idx, kind.command(), args, None, task_targets, None);
+                let task_id = self.push_task_for(
+                    module_idx,
+                    kind.command(),
+                    args,
+                    None,
+                    task_targets,
+                    None,
+                    Origin::User,
+                );
                 self.record_explorer_task(module_idx, task_id);
                 if let Some(explorer) = self.state_explorer.as_mut() {
                     explorer.pending_op = Some(PendingOp {
@@ -2319,6 +2452,7 @@ impl App {
                     None,
                     vec![addr.clone()],
                     None,
+                    Origin::User,
                 );
                 self.record_explorer_task(module_idx, new_task_id);
                 if let Some(pt) = self
@@ -2508,6 +2642,9 @@ fn module_depth(module: &crate::module::Module) -> usize {
         .count()
 }
 
+/// How long after the user's last key `rug ctl show` leaves the screen alone.
+pub const VIEW_QUIET: Duration = Duration::from_secs(2);
+
 /// Shared resolution behind `App::display_task_for`: the task shown for
 /// `path`, plus whether it is a background task from a previous session.
 /// Resolution: `session`'s latest task for the path, else the newest
@@ -2577,6 +2714,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         });
     }
 
@@ -2651,9 +2789,13 @@ mod tests {
         push_plan_task(&mut app, 1);
         push_plan_task(&mut app, 2);
         let handle = crate::plan_cache::PlanHandle::anonymous().unwrap();
-        app.engine
-            .plan_cache
-            .register(module_path, handle, app.engine.tasks[1].id, Vec::new());
+        app.engine.plan_cache.register(
+            module_path,
+            handle,
+            app.engine.tasks[1].id,
+            Vec::new(),
+            Origin::User,
+        );
 
         assert!(app.ready_plan_for_task(&app.engine.tasks[0]).is_none());
         assert!(app.ready_plan_for_task(&app.engine.tasks[1]).is_some());
@@ -2940,6 +3082,7 @@ mod tests {
             handle,
             99,
             vec!["null_resource.a".into()],
+            Origin::User,
         );
         let before = app.engine.plan_cache.entry_count();
 
@@ -2983,6 +3126,7 @@ mod tests {
             handle,
             7,
             vec!["module.net".into(), "null_resource.a".into()],
+            Origin::User,
         );
 
         app.request_apply_confirm(&[0]);
@@ -3055,6 +3199,7 @@ mod tests {
             module_idx: 0,
             path: app.modules[0].path.clone(),
             name: app.modules[0].display_name.clone(),
+            guest: false,
         }]);
         session.cursor = 0;
         session.selected = vec![0];
@@ -3099,7 +3244,7 @@ mod tests {
         let mut app = echo_app_at(tmp.path().to_path_buf());
 
         // Full (untargeted) plan carries an empty target list.
-        let ids = app.enqueue_plan(&[0]);
+        let ids = app.enqueue_plan(&[0], Origin::User);
         assert!(app.engine.task(ids[0]).unwrap().targets.is_empty());
 
         // Targeted destroy via the explorer carries the `-target=` addresses.
@@ -3140,6 +3285,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         });
         app.session.as_mut().unwrap().latest_task.insert(path, id);
         app
@@ -3276,6 +3422,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         });
         let ready = async {
             while !app
@@ -3305,6 +3452,27 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// Guest rows: lowercase keys pass them by unless marked; refreshing away
+    /// every row of the user's leaves them as the session, which `p` reaches.
+    #[test]
+    fn guests_are_out_of_scope_until_nothing_else_is_left() {
+        let mut app = multi_module_app(3);
+        app.multi_select = vec![0];
+        app.enter_run();
+        app.join_session(1, None, true);
+        app.join_session(2, None, true);
+        assert_eq!(app.run_scope_indices(), [0]);
+        app.run_board_toggle_all();
+        assert_eq!(app.run_scope_indices(), [0, 1, 2]);
+        app.run_board_clear();
+
+        app.modules.remove(0);
+        app.remap_session();
+        let session = app.session.as_ref().unwrap();
+        assert!(session.modules.iter().all(|m| !m.guest));
+        assert_eq!(app.run_scope_indices(), [0, 1]);
     }
 
     /// With nothing active, a quit key leaves at once and opens no modal.
@@ -3419,7 +3587,15 @@ mod tests {
             sh_app_running(tmp.path().to_path_buf(), "echo ready; exec sleep 30").await;
 
         app.begin_shutdown(Instant::now() + SIGNAL_GRACE);
-        let late = app.push_task_for(0, "taint", vec!["a.b".to_string()], None, vec![], None);
+        let late = app.push_task_for(
+            0,
+            "taint",
+            vec!["a.b".to_string()],
+            None,
+            vec![],
+            None,
+            Origin::User,
+        );
         assert_eq!(app.engine.task(late).unwrap().status, TaskStatus::Cancelled);
 
         drain_engine(&mut app).await;
@@ -3451,9 +3627,9 @@ mod tests {
                 let handle = PlanHandle::anonymous().unwrap();
                 app.engine
                     .plan_cache
-                    .register(path.clone(), handle, 900, targets);
+                    .register(path.clone(), handle, 900, targets, Origin::User);
             }
-            let plan_id = app.enqueue_plan(&[0])[0];
+            let plan_id = app.enqueue_plan(&[0], Origin::User)[0];
             app.request_apply_confirm(&[0]);
             drain_engine(&mut app).await;
 
@@ -3476,7 +3652,7 @@ mod tests {
 
         // Shown, then gone: never fall back to an unplanned -auto-approve.
         let mut app = echo_app_at(path.clone());
-        app.enqueue_plan(&[0]);
+        app.enqueue_plan(&[0], Origin::User);
         drain_engine(&mut app).await;
         app.request_apply_confirm(&[0]);
         app.engine.plan_cache.clear();
@@ -3499,7 +3675,7 @@ mod tests {
         app.multi_select = vec![0, 1];
         app.enter_run();
         let script = "trap '' INT; echo ready; while :; do sleep 0.05; done";
-        let ids = app.enqueue_command("-c", vec![script.to_string()], &[0, 1]);
+        let ids = app.enqueue_command("-c", vec![script.to_string()], &[0, 1], Origin::User);
         app.record_session_tasks(&ids);
         let ready = async {
             while app.engine.tasks.iter().any(|t| t.output_lines.is_empty()) {

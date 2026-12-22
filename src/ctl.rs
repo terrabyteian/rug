@@ -12,10 +12,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::control::{
-    Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, Refusal, StatusInfo, TaskInfo, WaitInfo,
+    CancelInfo, Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, Refusal, ShowInfo,
+    StartedInfo, StatusInfo, TaskInfo, WaitInfo,
 };
 use crate::control_socket::{self, Instance};
-use crate::task::TaskStatus;
+use crate::task::{Origin, TaskStatus};
 use crate::{emit, format_counts, format_duration, warn};
 
 /// How long to wait for an answer rug can give at once. Generous: its event
@@ -76,6 +77,58 @@ enum CtlCommand {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
+    /// Plan modules. Each plan is cached for a later apply.
+    Plan {
+        /// Module names, as `rug ctl modules` prints them.
+        #[arg(required = true, value_name = "MODULE")]
+        modules: Vec<String>,
+
+        /// Replace a cached plan the user made. Ask them first.
+        #[arg(long)]
+        replace: bool,
+
+        #[command(flatten)]
+        started: StartedArgs,
+    },
+    /// Run `init` in modules.
+    Init {
+        /// Module names, as `rug ctl modules` prints them.
+        #[arg(required = true, value_name = "MODULE")]
+        modules: Vec<String>,
+
+        #[command(flatten)]
+        started: StartedArgs,
+    },
+    /// Interrupt tasks started through `rug ctl`. Tasks the user started are
+    /// theirs to cancel.
+    Cancel {
+        /// Task ids.
+        #[arg(required = true, value_name = "TASK")]
+        ids: Vec<usize>,
+    },
+    /// Put a module's output on the user's screen, unless they are busy.
+    Show {
+        /// A module name, as `rug ctl modules` prints it.
+        module: String,
+    },
+}
+
+/// What `plan` and `init` share.
+#[derive(clap::Args, Debug)]
+struct StartedArgs {
+    /// Also put the first module's output on the user's screen, unless they
+    /// are busy.
+    #[arg(long)]
+    show: bool,
+
+    /// Wait for the tasks to finish, and exit as `rug ctl wait` would.
+    #[arg(long)]
+    wait: bool,
+
+    /// With --wait, stop waiting after this many seconds. The tasks keep
+    /// running.
+    #[arg(long, value_name = "SECONDS", requires = "wait")]
+    timeout: Option<u64>,
 }
 
 /// What the exit code tells the caller. `2`, a bad command line, is clap's.
@@ -119,7 +172,10 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
     }
 
     let rug = locate(dir, args.pid).map_err(no_rug)?;
-    let ask = |command| control_socket::call(&rug, command, Some(ANSWER_TIMEOUT)).map_err(failed);
+    let ask = |command| {
+        control_socket::call(&rug, command, Some(ANSWER_TIMEOUT))
+            .map_err(|refusal| failed(explain_old_rug(&rug, refusal)))
+    };
     match &args.command {
         CtlCommand::Ready { .. } => Ok(Exit::Ok),
         CtlCommand::Status => {
@@ -161,14 +217,7 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
             Ok(Exit::Ok)
         }
         CtlCommand::Wait { ids, timeout } => {
-            let command = Command::Wait {
-                ids: ids.clone(),
-                timeout_secs: *timeout,
-            };
-            // rug keeps the time, so that it can say how far the tasks got.
-            let limit = timeout.map(|s| Duration::from_secs(s).saturating_add(ANSWER_TIMEOUT));
-            let answer = control_socket::call(&rug, command, limit).map_err(failed)?;
-            let info: WaitInfo = parse(answer.clone()).map_err(failed)?;
+            let (answer, info) = wait_for(&rug, ids, *timeout).map_err(failed)?;
             if args.json {
                 emit(&answer.to_string());
             } else {
@@ -176,7 +225,131 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
             }
             Ok(wait_exit(&info))
         }
+        CtlCommand::Plan {
+            modules,
+            replace,
+            started,
+        } => {
+            let command = Command::Plan {
+                modules: module_names(modules),
+                replace: *replace,
+                show: started.show,
+            };
+            started_tasks(&rug, ask(command)?, started, args.json)
+        }
+        CtlCommand::Init { modules, started } => {
+            let command = Command::Init {
+                modules: module_names(modules),
+                show: started.show,
+            };
+            started_tasks(&rug, ask(command)?, started, args.json)
+        }
+        CtlCommand::Cancel { ids } => {
+            let answer = ask(Command::Cancel { ids: ids.clone() })?;
+            if args.json {
+                emit(&answer.to_string());
+            } else {
+                let info: CancelInfo = parse(answer).map_err(failed)?;
+                print_lines(task_lines(&info.tasks));
+            }
+            Ok(Exit::Ok)
+        }
+        CtlCommand::Show { module } => {
+            let module = module_names(std::slice::from_ref(module)).remove(0);
+            let answer = ask(Command::Show { module })?;
+            if args.json {
+                emit(&answer.to_string());
+            } else {
+                let info: ShowInfo = parse(answer).map_err(failed)?;
+                let task = &info.task;
+                emit(&format!("showing {}: {}", task.module, describe_task(task)));
+            }
+            Ok(Exit::Ok)
+        }
     }
+}
+
+/// Wait in rug for tasks to finish: the answer as it came, and as read.
+fn wait_for(
+    rug: &Instance,
+    ids: &[usize],
+    timeout: Option<u64>,
+) -> Result<(Value, WaitInfo), Refusal> {
+    let command = Command::Wait {
+        ids: ids.to_vec(),
+        timeout_secs: timeout,
+    };
+    // rug keeps the time, so that it can say how far the tasks got.
+    let limit = timeout.map(|s| Duration::from_secs(s).saturating_add(ANSWER_TIMEOUT));
+    let answer = control_socket::call(rug, command, limit)?;
+    let info = parse(answer.clone())?;
+    Ok((answer, info))
+}
+
+/// Report the tasks `plan` or `init` started, and wait for them if asked.
+fn started_tasks(
+    rug: &Instance,
+    answer: Value,
+    args: &StartedArgs,
+    json: bool,
+) -> Result<Exit, (Exit, Refusal)> {
+    let failed = |refusal| (Exit::Failed, refusal);
+    let info: StartedInfo = parse(answer.clone()).map_err(failed)?;
+    if let Some(refusal) = &info.not_shown {
+        if !json {
+            warn(&format!("rug ctl: not shown: {}", refusal.message));
+        }
+    }
+    if !args.wait {
+        if json {
+            emit(&answer.to_string());
+        } else {
+            print_lines(task_lines(&info.tasks));
+        }
+        return Ok(Exit::Ok);
+    }
+
+    let ids: Vec<usize> = info.tasks.iter().map(|t| t.id).collect();
+    let (mut waited, done) = wait_for(rug, &ids, args.timeout).map_err(failed)?;
+    if json {
+        // One value, so the screen not moving is not lost by waiting.
+        if let Some(refusal) = info.not_shown {
+            waited["not_shown"] = json!(refusal);
+        }
+        emit(&waited.to_string());
+    } else {
+        print_lines(wait_lines(&done));
+    }
+    Ok(wait_exit(&done))
+}
+
+/// Module names as given, with a leading `./` dropped as `output` drops it.
+fn module_names(names: &[String]) -> Vec<String> {
+    let names = names.iter();
+    names
+        .map(|name| match parse_output_of(name) {
+            OutputOf::Module(name) => name,
+            // A name that is all digits is still a name here.
+            OutputOf::Task(_) => name.clone(),
+        })
+        .collect()
+}
+
+/// A command this `rug ctl` has and the open rug does not comes back as a
+/// request it could not read. Say why, instead of what failed to parse.
+fn explain_old_rug(rug: &Instance, refusal: Refusal) -> Refusal {
+    let ours = env!("CARGO_PKG_VERSION");
+    if refusal.code != "bad_request" || rug.version == ours {
+        return refusal;
+    }
+    Refusal::new(
+        "version_mismatch",
+        format!(
+            "the open rug ({}) is older than this `rug ctl` ({ours}) and may not know \
+             this command; restart rug to use the one installed now",
+            rug.version
+        ),
+    )
 }
 
 fn print_lines(lines: Vec<String>) {
@@ -287,7 +460,7 @@ fn status_word(status: &TaskStatus) -> &'static str {
     }
 }
 
-/// `task 3  plan  success  0.4s  +1 ~0 -0`, without the module.
+/// `task 3  plan  success  0.4s  +1 ~0 -0  ·ctl`, without the module.
 fn describe_task(task: &TaskInfo) -> String {
     let elapsed = task
         .seconds
@@ -306,10 +479,20 @@ fn describe_task(task: &TaskInfo) -> String {
     if !counts.is_empty() {
         line.push_str(&format!("  {counts}"));
     }
+    line.push_str(origin_tag(task.origin));
     line
 }
 
-/// `plan 3  12s old  +1 ~0 -0`, without the module.
+/// `  ·ctl` for what `rug ctl` started, as the board marks it. Everything else
+/// is the user's.
+fn origin_tag(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Ctl => "  ·ctl",
+        Origin::User => "",
+    }
+}
+
+/// `plan 3  12s old  +1 ~0 -0  ·ctl`, without the module.
 fn describe_plan(plan: &PlanInfo) -> String {
     let age = match plan.age_seconds {
         secs @ 0..=59 => format!("{secs}s"),
@@ -324,6 +507,7 @@ fn describe_plan(plan: &PlanInfo) -> String {
     if !plan.targets.is_empty() {
         line.push_str(&format!("  only {}", plan.targets.join(", ")));
     }
+    line.push_str(origin_tag(plan.origin));
     line
 }
 
@@ -393,6 +577,12 @@ fn output_header(info: &OutputInfo) -> String {
         info.task.module,
         describe_task(&info.task)
     )
+}
+
+/// One aligned row per task: `  module  task 3  plan  pending`.
+fn task_lines(tasks: &[TaskInfo]) -> Vec<String> {
+    let rows = tasks.iter().map(|t| (t.module.as_str(), describe_task(t)));
+    aligned(rows.collect())
 }
 
 fn wait_lines(info: &WaitInfo) -> Vec<String> {
@@ -492,6 +682,7 @@ mod tests {
             module: format!("m{id}"),
             command: "plan".to_string(),
             status,
+            origin: Origin::User,
             seconds: Some(0.4),
             changes: None,
             targets: Vec::new(),
@@ -535,6 +726,41 @@ mod tests {
                 "  m3   task 3  plan  success  0.4s  +2 ~0 -0",
                 "  m12  task 12  plan  failed  0.4s",
                 "      Error: nope",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_names_are_names_even_when_numbers() {
+        let given = ["./12", "12", "apps/api", "./apps/api"].map(String::from);
+        assert_eq!(module_names(&given), ["12", "12", "apps/api", "apps/api"]);
+    }
+
+    /// A rug from before a command existed can't read it; say so plainly.
+    #[test]
+    fn an_older_rug_is_named_as_the_reason() {
+        let rug = |version: &str| Instance {
+            version: version.to_string(),
+            ..open(&["/a"]).remove(0)
+        };
+        let bad = || Refusal::new("bad_request", "unknown variant `plan`");
+        let older = explain_old_rug(&rug("0.0.1"), bad());
+        assert_eq!(older.code, "version_mismatch");
+        assert!(older.message.contains("0.0.1"));
+        let same = explain_old_rug(&rug(env!("CARGO_PKG_VERSION")), bad());
+        assert_eq!(same.code, "bad_request");
+    }
+
+    #[test]
+    fn ctl_tasks_carry_the_boards_tag() {
+        let mut mine = task(4, TaskStatus::Pending);
+        mine.origin = Origin::Ctl;
+        mine.seconds = None;
+        assert_eq!(
+            task_lines(&[mine, task(5, TaskStatus::Running)]),
+            [
+                "  m4  task 4  plan  pending  -  ·ctl",
+                "  m5  task 5  plan  running  0.4s",
             ]
         );
     }

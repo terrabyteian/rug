@@ -140,6 +140,17 @@ _Avoid_: session (that is the Run screen's set of modules).
 keeps the last state it saw of each task, because `x` and `R` can remove a row
 while it waits.
 
+**Origin** — who started a task: the user (a key, or a headless run) or
+`rug ctl` (`task::Origin`). A cached plan keeps its task's origin
+(`PlanEntry::origin`), because the task's row can be cleared first. An agent
+may cancel only `ctl` tasks, and replace a `user` plan only with `--replace`.
+
+**Guest row** — a session module that `rug ctl` added to a session the user
+already had (`SessionModule::guest`), marked `+` on the board. The `Shift` keys
+reach it; lowercase keys only once it is marked; and it does not count when
+`Enter` decides whether to resume. With no session, `ctl` modules become one
+with normal rows instead.
+
 ### Screens and sessions
 
 **Screen** — one of two top-level views, `Select` or `Run` (`app::Screen`).
@@ -168,7 +179,8 @@ the status board.
 
 **Display task** — the task a board row shows for its module
 (`App::display_task_for`): the session's latest task for that path, else the
-newest non-terminal task in the engine, tagged `·prev`.
+newest non-terminal task in the engine, tagged `·prev`. A task `rug ctl`
+started is tagged `·ctl` after its command.
 
 **Output pane** — the display task's lines under the board, ANSI-styled,
 optionally wrapped (`w`), fullscreen on `Enter`. Layout is in *char* indices

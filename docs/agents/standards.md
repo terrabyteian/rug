@@ -26,7 +26,7 @@ cargo test --workspace
 
 Clippy is zero-warning, not warning-tolerant: every `#[allow(...)]` in the
 tree carries its reason beside it (`runner::spawn_task`,
-`LockInfo::operation`, `App::ready_plan_for_task`,
+`LockInfo::operation`, `App::ready_plan_for_task`, `App::push_task_for`,
 and two in `ui/output_layout.rs`). `cargo fmt` output is
 authoritative. `--skip-checks` is a recovery flag, not a workflow.
 
