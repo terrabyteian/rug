@@ -2,17 +2,15 @@
 //!
 //! The pane shows a task's output as `Vec<String>` (ANSI escapes embedded);
 //! with wrap on, one source line can occupy several display rows. This
-//! module owns that char-index math so the renderer and the (future)
-//! mouse-selection code agree on where every character lands.
+//! module owns that char-index math so the renderer and the mouse-selection
+//! code agree on where every character lands.
 //!
 //! All ranges/indices are CHAR indices into the ANSI-stripped text of a
 //! line, not byte offsets.
 
 use std::ops::Range;
 
-use unicode_width::UnicodeWidthChar;
-
-use crate::ui::output;
+use crate::ui::output::{self, cell_width};
 use crate::util::strip_ansi;
 
 /// Cache key for the layout of one task's output at one geometry.
@@ -165,7 +163,7 @@ pub fn wrap_ranges(stripped: &str, width: u16, wrap: bool) -> Vec<Range<usize>> 
     let mut row_start = 0usize;
     let mut cur_width = 0usize;
     for (i, ch) in stripped.chars().enumerate() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let mut w = cell_width(ch, cur_width);
         if w == 0 {
             // Zero-width (combining) chars never start a row on their own.
             continue;
@@ -174,6 +172,7 @@ pub fn wrap_ranges(stripped: &str, width: u16, wrap: bool) -> Vec<Range<usize>> 
             ranges.push(row_start..i);
             row_start = i;
             cur_width = 0;
+            w = cell_width(ch, 0);
         }
         cur_width += w;
     }
@@ -193,13 +192,14 @@ pub fn row_count(stripped: &str, width: u16, wrap: bool) -> usize {
     let mut rows = 1usize;
     let mut cur_width = 0usize;
     for ch in stripped.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let mut w = cell_width(ch, cur_width);
         if w == 0 {
             continue;
         }
         if cur_width > 0 && cur_width + w > width_cells {
             rows += 1;
             cur_width = 0;
+            w = cell_width(ch, 0);
         }
         cur_width += w;
     }
@@ -218,7 +218,7 @@ pub fn char_at_cell(stripped: &str, range: Range<usize>, cell: usize) -> usize {
         if i >= range.end {
             break;
         }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let w = cell_width(ch, running);
         if w == 0 {
             continue;
         }
@@ -277,6 +277,19 @@ mod tests {
         // "e" + combining acute accent + "x" = 3 chars.
         assert_eq!(wrap_ranges(line, 1, true), vec![0..2, 2..3]);
         assert_eq!(row_count(line, 1, true), 2);
+    }
+
+    /// A tab fills the cells up to the next stop, for wrapping and for the
+    /// mouse alike.
+    #[test]
+    fn tabs_fill_to_the_next_stop() {
+        assert_eq!(wrap_ranges("ab\tcd", 9, true), vec![0..4, 4..5]);
+        assert_eq!(row_count("ab\tcd", 9, true), 2);
+        // The tab itself wraps, and is measured from its new row's start.
+        assert_eq!(wrap_ranges("abcdefgh\tx", 9, true), vec![0..8, 8..10]);
+        assert_eq!(row_count("abcdefgh\tx", 9, true), 2);
+        assert_eq!(char_at_cell("ab\tcd", 0..5, 7), 2);
+        assert_eq!(char_at_cell("ab\tcd", 0..5, 8), 3);
     }
 
     #[test]

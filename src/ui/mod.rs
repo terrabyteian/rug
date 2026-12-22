@@ -22,9 +22,9 @@ pub enum ScreenAction {
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -42,6 +42,68 @@ use crate::signals::{Signal, Signals};
 /// How long one event-loop pass waits for input before draining task events
 /// and signals again.
 const TICK: Duration = Duration::from_millis(100);
+
+/// How long input has to pause, once a confirm dialog is on screen, before a
+/// key can answer it. Longer than the gaps inside a burst that arrives in
+/// pieces, shorter than anyone needs to read the dialog.
+const CONFIRM_SETTLE: Duration = Duration::from_millis(150);
+
+/// Keeps a confirm dialog from being answered by input that was on its way
+/// before the user could have seen it. Pasted text reaches rug as single keys
+/// when the terminal (or a multiplexer in between) has no bracketed paste, and
+/// a slow link delivers typed keys in bursts: without this, `d` and `y` in one
+/// burst would run a destroy whose dialog was never drawn.
+#[derive(Default)]
+enum ConfirmGuard {
+    /// No dialog, or it has been up long enough to be answered.
+    #[default]
+    Off,
+    /// A dialog went up and has not been drawn yet.
+    Unseen,
+    /// The dialog is on screen; keys are still dropped until then.
+    Until(Instant),
+}
+
+impl ConfirmGuard {
+    /// A frame has been drawn.
+    fn drawn(&mut self, now: Instant) {
+        if matches!(self, Self::Unseen) {
+            *self = Self::Until(now + CONFIRM_SETTLE);
+        }
+    }
+
+    /// Whether to drop `key` instead of handling it. Each dropped key starts
+    /// the pause over, so a burst is dropped whole however long it is. The
+    /// keys that back out are never dropped: they can only be meant.
+    fn drops(&mut self, key: &event::KeyEvent, now: Instant) -> bool {
+        match self {
+            Self::Off => return false,
+            Self::Until(until) if now >= *until => {
+                *self = Self::Off;
+                return false;
+            }
+            Self::Unseen | Self::Until(_) => {}
+        }
+        if key.code == KeyCode::Esc || is_ctrl_c(key) {
+            return false;
+        }
+        if let Self::Until(until) = self {
+            *until = now + CONFIRM_SETTLE;
+        }
+        true
+    }
+}
+
+fn is_ctrl_c(key: &event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
+}
+
+/// The only key that confirms: a plain `y` or `Y`. Every other key means no,
+/// as the dialogs say, including `Enter` and Ctrl-Y.
+fn is_yes(key: &event::KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('y' | 'Y'))
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
 
 /// Run the full TUI event loop until the user quits or a signal stops rug.
 /// Returns the signal in the second case, once the tasks it interrupted are
@@ -61,13 +123,24 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
         let mut stdout = io::stdout();
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         let _ = disable_raw_mode();
-        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            stdout,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         default_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // Bracketed paste makes pasted text one event instead of a run of keys.
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     // Where supported, ask for unambiguous Esc encoding so a lone Esc press
     // isn't at the mercy of escape-sequence timing heuristics (ssh and
     // multiplexers split byte streams mid-sequence). The probe needs raw mode
@@ -98,7 +171,8 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     );
     let _ = terminal.show_cursor();
     // Everything `Terminal`'s own drop would do is done. Left to run, it
@@ -123,6 +197,7 @@ fn event_loop<B: ratatui::backend::Backend>(
     // The terminal is gone or presumed gone: stop drawing and reading, and
     // only wait for the shutdown to finish.
     let mut detached = false;
+    let mut guard = ConfirmGuard::default();
 
     loop {
         // Drain pending task events.
@@ -152,7 +227,7 @@ fn event_loop<B: ratatui::backend::Backend>(
             continue;
         }
 
-        match draw_and_read(terminal, app, input) {
+        match draw_and_read(terminal, app, input, &mut guard) {
             Ok(ScreenAction::Quit) => return Ok(stopped_by),
             Ok(ScreenAction::None) => {}
             // The terminal failed. On a hangup this can beat the SIGHUP
@@ -175,10 +250,12 @@ fn draw_and_read<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     input: &input::InputReader,
+    guard: &mut ConfirmGuard,
 ) -> Result<ScreenAction> {
     use std::sync::mpsc::RecvTimeoutError;
 
     terminal.draw(|f| draw(f, app))?;
+    guard.drawn(Instant::now());
 
     // Wait for input with a short timeout so we keep draining task events.
     let mut next = match input.events.recv_timeout(TICK) {
@@ -192,14 +269,23 @@ fn draw_and_read<B: ratatui::backend::Backend>(
         match received {
             input::Input::Event(Event::Mouse(mouse)) => handle_mouse(app, mouse),
             input::Input::Event(Event::Key(key)) => {
-                // The kitty keyboard protocol (enabled in a follow-up) can
-                // deliver Release events; Press and Repeat both act.
-                let quit = key.kind != KeyEventKind::Release
-                    && matches!(handle_key_event(terminal, app, key), ScreenAction::Quit);
-                if quit {
-                    return Ok(ScreenAction::Quit);
+                // The kitty keyboard protocol can deliver Release events;
+                // Press and Repeat both act.
+                if key.kind != KeyEventKind::Release && !guard.drops(&key, Instant::now()) {
+                    let was_asking = app.awaiting_confirm();
+                    if matches!(handle_key_event(terminal, app, key), ScreenAction::Quit) {
+                        return Ok(ScreenAction::Quit);
+                    }
+                    // A dialog went up, or a key that answers one led to a
+                    // further one (a restaged apply, the next quit step).
+                    let answered = matches!(key.code, KeyCode::Char('y' | 'Y' | 'q' | 'c'));
+                    if app.awaiting_confirm() && (!was_asking || answered) {
+                        *guard = ConfirmGuard::Unseen;
+                    }
                 }
             }
+            input::Input::Event(Event::Paste(text)) => app.paste(&text),
+            // A resize needs no handling: every draw measures the terminal.
             input::Input::Event(_) => {}
             input::Input::Closed => anyhow::bail!("the terminal closed"),
         }
@@ -215,7 +301,7 @@ fn handle_key_event<B: ratatui::backend::Backend>(
     app: &mut App,
     key: event::KeyEvent,
 ) -> ScreenAction {
-    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+    let ctrl_c = is_ctrl_c(&key);
 
     // A shutdown owns the keyboard, whatever is on screen: the tasks are
     // already interrupted, so nothing can be started or backed out of. The
@@ -302,49 +388,18 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         return ScreenAction::None;
     }
 
-    // Modal overlay intercepts all keys (Quit was handled above):
-    // Confirm/CancelTasks/ClearTasks/Reset (y/Y/Enter act, anything else
-    // dismisses); Help (any key closes).
-    if app.modal.is_some() {
-        if matches!(app.modal, Some(Modal::Confirm(_))) {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    app.confirm_execute();
-                }
-                _ => {
-                    app.cancel_confirm();
-                }
+    // Modal overlay intercepts all keys (Quit was handled above): `y` acts on
+    // Confirm/CancelTasks/KillTasks/ClearTasks/Reset and anything else
+    // dismisses; Help (any key closes).
+    if let Some(modal) = &app.modal {
+        match modal {
+            Modal::Confirm(_) if is_yes(&key) => app.confirm_execute(),
+            Modal::CancelTasks(_) | Modal::KillTasks(_) if is_yes(&key) => {
+                app.cancel_staged_tasks()
             }
-        } else if matches!(app.modal, Some(Modal::CancelTasks(_))) {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    app.cancel_staged_tasks();
-                }
-                _ => {
-                    app.modal = None;
-                }
-            }
-        } else if matches!(app.modal, Some(Modal::ClearTasks)) {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    app.clear_completed_tasks();
-                }
-                _ => {
-                    app.modal = None;
-                }
-            }
-        } else if matches!(app.modal, Some(Modal::Reset)) {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    app.reset_session();
-                }
-                _ => {
-                    app.modal = None;
-                }
-            }
-        } else {
-            // Help: any key closes.
-            app.modal = None;
+            Modal::ClearTasks if is_yes(&key) => app.clear_completed_tasks(),
+            Modal::Reset if is_yes(&key) => app.reset_session(),
+            _ => app.modal = None,
         }
         return ScreenAction::None;
     }
@@ -387,13 +442,10 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                 e.plan_queued_notice = false;
             }
         } else if op_confirm.is_some() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    app.start_op();
-                }
-                _ => {
-                    app.cancel_op_confirm();
-                }
+            if is_yes(&key) {
+                app.start_op();
+            } else {
+                app.cancel_op_confirm();
             }
         } else if has_pending_op {
             // Absorb all keys while the op is running.
@@ -744,10 +796,33 @@ fn handle_output_mouse(app: &mut App, mouse: &event::MouseEvent) -> bool {
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
+    draw_app(f, app);
+    neutralise_controls(f.buffer_mut());
+}
+
+/// Replace every control character in the frame. ratatui prints cells as they
+/// are, so an escape sequence in a module's directory name, a resource key, a
+/// lock holder or a load error would be obeyed by the terminal: it could write
+/// the clipboard, or draw something other than what a confirm dialog says.
+/// Done to the finished frame so that no widget can be forgotten.
+fn neutralise_controls(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().contains(char::is_control) {
+            let shown = if cell.symbol() == "\t" {
+                " "
+            } else {
+                "\u{fffd}"
+            };
+            cell.set_symbol(shown);
+        }
+    }
+}
+
+fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
 
     // Min-size guard runs before any other draw path (prevents panics in the
-    // legacy split math at degenerate sizes).
+    // split math at degenerate sizes).
     if layout::too_small(area) {
         render_too_small(f, area);
         return;
@@ -762,15 +837,13 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
 
     // State explorer (list or detail) takes over the full window.
     if app.state_explorer.is_some() {
-        // Reserve: 2 border + 1 blank top + 1 blank before hint + 1 hint + 1 counter + 1 filter bar.
         app.viewport.explorer = area.height.saturating_sub(7);
-        let spinner =
-            theme::SPINNER_FRAMES[(app.spinner_tick as usize / 2) % theme::SPINNER_FRAMES.len()];
+        let spinner = theme::spinner(app.spinner_tick);
         if let Some(explorer) = &app.state_explorer {
             render_state_explorer(f, area, explorer, spinner);
             // Op overlays render on top of the state explorer.
             if let Some(op_kind) = explorer.op_confirm {
-                render_op_confirm(f, area, op_kind, &explorer.op_targets);
+                render_op_confirm(f, area, op_kind, explorer);
             } else if let Some(pt) = &explorer.pending_op {
                 render_op_progress(f, area, pt);
             } else if let Some(result) = &explorer.op_result {
@@ -792,16 +865,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         Some(Modal::Quit) => render_quit_wait(f, area, app),
         Some(Modal::Help) => render_help(f, area, app.screen),
         Some(Modal::Confirm(confirm)) => render_confirm(f, area, confirm),
-        Some(Modal::CancelTasks(ids)) => {
-            let tasks: Vec<(&str, &str)> = ids
-                .iter()
-                .filter_map(|&id| app.engine.task(id))
-                .map(|t| (t.module_name.as_str(), t.command.as_str()))
-                .collect();
-            if !tasks.is_empty() {
-                render_cancel_task_confirm(f, area, &tasks);
-            }
-        }
+        Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
+        Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
         Some(Modal::ClearTasks) => {
             let completed = app.completed_task_count();
             if completed > 0 {
@@ -966,266 +1031,273 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
     );
 }
 
+/// A confirm dialog. The parts are kept apart so that running out of rows
+/// only ever shortens the lists: a warning or the key hints scrolled off the
+/// bottom would leave `y` working on a dialog that doesn't say what it does.
+struct ConfirmDialog {
+    title: String,
+    border: ratatui::style::Style,
+    header: String,
+    /// What the command acts on, one row each. Shortened to fit.
+    items: Vec<ratatui::text::Line<'static>>,
+    warnings: Vec<ratatui::text::Line<'static>>,
+    /// What the last warning is about, one row each. Shortened to fit.
+    details: Vec<ratatui::text::Line<'static>>,
+    footer: ratatui::text::Line<'static>,
+}
+
+impl ConfirmDialog {
+    /// Most `details` rows shown, however much room there is.
+    const MAX_DETAILS: usize = 5;
+
+    fn render(self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
+        use ratatui::{
+            style::{Modifier, Style},
+            text::Line,
+            widgets::{Clear, Paragraph},
+        };
+
+        // Rows inside the largest popup: the area less its margin and border.
+        let max_rows = area.height.saturating_sub(4) as usize;
+        let spacer = (max_rows >= 12).then(|| Line::from(""));
+        let spacers = match (&spacer, self.warnings.is_empty()) {
+            (None, _) => 0,
+            (Some(_), true) => 2,
+            (Some(_), false) => 3,
+        };
+        // 2 = header + footer.
+        let room = max_rows.saturating_sub(2 + self.warnings.len() + spacers);
+        let details_room = self.details.len().min(Self::MAX_DETAILS).min(room / 2);
+
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let mut lines = vec![Line::styled(format!("  {}", self.header), bold)];
+        lines.extend(spacer.clone());
+        lines.extend(cap_lines(self.items, room - details_room, "    "));
+        if !self.warnings.is_empty() {
+            lines.extend(spacer.clone());
+            lines.extend(self.warnings);
+            lines.extend(cap_lines(self.details, details_room, "      "));
+        }
+        lines.extend(spacer);
+        lines.push(self.footer);
+
+        // Fit the longest row, plus the borders and a column of breathing room.
+        let width = lines.iter().map(Line::width).max().unwrap_or(0) + 3;
+        let popup = layout::popup_rect(
+            width.min(area.width as usize) as u16,
+            lines.len() as u16 + 2,
+            area,
+        );
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(lines).block(widgets::panel(self.border).title(self.title)),
+            popup,
+        );
+    }
+}
+
+/// At most `room` of `lines`, the last of them saying how many are missing.
+fn cap_lines(
+    mut lines: Vec<ratatui::text::Line<'static>>,
+    room: usize,
+    indent: &str,
+) -> Vec<ratatui::text::Line<'static>> {
+    if lines.len() > room {
+        let shown = room.saturating_sub(1);
+        let hidden = lines.len() - shown;
+        lines.truncate(shown);
+        if room > 0 {
+            let more = format!("{indent}… and {hidden} more");
+            lines.push(ratatui::text::Line::styled(
+                more,
+                theme::multi_select_marker(),
+            ));
+        }
+    }
+    lines
+}
+
+/// The key hints of a confirm dialog.
+fn confirm_footer(
+    yes: &'static str,
+    color: ratatui::style::Color,
+    no: &'static str,
+) -> ratatui::text::Line<'static> {
+    use ratatui::{
+        style::{Modifier, Style},
+        text::{Line, Span},
+    };
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(yes, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        Span::raw("   "),
+        Span::styled(no, theme::dim()),
+    ])
+}
+
+/// The start of a lock id, enough to recognise it by. Backends make up their
+/// own ids, so this counts characters, not bytes.
+fn short_lock_id(id: &str) -> String {
+    match id.char_indices().nth(8) {
+        Some((end, _)) => format!("{}…", &id[..end]),
+        None => id.to_string(),
+    }
+}
+
 fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: &PendingConfirm) {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Clear, Paragraph},
     };
 
     let label = confirm.kind.label();
     let n = confirm.targets.len();
     let noun = if n == 1 { "module" } else { "modules" };
-
-    // Dynamic width: measure the longest name + annotation column.
+    let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let name_width = confirm
         .targets
         .iter()
-        .map(|t| t.module_name.len())
+        .map(|t| t.module_name.chars().count())
         .max()
         .unwrap_or(0);
-    let extra_width: usize = match &confirm.kind {
-        ConfirmKind::Apply => confirm
-            .targets
-            .iter()
-            .map(|t| match &t.plan_age {
-                Some(age) if !t.plan_targets.is_empty() => {
-                    format!("  plan from {} · TARGETED ({})", age, t.plan_targets.len()).len()
-                }
-                Some(age) => format!("  plan from {}", age).len(),
-                None => "  no prior plan".len(),
-            })
-            .max()
-            .unwrap_or(0),
-        ConfirmKind::ForceUnlock => confirm
-            .targets
-            .iter()
-            .map(|t| {
-                if let Some(id) = &t.lock_id {
-                    let short_id = if id.len() > 8 {
-                        format!("{}…", &id[..8])
-                    } else {
-                        id.clone()
-                    };
-                    let who = t.lock_who.as_deref().unwrap_or("?");
-                    format!("  lock {}  by {}", short_id, who).len()
-                } else {
-                    0
-                }
-            })
-            .max()
-            .unwrap_or(0),
-        _ => 0,
-    };
-    // Union of `-target=` addresses across all Apply targets whose cached plan
-    // is targeted (deduped, order-preserving). Drives the warning block below.
-    let mut apply_targeted_addrs: Vec<String> = Vec::new();
-    if confirm.kind == ConfirmKind::Apply {
-        for t in &confirm.targets {
-            for addr in &t.plan_targets {
-                if !apply_targeted_addrs.contains(addr) {
-                    apply_targeted_addrs.push(addr.clone());
-                }
-            }
-        }
-    }
-    let targeted_warn_w = if apply_targeted_addrs.is_empty() {
-        0
-    } else {
-        apply_targeted_addrs
-            .iter()
-            .map(|a| format!("      • {}", a).len())
-            .max()
-            .unwrap_or(0)
-            .max("  \u{26a0} Cached plan is TARGETED — apply covers ONLY:".len())
-    };
 
-    // 6 = "    • "; min 36 covers footer and ForceUnlock warning line.
-    let content_w = (6 + name_width + extra_width)
-        .max(format!("  Run {} on {} {}:", label, n, noun).len())
-        .max(targeted_warn_w)
-        .max(36);
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            format!("  Run {label} on {n} {noun}:"),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-
-    for target in &confirm.targets {
-        let name_span = Span::raw(format!(
-            "    • {:<width$}",
-            target.module_name,
-            width = name_width
-        ));
-
-        let plan_span = match &confirm.kind {
-            ConfirmKind::Apply => match &target.plan_age {
-                Some(age) if !target.plan_targets.is_empty() => Span::styled(
-                    format!(
-                        "  plan from {age} · TARGETED ({})",
-                        target.plan_targets.len()
+    let items = confirm
+        .targets
+        .iter()
+        .map(|target| {
+            let (note, color) = match &confirm.kind {
+                ConfirmKind::Apply => match &target.plan_age {
+                    Some(age) if !target.plan_targets.is_empty() => (
+                        format!(
+                            "  plan from {age} · TARGETED ({})",
+                            target.plan_targets.len()
+                        ),
+                        Color::Yellow,
                     ),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Some(age) => Span::styled(
-                    format!("  plan from {age}"),
-                    Style::default().fg(Color::Green),
-                ),
-                None => Span::styled(
-                    "  no prior plan".to_string(),
-                    Style::default().fg(Color::Yellow),
-                ),
-            },
-            ConfirmKind::Destroy | ConfirmKind::InitUpgrade => Span::raw(""),
-            ConfirmKind::ForceUnlock => {
-                if let Some(id) = &target.lock_id {
-                    let short_id = if id.len() > 8 {
-                        format!("{}…", &id[..8])
-                    } else {
-                        id.clone()
-                    };
+                    Some(age) => (format!("  plan from {age}"), Color::Green),
+                    None => ("  no prior plan".to_string(), Color::Yellow),
+                },
+                ConfirmKind::ForceUnlock => {
+                    let id = target.lock_id.as_deref().map(short_lock_id);
                     let who = target.lock_who.as_deref().unwrap_or("?");
-                    Span::styled(
-                        format!("  lock {short_id}  by {who}"),
-                        Style::default().fg(Color::Yellow),
+                    (
+                        id.map(|id| format!("  lock {id}  by {who}"))
+                            .unwrap_or_default(),
+                        Color::Yellow,
                     )
-                } else {
-                    Span::raw("")
                 }
-            }
-        };
+                ConfirmKind::Destroy | ConfirmKind::InitUpgrade => (String::new(), Color::Reset),
+            };
+            Line::from(vec![
+                Span::raw(format!("    • {:<name_width$}", target.module_name)),
+                Span::styled(note, Style::default().fg(color)),
+            ])
+        })
+        .collect();
 
-        lines.push(Line::from(vec![name_span, plan_span]));
-    }
-
+    let mut warnings = Vec::new();
     if confirm.kind == ConfirmKind::ForceUnlock {
-        lines.push(Line::from(Span::styled(
+        warnings.push(Line::styled(
             "  \u{26a0} Force-removes the state lock",
             Style::default().fg(Color::Red),
-        )));
+        ));
     }
-
-    // Targeted-plan warning: at least one cached plan is partial, so the apply
-    // will only touch those addresses. Cap the whole block at ~6 lines.
-    if !apply_targeted_addrs.is_empty() {
-        let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
+    if confirm.plans_changed {
+        warnings.push(Line::styled(
+            "  \u{26a0} Plans changed — review again",
+            warn,
+        ));
+    }
+    // Union of `-target=` addresses across all Apply targets whose cached plan
+    // is targeted (deduped, order-preserving): the apply will only touch those.
+    let mut targeted: Vec<&String> = Vec::new();
+    if confirm.kind == ConfirmKind::Apply {
+        for addr in confirm.targets.iter().flat_map(|t| &t.plan_targets) {
+            if !targeted.contains(&addr) {
+                targeted.push(addr);
+            }
+        }
+    }
+    if !targeted.is_empty() {
+        warnings.push(Line::styled(
             "  \u{26a0} Cached plan is TARGETED — apply covers ONLY:",
             warn,
-        )));
-        // Header + up to 4 bullets + optional "… and N more" = 6 lines.
-        let shown = apply_targeted_addrs.len().min(4);
-        for addr in &apply_targeted_addrs[..shown] {
-            lines.push(Line::from(Span::styled(format!("      • {addr}"), warn)));
-        }
-        let extra = apply_targeted_addrs.len() - shown;
-        if extra > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("      … and {extra} more"),
-                warn,
-            )));
-        }
+        ));
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            "[y] Confirm",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled("[any] Cancel", theme::dim()),
-    ]));
-
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                widgets::panel(theme::overlay_border_danger()).title(format!(" Confirm {label} ")),
-            )
-            .alignment(Alignment::Left),
-        popup,
-    );
+    ConfirmDialog {
+        title: format!(" Confirm {label} "),
+        border: theme::overlay_border_danger(),
+        header: format!("Run {label} on {n} {noun}:"),
+        items,
+        warnings,
+        details: targeted
+            .iter()
+            .map(|addr| Line::styled(format!("      • {addr}"), warn))
+            .collect(),
+        footer: confirm_footer("[y] Confirm", Color::Green, "[any] Cancel"),
+    }
+    .render(f, area);
 }
 
+/// Confirm the next cancel level for `ids`: the interrupt, or with `kill` the
+/// SIGKILL for tasks that have already had theirs.
 fn render_cancel_task_confirm(
     f: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
-    tasks: &[(&str, &str)],
+    app: &App,
+    ids: &[usize],
+    kill: bool,
 ) {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Clear, Paragraph},
     };
 
+    let tasks: Vec<_> = ids.iter().filter_map(|&id| app.engine.task(id)).collect();
     let n = tasks.len();
     let noun = if n == 1 { "task" } else { "tasks" };
+    let name_width = tasks
+        .iter()
+        .map(|t| t.module_name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let items = tasks
+        .iter()
+        .map(|t| {
+            Line::from(vec![
+                Span::raw(format!("    • {:<name_width$}  ", t.module_name)),
+                Span::styled(t.command.clone(), Style::default().fg(Color::Blue)),
+            ])
+        })
+        .collect();
 
-    // Dynamic width: fit the longest name + command.
-    let name_width = tasks.iter().map(|t| t.0.len()).max().unwrap_or(0);
-    let cmd_width = tasks.iter().map(|t| t.1.len()).max().unwrap_or(0);
-    // 8 = "    • " (6) + "  " gap (2); 41 = footer "  [y] Cancel task(s)   [any] Keep running".
-    let content_w = (8 + name_width + cmd_width).max(41);
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            format!("  Cancel {n} {noun}:"),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-
-    for &(module_name, command) in tasks {
-        lines.push(Line::from(vec![
-            Span::raw(format!(
-                "    • {:<width$}  ",
-                module_name,
-                width = name_width
-            )),
-            Span::styled(command.to_string(), Style::default().fg(Color::Blue)),
-        ]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            "[y] Cancel task(s)",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled("[any] Keep running", theme::dim()),
-    ]));
-
-    let height = (lines.len() + 2) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                widgets::panel(theme::overlay_border_warn()).title(format!(" Cancel {n} Task(s) ")),
-            )
-            .alignment(Alignment::Left),
-        popup,
-    );
+    let dialog = if kill {
+        let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+        ConfirmDialog {
+            title: format!(" Kill {n} Task(s) "),
+            border: theme::overlay_border_danger(),
+            header: format!("Still shutting down {n} {noun}:"),
+            items,
+            warnings: vec![
+                Line::styled("  \u{26a0} Kills now, without cleanup.", warn),
+                Line::styled("    Can leave a state lock behind.", warn),
+            ],
+            details: Vec::new(),
+            footer: confirm_footer("[y] Kill now", Color::Red, "[any] Keep waiting"),
+        }
+    } else {
+        ConfirmDialog {
+            title: format!(" Cancel {n} Task(s) "),
+            border: theme::overlay_border_warn(),
+            header: format!("Cancel {n} {noun}:"),
+            items,
+            warnings: Vec::new(),
+            details: Vec::new(),
+            footer: confirm_footer("[y] Cancel task(s)", Color::Yellow, "[any] Keep running"),
+        }
+    };
+    dialog.render(f, area);
 }
 
 fn render_clear_tasks_confirm(
@@ -1302,78 +1374,29 @@ fn render_reset_confirm(
     queued: usize,
     finished: usize,
 ) {
-    use ratatui::{
-        layout::Alignment,
-        style::{Color, Modifier, Style},
-        text::{Line, Span},
-        widgets::{Clear, Paragraph},
-    };
+    use ratatui::{style::Color, text::Line};
 
     let plan_noun = if plans == 1 { "plan" } else { "plans" };
     let queued_noun = if queued == 1 { "task" } else { "tasks" };
     let finished_noun = if finished == 1 { "task" } else { "tasks" };
 
-    let lines: Vec<Line> = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Reset session?",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  • Drop {plans} cached {plan_noun}"),
-            theme::dim(),
-        )),
-        Line::from(Span::styled(
-            format!("  • Cancel {queued} queued {queued_noun}"),
-            theme::dim(),
-        )),
-        Line::from(Span::styled(
-            format!("  • Drop {finished} finished {finished_noun}"),
-            theme::dim(),
-        )),
-        Line::from(Span::styled(
-            "  • Clear filter, selection, depth limit",
-            theme::dim(),
-        )),
-        Line::from(""),
-        Line::from(Span::styled("  Running tasks continue.", theme::dim())),
-        Line::from(""),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                "[y] Reset",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled("[any] Cancel", theme::dim()),
-        ]),
-    ];
+    let bullet = |text: String| Line::styled(format!("  • {text}"), theme::dim());
 
-    let content_w = lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.len())
-                .sum::<usize>()
-        })
-        .max()
-        .unwrap_or(0)
-        .max(40);
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(widgets::panel(theme::overlay_border_warn()).title(" Reset Session "))
-            .alignment(Alignment::Left),
-        popup,
-    );
+    ConfirmDialog {
+        title: " Reset Session ".to_string(),
+        border: theme::overlay_border_warn(),
+        header: "Reset session?".to_string(),
+        items: vec![
+            bullet(format!("Drop {plans} cached {plan_noun}")),
+            bullet(format!("Cancel {queued} queued {queued_noun}")),
+            bullet(format!("Drop {finished} finished {finished_noun}")),
+            bullet("Clear filter, selection, depth limit".to_string()),
+        ],
+        warnings: vec![Line::styled("  Running tasks continue.", theme::dim())],
+        details: Vec::new(),
+        footer: confirm_footer("[y] Reset", Color::Yellow, "[any] Cancel"),
+    }
+    .render(f, area);
 }
 
 /// The Quit modal over a view that takes the whole window (fullscreen output,
@@ -1392,10 +1415,8 @@ fn render_quit_over_takeover(f: &mut ratatui::Frame, area: ratatui::layout::Rect
 /// finished while the confirmation was up.
 fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Clear, Paragraph},
     };
 
     let active = app.active_tasks();
@@ -1403,15 +1424,16 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
     let shutting_down = app.engine.is_shutting_down();
 
     let header = if all_done {
-        "  All tasks finished — quit?"
+        "All tasks finished — quit?"
     } else if shutting_down {
-        "  Interrupted — waiting for tasks"
+        "Interrupted — waiting for tasks"
     } else {
-        "  Tasks still running — quit?"
+        "Tasks still running — quit?"
     };
 
     let bold = |color: Color| Style::default().fg(color).add_modifier(Modifier::BOLD);
-    let footer: Vec<Span> = if all_done {
+    let mut footer = vec![Span::raw("  ")];
+    footer.extend(if all_done {
         vec![
             Span::styled("[q] Quit", bold(Color::Green)),
             Span::raw("   "),
@@ -1429,47 +1451,26 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
             Span::raw("   "),
             Span::styled("[Esc] Stay", bold(Color::Green)),
         ]
-    };
+    });
 
-    // Dynamic width: fit the longest task row, the header and the footer.
     let name_width = active
         .iter()
-        .map(|t| t.module_name.len())
+        .map(|t| t.module_name.chars().count())
         .max()
         .unwrap_or(0);
-    let cmd_width = active.iter().map(|t| t.command.len()).max().unwrap_or(0);
-    let footer_w: usize = 2 + footer
+    let items = active
         .iter()
-        .map(|s| s.content.chars().count())
-        .sum::<usize>();
-    // 4 = "  X " icon prefix; 1 = gap between name and command.
-    let content_w = (4 + name_width + 1 + cmd_width)
-        .max(header.chars().count())
-        .max(footer_w);
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            header,
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-
-    for task in &active {
-        lines.push(Line::from(vec![
-            Span::raw(format!("  {} ", theme::status_icon(&task.status))),
-            Span::styled(
-                format!("{:<width$} ", task.module_name, width = name_width),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::raw(task.command.clone()),
-        ]));
-    }
-
-    lines.push(Line::from(""));
-    let mut footer_line = vec![Span::raw("  ")];
-    footer_line.extend(footer);
-    lines.push(Line::from(footer_line));
+        .map(|task| {
+            Line::from(vec![
+                Span::raw(format!("  {} ", theme::status_icon(&task.status))),
+                Span::styled(
+                    format!("{:<name_width$} ", task.module_name),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::raw(task.command.clone()),
+            ])
+        })
+        .collect();
 
     let title = if all_done {
         " Quit? ".to_string()
@@ -1479,18 +1480,16 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
         format!(" Quit? — {} task(s) running ", active.len())
     };
 
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    // +1: a column of breathing room before the right border.
-    let width = (content_w + 3).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(widgets::panel(theme::overlay_border_warn()).title(title))
-            .alignment(Alignment::Left),
-        popup,
-    );
+    ConfirmDialog {
+        title,
+        border: theme::overlay_border_warn(),
+        header: header.to_string(),
+        items,
+        warnings: Vec::new(),
+        details: Vec::new(),
+        footer: Line::from(footer),
+    }
+    .render(f, area);
 }
 
 fn render_state_explorer(
@@ -1507,14 +1506,19 @@ fn render_state_explorer(
 
     use crate::state::StateContent;
     use ratatui::{
-        layout::Alignment,
+        layout::{Constraint, Layout},
         style::{Color, Modifier, Style},
         text::{Line, Span},
         widgets::Paragraph,
     };
 
-    // Reserve rows: 2 border + 1 blank top + 1 blank before hint + 1 hint + 1 counter (worst case).
-    let max_resource_rows = area.height.saturating_sub(7).max(3) as usize;
+    // Everything below the list is accounted for, so the cursor row and the
+    // "more" markers never push the key hints out: 2 border + 1 blank top +
+    // 2 markers + 1 blank before the hints + 1 hints, and 2 for the counter
+    // when a filter is on and there is height to spare for it.
+    let show_counter = !explorer.filter.is_empty() && area.height >= 15;
+    let reserved = if show_counter { 9 } else { 7 };
+    let max_resource_rows = area.height.saturating_sub(reserved).max(1) as usize;
     // Inner width of the bordered block — `theme::cursor_row` pads to this so the
     // selected row's bar spans the popup instead of stopping at the text.
     let inner_width = area.width.saturating_sub(2);
@@ -1533,7 +1537,11 @@ fn render_state_explorer(
                 "  Failed to load state",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from(Span::styled(format!("  {msg}"), theme::dim())));
+            // The binary's stderr: several lines, coloured.
+            lines.extend(msg.lines().map(|line| {
+                let text = crate::util::strip_ansi(line);
+                Line::styled(format!("  {text}"), theme::dim())
+            }));
         }
         StateContent::NotInitialized => {
             lines.push(Line::from(Span::styled(
@@ -1667,9 +1675,8 @@ fn render_state_explorer(
                 }
             }
 
-            // Counter: "12 / 48" when filtering, "48" when not.
-            lines.push(Line::from(""));
-            if !explorer.filter.is_empty() {
+            if show_counter {
+                lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!("  {} / {} resources", visible_resource_count, total),
                     theme::dim(),
@@ -1727,8 +1734,6 @@ fn render_state_explorer(
             Span::styled("[Esc] Close", theme::dim()),
         ])
     };
-    lines.push(Line::from(""));
-    lines.push(filter_line);
 
     // Title: show resource count and selection count.
     let title_suffix = if let StateContent::Resources(r) = &explorer.content {
@@ -1754,15 +1759,18 @@ fn render_state_explorer(
         theme::overlay_border_explorer()
     };
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                widgets::panel(border_style)
-                    .title(format!(" State: {}{} ", explorer.module_name, title_suffix)),
-            )
-            .alignment(Alignment::Left),
-        area,
-    );
+    let block = widgets::panel(border_style)
+        .title(format!(" State: {}{} ", explorer.module_name, title_suffix));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [body, _, bar] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(lines), body);
+    f.render_widget(filter_line, bar);
 }
 
 fn render_resource_detail(
@@ -1985,7 +1993,7 @@ fn render_plan_queued_notice(f: &mut ratatui::Frame, area: ratatui::layout::Rect
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "  Tab to the task list to view output.",
+            "  Its output is on the Run screen.",
             theme::dim(),
         )),
         Line::from(""),
@@ -2009,78 +2017,57 @@ fn render_op_confirm(
     f: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
     kind: ExplorerOpKind,
-    targets: &[String],
+    explorer: &crate::app::StateExplorer,
 ) {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
-        text::{Line, Span},
-        widgets::{Clear, Paragraph},
+        text::Line,
     };
 
-    let n = targets.len();
-    let noun = if n == 1 { "resource" } else { "resources" };
+    // A module address stands for everything under it, so count that, not the
+    // one address.
+    let targets: Vec<(&String, Option<usize>)> = explorer
+        .op_targets
+        .iter()
+        .map(|addr| (addr, explorer.module_coverage(addr)))
+        .collect();
+    let plural = |n: usize| if n == 1 { "resource" } else { "resources" };
+    let n: usize = targets
+        .iter()
+        .map(|(_, covered)| covered.unwrap_or(1))
+        .sum();
+    let items = targets
+        .iter()
+        .map(|(addr, covered)| {
+            let scope = covered.map_or(String::new(), |c| {
+                format!(" (whole module, {c} {})", plural(c))
+            });
+            Line::styled(
+                format!("    • {addr}{scope}"),
+                Style::default().fg(Color::Yellow),
+            )
+        })
+        .collect();
 
-    // Dynamic width: fit the longest resource address.
-    let addr_width = targets.iter().map(|a| a.len()).max().unwrap_or(0);
-    // 6 = "    • "; 46/55 = targeted destroy/apply warning; 28 = footer.
-    let content_w = (6 + addr_width)
-        .max(format!("  {} {} {}:", kind.confirm_verb(), n, noun).len())
-        .max(match kind {
-            ExplorerOpKind::TargetedDestroy => 46,
-            ExplorerOpKind::TargetedApply => 55,
-            _ => 28,
-        });
+    let warning = match kind {
+        ExplorerOpKind::TargetedDestroy => Some("  ⚠  This will DESTROY real infrastructure."),
+        ExplorerOpKind::TargetedApply => {
+            Some("  ⚠  This will APPLY changes to real infrastructure.")
+        }
+        ExplorerOpKind::Taint | ExplorerOpKind::StateRm => None,
+    };
+    let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
 
-    let mut lines: Vec<Line> = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  {} {} {}:", kind.confirm_verb(), n, noun),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    for addr in targets {
-        lines.push(Line::from(Span::styled(
-            format!("    • {}", addr),
-            Style::default().fg(Color::Yellow),
-        )));
+    ConfirmDialog {
+        title: kind.confirm_title().to_string(),
+        border: theme::overlay_border_danger(),
+        header: format!("{} {n} {}:", kind.confirm_verb(), plural(n)),
+        items,
+        warnings: warning.map(|w| Line::styled(w, warn)).into_iter().collect(),
+        details: Vec::new(),
+        footer: confirm_footer("[y] Confirm", Color::Red, "[any] Cancel"),
     }
-    lines.push(Line::from(""));
-    if kind == ExplorerOpKind::TargetedDestroy {
-        lines.push(Line::from(Span::styled(
-            "  ⚠  This will DESTROY real infrastructure.",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-    } else if kind == ExplorerOpKind::TargetedApply {
-        lines.push(Line::from(Span::styled(
-            "  ⚠  This will APPLY changes to real infrastructure.",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-    }
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            "[y] Confirm",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled("[any] Cancel", theme::dim()),
-    ]));
-
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(widgets::panel(theme::overlay_border_danger()).title(kind.confirm_title()))
-            .alignment(Alignment::Left),
-        popup,
-    );
+    .render(f, area);
 }
 
 fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &PendingOp) {
@@ -3813,6 +3800,378 @@ mod tests {
         for &(w, h) in SIZES {
             let s = render_to_string(&mut app, w, h);
             assert!(s.contains("[q] Quit"), "over explorer at {w}×{h}");
+        }
+    }
+
+    /// `app` in the Run screen with `echo` as its binary, plus one event-loop
+    /// pass over whatever has been sent to the returned channel.
+    struct Loop {
+        app: App,
+        term: ratatui::Terminal<TestBackend>,
+        tx: std::sync::mpsc::Sender<input::Input>,
+        input: input::InputReader,
+        guard: ConfirmGuard,
+    }
+
+    impl Loop {
+        fn new() -> Self {
+            let (tx, events) = std::sync::mpsc::channel();
+            let mut app = demo_app(2);
+            make_session(&mut app);
+            Self {
+                app,
+                term: ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap(),
+                tx,
+                input: input::InputReader::from_events(events),
+                guard: ConfirmGuard::default(),
+            }
+        }
+
+        fn send(&self, code: KeyCode, modifiers: KeyModifiers) {
+            let key = Event::Key(event::KeyEvent::new(code, modifiers));
+            self.tx.send(input::Input::Event(key)).unwrap();
+        }
+
+        fn type_burst(&self, keys: &str) {
+            for c in keys.chars() {
+                self.send(KeyCode::Char(c), KeyModifiers::NONE);
+            }
+        }
+
+        fn pass(&mut self) -> Result<ScreenAction> {
+            draw_and_read(&mut self.term, &mut self.app, &self.input, &mut self.guard)
+        }
+
+        fn confirming(&self) -> bool {
+            matches!(self.app.modal, Some(Modal::Confirm(_)))
+        }
+    }
+
+    /// A `y` that arrives with the key that opened the dialog, or right after
+    /// the dialog is drawn, answers nothing: the user can't have read it yet.
+    /// Nor does the rest of the burst act on anything else.
+    #[test]
+    fn a_burst_cannot_answer_the_dialog_it_opens() {
+        let mut l = Loop::new();
+        l.type_burst("dypq");
+        l.pass().unwrap();
+        assert!(l.confirming());
+
+        // The tail of the same burst, a moment late.
+        l.type_burst("yy");
+        l.pass().unwrap();
+        assert!(l.confirming());
+        assert!(l.app.engine.tasks.is_empty());
+
+        // Backing out always works, and the rest of that burst is still dropped.
+        l.type_burst("d");
+        l.send(KeyCode::Esc, KeyModifiers::NONE);
+        l.type_burst("p");
+        l.pass().unwrap();
+        assert!(l.app.modal.is_none());
+        assert!(l.app.engine.tasks.is_empty());
+    }
+
+    /// Dropping a burst must not lose the terminal closing in the middle of
+    /// it: that is what starts the shutdown.
+    #[test]
+    fn a_dropped_burst_still_reports_a_closed_terminal() {
+        let mut l = Loop::new();
+        l.type_burst("dyy");
+        l.tx.send(input::Input::Closed).unwrap();
+        assert!(l.pass().is_err());
+    }
+
+    /// Pasted text runs no command.
+    #[test]
+    fn a_paste_is_not_a_run_of_keys() {
+        let mut l = Loop::new();
+        let paste = Event::Paste("dy\rpq".to_string());
+        l.tx.send(input::Input::Event(paste)).unwrap();
+        assert!(matches!(l.pass(), Ok(ScreenAction::None)));
+        assert!(l.app.modal.is_none() && l.app.engine.tasks.is_empty());
+    }
+
+    /// Once the input has paused, a plain `y` confirms, while `Enter` and
+    /// Ctrl-Y are the "any" key that cancels.
+    #[test]
+    fn only_a_plain_y_confirms() {
+        for (code, modifiers, yes) in [
+            (KeyCode::Char('y'), KeyModifiers::NONE, true),
+            (KeyCode::Char('Y'), KeyModifiers::SHIFT, true),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL, false),
+            (KeyCode::Char('y'), KeyModifiers::ALT, false),
+            (KeyCode::Enter, KeyModifiers::NONE, false),
+        ] {
+            assert_eq!(is_yes(&event::KeyEvent::new(code, modifiers)), yes);
+
+            let mut l = Loop::new();
+            // A dialog whose answer needs no runtime to check: `y` clears the
+            // finished task, anything else keeps it.
+            attach_output(&mut l.app, vec!["done".to_string()]);
+            l.app.engine.tasks[0].status = TaskStatus::Success;
+            l.app.request_clear_tasks_confirm();
+            l.send(code, modifiers);
+            l.pass().unwrap();
+            assert!(l.app.modal.is_none());
+            assert_eq!(l.app.engine.tasks.is_empty(), yes, "{code:?}");
+        }
+    }
+
+    /// The guard's clock: closed until drawn, then until input pauses.
+    #[test]
+    fn confirm_guard_waits_for_a_pause() {
+        let y = event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let ctrl_c = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        let mut guard = ConfirmGuard::Unseen;
+        assert!(guard.drops(&y, ms(10_000)), "never drawn, never answered");
+        guard.drawn(t0);
+        assert!(guard.drops(&y, ms(100)));
+        assert!(
+            guard.drops(&y, ms(200)),
+            "the first drop restarts the pause"
+        );
+        assert!(!guard.drops(&ctrl_c, ms(210)));
+        assert!(!guard.drops(&y, ms(400)));
+        // A later frame doesn't close it again.
+        guard.drawn(ms(400));
+        assert!(!guard.drops(&y, ms(401)));
+    }
+
+    /// Text rug doesn't control must not reach the terminal as anything but
+    /// text. A cell is printed as it is, so no cell may hold a control.
+    #[test]
+    fn no_surface_passes_a_control_character_through() {
+        const EVIL: &str = "\x1b]52;c;UFdORUQ=\x07\u{9b}2J\t\r";
+        fn check(app: &mut App, surface: &str) {
+            for &(w, h) in SIZES {
+                let buffer = draw_buffer(app, w, h);
+                for cell in buffer.content() {
+                    let symbol = cell.symbol();
+                    assert!(
+                        !symbol.contains(char::is_control),
+                        "{surface} at {w}×{h}: {symbol:?}"
+                    );
+                }
+            }
+        }
+
+        let mut app = demo_app(1);
+        app.modules[0].display_name = format!("m{EVIL}");
+        app.root = PathBuf::from(format!("/r{EVIL}"));
+        check(&mut app, "select");
+        app.request_destroy_confirm(&[0]);
+        check(&mut app, "confirm");
+        app.modal = None;
+        make_session(&mut app);
+        attach_output(&mut app, vec![format!("x{EVIL}y")]);
+        check(&mut app, "run");
+        app.request_cancel_run_scope(&[0]);
+        check(&mut app, "cancel");
+        app.session.as_mut().unwrap().fullscreen = true;
+        app.modal = Some(Modal::Quit);
+        check(&mut app, "fullscreen + quit");
+
+        let mut app = demo_app(1);
+        app.modal = Some(Modal::Confirm(force_unlock_confirm(
+            &format!("i{EVIL}"),
+            &format!("w{EVIL}"),
+        )));
+        check(&mut app, "force-unlock");
+
+        let mut app = demo_explorer_app();
+        let address = format!("module.net[\"{EVIL}\"].null_resource.a");
+        let explorer = app.state_explorer.as_mut().unwrap();
+        explorer.content =
+            crate::state::StateContent::Resources(vec![crate::state::StateResource {
+                address: address.clone(),
+                instance: serde_json::json!({"attributes": {"k": EVIL}}),
+            }]);
+        explorer.selected = 1;
+        check(&mut app, "explorer");
+        app.request_op_confirm(ExplorerOpKind::StateRm);
+        check(&mut app, "explorer confirm");
+        app.cancel_op_confirm();
+        app.open_resource_detail();
+        check(&mut app, "resource detail");
+        let explorer = app.state_explorer.as_mut().unwrap();
+        explorer.detail_view = None;
+        explorer.content = crate::state::StateContent::Error(format!("e{EVIL}"));
+        check(&mut app, "explorer error");
+    }
+
+    /// What `y` copies is text only, with tabs intact.
+    #[test]
+    fn copied_output_is_clean() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        let line = "\x1b[32ma\x1b]0;t\x07\tb\x1b(B\r".to_string();
+        attach_output(&mut app, vec![line.clone(), line]);
+        assert_eq!(app.run_all_output_text().unwrap(), "a\tb\na\tb");
+        let task = app.run_display_task_id();
+        app.session.as_mut().unwrap().selection = Some(OutputSelection {
+            task,
+            anchor: SelPos { line: 0, ch: 1 },
+            head: SelPos { line: 1, ch: 3 },
+            dragging: false,
+        });
+        assert_eq!(app.run_selected_text().unwrap(), "\tb\na\tb");
+    }
+
+    fn force_unlock_confirm(id: &str, who: &str) -> PendingConfirm {
+        PendingConfirm {
+            kind: ConfirmKind::ForceUnlock,
+            targets: vec![crate::app::ConfirmTarget {
+                module_idx: 0,
+                module_name: "mod0".to_string(),
+                plan_age: None,
+                plan_task: None,
+                plan_targets: Vec::new(),
+                lock_id: Some(id.to_string()),
+                lock_who: Some(who.to_string()),
+            }],
+            plans_changed: false,
+        }
+    }
+
+    /// A backend makes up its own lock ids; one with a multi-byte character
+    /// across the eighth byte used to panic the draw.
+    #[test]
+    fn lock_ids_are_shortened_by_character() {
+        assert_eq!(short_lock_id("1234567é-lock"), "1234567é…");
+        assert_eq!(short_lock_id("éééééééé"), "éééééééé");
+        assert_eq!(short_lock_id(""), "");
+        let mut app = demo_app(1);
+        app.modal = Some(Modal::Confirm(force_unlock_confirm("1234567é-lock", "me")));
+        assert!(render_to_string(&mut app, 80, 24).contains("lock 1234567é…  by me"));
+    }
+
+    /// However many modules or addresses a dialog lists, its warnings and key
+    /// hints stay on screen, and it says how many it left out.
+    #[test]
+    fn long_confirm_dialogs_keep_warnings_and_footer() {
+        let mut app = demo_app(60);
+        make_session(&mut app);
+        for (i, m) in app.modules.iter().enumerate() {
+            let handle = crate::plan_cache::PlanHandle::anonymous().unwrap();
+            let targets = (0..8).map(|t| format!("null_resource.r{t}")).collect();
+            app.engine
+                .plan_cache
+                .register(m.path.clone(), handle, i, targets);
+        }
+        let all: Vec<usize> = (0..60).collect();
+        app.request_apply_confirm(&all);
+        let Some(Modal::Confirm(confirm)) = &mut app.modal else {
+            panic!("apply confirm not staged");
+        };
+        confirm.plans_changed = true;
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in [
+                "Run APPLY on 60 modules:",
+                "Plans changed",
+                "Cached plan is TARGETED",
+                "[y] Confirm",
+                "more",
+            ] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+        // 80×24: 20 popup rows less header, footer, 2 warnings, 3 spacers and
+        // 5 rows of addresses leave 8 for modules, the last being the count.
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("mod6 ") && !s.contains("mod7 "), "{s}");
+        assert!(s.contains("… and 53 more"), "{s}");
+        assert!(s.contains("null_resource.r3") && s.contains("… and 4 more"));
+
+        let mut app = demo_explorer_app();
+        let explorer = app.state_explorer.as_mut().unwrap();
+        explorer.op_confirm = Some(ExplorerOpKind::TargetedDestroy);
+        explorer.op_targets = (0..50).map(|i| format!("a.b[{i}]")).collect();
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in ["50 resources:", "This will DESTROY", "[y] Confirm", "more"] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+    }
+
+    /// The kill dialog says what it does and what that can cost.
+    #[test]
+    fn kill_dialog_is_plain_about_the_risk() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, Vec::new());
+        app.engine.tasks[0].status = TaskStatus::Cancelling;
+        app.request_cancel_run_scope(&[0]);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in ["Kills now", "leave a state lock behind", "[y] Kill now"] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+        app.modal = Some(Modal::Reset);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("[y] Reset"), "reset footer missing at {w}×{h}");
+        }
+    }
+
+    /// An operation on a module header says how much it reaches, whatever the
+    /// filter leaves on screen.
+    #[test]
+    fn module_confirm_counts_what_the_filter_hides() {
+        let mut app = demo_explorer_app();
+        app.state_explorer.as_mut().unwrap().filter = "null_resource.a".to_string();
+        app.request_op_confirm(ExplorerOpKind::TargetedDestroy);
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("DESTROY (targeted) 2 resources:"), "{s}");
+        assert!(
+            s.contains("• module.net (whole module, 2 resources)"),
+            "{s}"
+        );
+    }
+
+    /// A load error is the binary's stderr: every line of it, uncoloured.
+    #[test]
+    fn explorer_error_keeps_its_lines() {
+        let mut app = demo_explorer_app();
+        app.state_explorer.as_mut().unwrap().content = crate::state::StateContent::Error(
+            "\u{2577}\n\u{2502} \x1b[31mError: \x1b[0mno backend\n\u{2502} run init".to_string(),
+        );
+        let s = render_to_string(&mut app, 80, 24);
+        let row = |needle: &str| s.lines().position(|l| l.contains(needle));
+        let error = row("\u{2502} Error: no backend").expect("error line missing");
+        assert_eq!(row("\u{2502} run init"), Some(error + 1), "{s}");
+    }
+
+    /// Scrolled to the middle of a long list, with both "more" markers up, the
+    /// cursor row and the bar under the list are still there.
+    #[test]
+    fn explorer_bar_stays_on_screen_mid_scroll() {
+        let mut app = demo_explorer_app();
+        let explorer = app.state_explorer.as_mut().unwrap();
+        explorer.content = crate::state::StateContent::Resources(
+            (0..100)
+                .map(|i| crate::state::StateResource {
+                    address: format!("null_resource.r{i}"),
+                    instance: serde_json::json!({}),
+                })
+                .collect(),
+        );
+        explorer.selected = 50;
+        for &(w, h) in SIZES {
+            app.state_explorer.as_mut().unwrap().filter.clear();
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
+            assert!(s.contains("[j/k] Nav"), "hints missing at {w}×{h}\n{s}");
+            app.state_explorer.as_mut().unwrap().filter = "null".to_string();
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
+            assert!(s.contains("/null"), "filter missing at {w}×{h}\n{s}");
         }
     }
 }
