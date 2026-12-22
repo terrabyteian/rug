@@ -123,7 +123,7 @@ matches, and `128 + signal` if a signal stopped the run.
 ### Agent control
 
 **Control** — the TUI answering `rug ctl` while it runs (`control::Control`).
-Requests are handled on the event loop's thread, once per pass, so `App` keeps
+Commands are handled on the event loop's thread, once per pass, so `App` keeps
 one owner. On unless `control = false`; if the socket can't be opened rug runs
 without it and the help overlay says why (`ControlStatus`).
 
@@ -136,14 +136,25 @@ check that the directory belongs to the user and nobody else can enter it.
 guesses between several.
 _Avoid_: session (that is the Run screen's set of modules).
 
-**Wait** — a `rug ctl wait` that has not been answered (`control::Waiter`). It
-keeps the last state it saw of each task, because `x` and `R` can remove a row
-while it waits.
+**Request** — a destructive command (`ConfirmKind`) an agent asked for with
+`rug ctl` (`app::Request`), shown as `r3`. Nothing runs and nothing pops up: the
+header counts the open ones, `o` puts the oldest in the normal `Confirm` modal,
+`y` approves it, `n` declines it, and any other key leaves it open. It names the
+exact plan or lock it is for, checked when it is made, opened and approved; if
+that is no longer the current one the request *ends* (`RequestEnd`), as it does
+on `rug ctl cancel`, `R` and quitting. Answered ones are kept, so a late
+`rug ctl wait` still gets its answer.
+_Avoid_: using it for the lines `rug ctl` sends (a *command*).
+
+**Wait** — a `rug ctl wait` that has not been answered (`control::Waiter`), for
+tasks, for requests, or both. It keeps the last state it saw of each task,
+because `x` and `R` can remove a row while it waits.
 
 **Origin** — who started a task: the user (a key, or a headless run) or
-`rug ctl` (`task::Origin`). A cached plan keeps its task's origin
-(`PlanEntry::origin`), because the task's row can be cleared first. An agent
-may cancel only `ctl` tasks, and replace a `user` plan only with `--replace`.
+`rug ctl` (`task::Origin`), including through a request the user approved. A
+cached plan keeps its task's origin and resource counts (`PlanEntry`), because
+the task's row can be cleared first. An agent may cancel only `ctl` tasks, and
+replace a `user` plan only with `--replace`.
 
 **Guest row** — a session module that `rug ctl` added to a session the user
 already had (`SessionModule::guest`), marked `+` on the board. The `Shift` keys
@@ -191,12 +202,12 @@ only arms a `PendingSel`; a drag materializes it; release copies (native
 clipboard plus OSC 52). A plain click never selects, it only clears.
 
 **Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
-`CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`. Mutually exclusive
-by construction. Only a plain `y` confirms one, and not before it has been
+`RequestEnded`, `CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`.
+Mutually exclusive by construction. Only a plain `y` confirms one, and not before it has been
 drawn and input has paused (`ui::ConfirmGuard`). Destructive commands (`ConfirmKind`: apply, destroy,
 init -upgrade, force-unlock) always pass through `Confirm`, which for an apply
 names the cached plan it showed: a different one by the time it is confirmed
-puts the dialog up again. `Quit` is the one
+puts the dialog up again, or ends the request it was for. `Quit` is the one
 modal that can sit over fullscreen output and the state explorer, and it has
 two stages (`App::quit_step`): a confirmation, then — once a shutdown has
 begun — the list of tasks rug is waiting on.
@@ -247,6 +258,10 @@ say so explicitly rather than drifting.
   session with no stdin, so it can neither prompt nor receive a tty-generated
   signal. rug is the only sender, which is what makes "exactly one SIGINT"
   true: terraform treats a second interrupt as an ungraceful stop.
+- **Only a key pressed in the TUI confirms a request.** `rug ctl` can ask for an
+  apply, destroy, `init -upgrade` or force-unlock, never answer for the user,
+  and there is no flag or config field that does. It is a guardrail for an agent
+  using rug as intended, not a security boundary.
 - **Module identity is the path.** Indices into `App::modules` are caches that
   get remapped after a refresh; nothing persists them.
 - **`App` is UI-agnostic.** `ui/` reads its `pub` fields and calls its

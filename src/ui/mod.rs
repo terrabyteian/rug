@@ -34,8 +34,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::app::{
-    App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Screen,
-    SIGNAL_GRACE,
+    App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Request,
+    RequestEnd, RequestState, Screen, SIGNAL_GRACE,
 };
 use crate::control::{Control, ControlStatus};
 use crate::signals::{Signal, Signals};
@@ -103,6 +103,12 @@ fn is_ctrl_c(key: &event::KeyEvent) -> bool {
 /// as the dialogs say, including `Enter` and Ctrl-Y.
 fn is_yes(key: &event::KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('y' | 'Y'))
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+/// The only key that declines a `rug ctl` request: a plain `n` or `N`.
+fn is_no(key: &event::KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('n' | 'N'))
         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
 }
 
@@ -416,10 +422,13 @@ fn handle_key_event<B: ratatui::backend::Backend>(
 
     // Modal overlay intercepts all keys (Quit was handled above): `y` acts on
     // Confirm/CancelTasks/KillTasks/ClearTasks/Reset and anything else
-    // dismisses; Help (any key closes).
+    // dismisses; Help (any key closes). A dismissed `rug ctl` request stays
+    // open: only `n` declines it, so a stray key doesn't answer the agent.
     if let Some(modal) = &app.modal {
         match modal {
             Modal::Confirm(_) if is_yes(&key) => app.confirm_execute(),
+            // On a dialog of the user's own, `n` is any other key.
+            Modal::Confirm(c) if c.request.is_some() && is_no(&key) => app.decline_request(),
             Modal::CancelTasks(_) | Modal::KillTasks(_) if is_yes(&key) => {
                 app.cancel_staged_tasks()
             }
@@ -857,6 +866,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
     // Fullscreen output (Run session) takes over the full window.
     if app.session.as_ref().map(|s| s.fullscreen).unwrap_or(false) {
         run::render_fullscreen_output(f, area, app);
+        render_notice_over_takeover(f, area, app);
         render_quit_over_takeover(f, area, app);
         return;
     }
@@ -878,6 +888,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
                 render_plan_queued_notice(f, area);
             }
         }
+        render_notice_over_takeover(f, area, app);
         render_quit_over_takeover(f, area, app);
         return;
     }
@@ -891,6 +902,11 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
         Some(Modal::Quit) => render_quit_wait(f, area, app),
         Some(Modal::Help) => render_help(f, area, app.screen, &app.control_status),
         Some(Modal::Confirm(confirm)) => render_confirm(f, area, confirm),
+        Some(Modal::RequestEnded(id)) => {
+            if let Some(request) = app.request(*id) {
+                render_request_ended(f, area, request);
+            }
+        }
         Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
         Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
         Some(Modal::ClearTasks) => {
@@ -906,7 +922,8 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
         }
         Some(Modal::Reset) => {
             let (plans, queued, finished) = app.reset_summary();
-            render_reset_confirm(f, area, plans, queued, finished);
+            let requests = app.open_requests().count();
+            render_reset_confirm(f, area, plans, queued, finished, requests);
         }
         None => {}
     }
@@ -959,6 +976,7 @@ const SELECT_HELP: &[(&str, &str)] = &[
     ("p / a", "plan / apply"),
     ("d / U", "destroy / unlock"),
     ("s", "state explorer"),
+    ("o", "review rug ctl request"),
     ("r / R", "refresh / reset"),
     ("? / q", "help / quit"),
 ];
@@ -982,6 +1000,7 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("Y", "copy all output"),
     ("w", "wrap output"),
     ("s", "state explorer"),
+    ("o", "review rug ctl request"),
     ("Esc", "back (tasks run on)"),
     ("? / q", "help / quit"),
 ];
@@ -1196,17 +1215,39 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     let n = confirm.targets.len();
     let noun = if n == 1 { "module" } else { "modules" };
     let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
-    let name_width = confirm
+    // An agent's plan may have run while nobody watched, so what it would
+    // change is part of what is approved. The name gives way to it.
+    let changes: Vec<String> = confirm
         .targets
         .iter()
-        .map(|t| t.module_name.chars().count())
-        .max()
-        .unwrap_or(0);
+        .map(|t| match (confirm.request, t.plan_task) {
+            (Some(_), Some(id)) => {
+                let counts = crate::format_counts(t.plan_changes.as_ref());
+                let counts = if counts.is_empty() {
+                    "changes unknown".to_string()
+                } else {
+                    counts
+                };
+                format!("  plan {id}  {counts}")
+            }
+            _ => String::new(),
+        })
+        .collect();
+    let changes_width = changes.iter().map(|c| c.chars().count()).max().unwrap_or(0);
+    // The widest popup's inside, less the bullet.
+    let name_room = (area.width as usize).saturating_sub(4 + 6 + changes_width);
+    let names: Vec<String> = confirm
+        .targets
+        .iter()
+        .map(|t| widgets::path_tail(&t.module_name, name_room))
+        .collect();
+    let name_width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
 
     let items = confirm
         .targets
         .iter()
-        .map(|target| {
+        .zip(names.iter().zip(changes))
+        .map(|(target, (name, changes))| {
             let (note, color) = match &confirm.kind {
                 ConfirmKind::Apply => match &target.plan_age {
                     Some(age) if !target.plan_targets.is_empty() => (
@@ -1216,6 +1257,7 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
                         ),
                         Color::Yellow,
                     ),
+                    Some(age) if confirm.request.is_some() => (format!(" · {age}"), Color::Green),
                     Some(age) => (format!("  plan from {age}"), Color::Green),
                     None => ("  no prior plan".to_string(), Color::Yellow),
                 },
@@ -1231,7 +1273,8 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
                 ConfirmKind::Destroy | ConfirmKind::InitUpgrade => (String::new(), Color::Reset),
             };
             Line::from(vec![
-                Span::raw(format!("    • {:<name_width$}", target.module_name)),
+                Span::raw(format!("    • {name:<name_width$}")),
+                Span::styled(changes, Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(note, Style::default().fg(color)),
             ])
         })
@@ -1267,8 +1310,25 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
         ));
     }
 
+    // The request's id and where it came from are in the title because that is
+    // the one row that is there at every size.
+    let (title, footer) = match confirm.request {
+        Some(id) => (
+            format!(" {label} · r{id} from rug ctl "),
+            Line::from(vec![
+                Span::styled("  [y] Run", warn.fg(Color::Green)),
+                Span::styled("  [n] Decline", warn),
+                Span::styled("  [any] Later", theme::dim()),
+            ]),
+        ),
+        None => (
+            format!(" Confirm {label} "),
+            confirm_footer("[y] Confirm", Color::Green, "[any] Cancel"),
+        ),
+    };
+
     ConfirmDialog {
-        title: format!(" Confirm {label} "),
+        title,
         border: theme::overlay_border_danger(),
         header: format!("Run {label} on {n} {noun}:"),
         items,
@@ -1277,7 +1337,46 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
             .iter()
             .map(|addr| Line::styled(format!("      • {addr}"), warn))
             .collect(),
-        footer: confirm_footer("[y] Confirm", Color::Green, "[any] Cancel"),
+        footer,
+    }
+    .render(f, area);
+}
+
+/// Tell the user that the request they turned to is over and did nothing.
+fn render_request_ended(f: &mut ratatui::Frame, area: ratatui::layout::Rect, request: &Request) {
+    use ratatui::text::Line;
+
+    let RequestState::Ended(end) = &request.state else {
+        return;
+    };
+    // Short enough for the narrowest terminal.
+    let (why, module) = match end {
+        RequestEnd::PlanChanged(module) => ("Its plan has changed since.", Some(module)),
+        RequestEnd::LockChanged(module) => ("Its lock is gone or has changed.", Some(module)),
+        RequestEnd::ModuleGone(module) => ("The module is gone.", Some(module)),
+        RequestEnd::Withdrawn => ("Taken back through rug ctl.", None),
+        RequestEnd::Reset => ("The session was reset.", None),
+        RequestEnd::Quit => ("rug is closing.", None),
+    };
+    let modules: Vec<&String> = match module {
+        Some(module) => vec![module],
+        None => request.targets.iter().map(|t| &t.name).collect(),
+    };
+    let name_room = (area.width as usize).saturating_sub(4 + 6);
+    ConfirmDialog {
+        title: format!(" {} · r{} from rug ctl ", request.kind.label(), request.id),
+        border: theme::overlay_border_warn(),
+        header: "Request ended. Nothing was run.".to_string(),
+        items: modules
+            .into_iter()
+            .map(|name| Line::from(format!("    • {}", widgets::path_tail(name, name_room))))
+            .collect(),
+        warnings: vec![Line::styled(
+            format!("  {why}"),
+            theme::multi_select_marker(),
+        )],
+        details: Vec::new(),
+        footer: Line::styled("  [any] Close", theme::dim()),
     }
     .render(f, area);
 }
@@ -1415,6 +1514,7 @@ fn render_reset_confirm(
     plans: usize,
     queued: usize,
     finished: usize,
+    requests: usize,
 ) {
     use ratatui::{style::Color, text::Line};
 
@@ -1424,21 +1524,39 @@ fn render_reset_confirm(
 
     let bullet = |text: String| Line::styled(format!("  • {text}"), theme::dim());
 
+    let mut items = vec![
+        bullet(format!("Drop {plans} cached {plan_noun}")),
+        bullet(format!("Cancel {queued} queued {queued_noun}")),
+        bullet(format!("Drop {finished} finished {finished_noun}")),
+        bullet("Clear filter, selection, depth limit".to_string()),
+    ];
+    if requests > 0 {
+        let noun = if requests == 1 { "request" } else { "requests" };
+        items.insert(0, bullet(format!("End {requests} open rug ctl {noun}")));
+    }
+
     ConfirmDialog {
         title: " Reset Session ".to_string(),
         border: theme::overlay_border_warn(),
         header: "Reset session?".to_string(),
-        items: vec![
-            bullet(format!("Drop {plans} cached {plan_noun}")),
-            bullet(format!("Cancel {queued} queued {queued_noun}")),
-            bullet(format!("Drop {finished} finished {finished_noun}")),
-            bullet("Clear filter, selection, depth limit".to_string()),
-        ],
+        items,
         warnings: vec![Line::styled("  Running tasks continue.", theme::dim())],
         details: Vec::new(),
         footer: confirm_footer("[y] Reset", Color::Yellow, "[any] Cancel"),
     }
     .render(f, area);
+}
+
+/// The notice about open requests over a view that takes the whole window, in
+/// its top border. `o` does nothing there: the view has the keys.
+fn render_notice_over_takeover(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
+    let border = ratatui::layout::Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        height: 1,
+        ..area
+    };
+    widgets::request_notice(f, border, app.open_requests().count(), false);
 }
 
 /// The Quit modal over a view that takes the whole window (fullscreen output,
@@ -3235,6 +3353,7 @@ mod tests {
             1,
             vec!["module.net".to_string()],
             Origin::User,
+            None,
         );
 
         // The `P:{age}·T{n}` badge is a wide-tier-only extra (`show_extras`).
@@ -3256,6 +3375,7 @@ mod tests {
             1,
             vec!["module.net".to_string()],
             Origin::User,
+            None,
         );
 
         // The `P:{age}·T{n}` badge only renders once the list is wide enough
@@ -3278,6 +3398,7 @@ mod tests {
             1,
             vec!["module.net".to_string(), "null_resource.a".to_string()],
             Origin::User,
+            None,
         );
 
         app.request_apply_confirm(&[0]);
@@ -4149,10 +4270,12 @@ mod tests {
                 plan_age: None,
                 plan_task: None,
                 plan_targets: Vec::new(),
+                plan_changes: None,
                 lock_id: Some(id.to_string()),
                 lock_who: Some(who.to_string()),
             }],
             plans_changed: false,
+            request: None,
         }
     }
 
@@ -4179,7 +4302,7 @@ mod tests {
             let targets = (0..8).map(|t| format!("null_resource.r{t}")).collect();
             app.engine
                 .plan_cache
-                .register(m.path.clone(), handle, i, targets, Origin::User);
+                .register(m.path.clone(), handle, i, targets, Origin::User, None);
         }
         let all: Vec<usize> = (0..60).collect();
         app.request_apply_confirm(&all);
@@ -4292,5 +4415,173 @@ mod tests {
             assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
             assert!(s.contains("/null"), "filter missing at {w}×{h}\n{s}");
         }
+    }
+
+    // ── Requests from `rug ctl` ──────────────────────────────────────────────
+
+    /// Cache plan 7 for module 0, changing +2 ~0 -1, and ask to apply it.
+    fn request_apply(app: &mut App) {
+        let counts = ResourceCounts {
+            add: 2,
+            destroy: 1,
+            has_summary: true,
+            ..Default::default()
+        };
+        app.engine.plan_cache.register(
+            app.modules[0].path.clone(),
+            crate::plan_cache::PlanHandle::anonymous().unwrap(),
+            7,
+            Vec::new(),
+            Origin::Ctl,
+            Some(counts),
+        );
+        let target = app.request_target(&ConfirmKind::Apply, 0).unwrap();
+        app.add_request(ConfirmKind::Apply, vec![target]);
+    }
+
+    /// The notice is on every screen at every size, whatever else is in the
+    /// header, and names `o` only where `o` works.
+    #[test]
+    fn open_requests_are_announced_on_every_screen() {
+        let mut app = demo_app(3);
+        make_session(&mut app);
+        attach_board_tasks(&mut app);
+        request_apply(&mut app);
+        for screen in [Screen::Select, Screen::Run] {
+            app.screen = screen;
+            for &(w, h) in SIZES {
+                let s = render_to_string(&mut app, w, h);
+                let header = s.lines().next().unwrap();
+                assert!(
+                    header.contains(" 1 request · o"),
+                    "{screen:?} {w}×{h}: {header}"
+                );
+                assert_eq!(header.contains("o to review"), w >= 78, "{header}");
+            }
+        }
+        app.session.as_mut().unwrap().fullscreen = true;
+        let mut explorer = demo_explorer_app();
+        request_apply(&mut explorer);
+        for app in [&mut app, &mut explorer] {
+            for &(w, h) in SIZES {
+                let s = render_to_string(app, w, h);
+                assert!(s.lines().next().unwrap().contains(" 1 request waiting "));
+            }
+        }
+        app.end_open_requests(RequestEnd::Reset);
+        assert!(!render_to_string(&mut app, 120, 35).contains("request"));
+    }
+
+    /// Whoever presses `y` has to see where the request came from, which plan
+    /// it is and what that would change, at every size and under any name.
+    #[test]
+    fn a_request_dialog_shows_what_is_approved() {
+        let mut app = demo_app(1);
+        app.modules[0].display_name = format!("{}/leaf", "deep/".repeat(12));
+        request_apply(&mut app);
+        app.open_oldest_request();
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in [
+                "APPLY · r1 from rug ctl",
+                "leaf",
+                "plan 7  +2 ~0 -1",
+                "[y] Run",
+                "[n] Decline",
+                "[any] Later",
+            ] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+        // A dialog of the user's own is as it was.
+        app.request_apply_confirm(&[0]);
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(
+            s.contains("Confirm APPLY") && s.contains("[any] Cancel"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn an_ended_request_says_so_at_all_sizes() {
+        let mut app = demo_app(1);
+        request_apply(&mut app);
+        app.engine.plan_cache.clear();
+        app.open_oldest_request();
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in [
+                "Nothing was run.",
+                "mod0",
+                "Its plan has changed",
+                "[any] Close",
+            ] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+    }
+
+    /// `n` declines and `y` runs. Any other key puts the request back, and
+    /// neither answers it in the burst that opened it.
+    #[tokio::test]
+    async fn only_y_and_n_answer_a_request() {
+        let open = |l: &Loop| l.app.open_requests().count() == 1;
+        let ctrl = KeyModifiers::CONTROL;
+        for (code, modifiers) in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('o'), KeyModifiers::NONE),
+            (KeyCode::Char('x'), KeyModifiers::NONE),
+            (KeyCode::Char('y'), ctrl),
+            (KeyCode::Char('n'), ctrl),
+            (KeyCode::Char('n'), KeyModifiers::NONE),
+            (KeyCode::Char('y'), KeyModifiers::NONE),
+        ] {
+            let mut l = Loop::new();
+            request_apply(&mut l.app);
+            l.type_burst("onyn");
+            l.pass().unwrap();
+            assert!(l.confirming() && open(&l), "the burst answered it");
+            // Drawn, and then left alone for long enough.
+            l.pass().unwrap();
+            std::thread::sleep(CONFIRM_SETTLE);
+
+            l.send(code, modifiers);
+            l.pass().unwrap();
+            assert!(l.app.modal.is_none(), "{code:?}");
+            let state = &l.app.requests[0].state;
+            match (code, modifiers.is_empty()) {
+                (KeyCode::Char('y'), true) => assert_eq!(*state, RequestState::Approved(vec![0])),
+                (KeyCode::Char('n'), true) => assert_eq!(*state, RequestState::Declined),
+                _ => assert!(open(&l), "{code:?} answered the request"),
+            }
+            assert_eq!(
+                l.app.engine.tasks.is_empty(),
+                *state != RequestState::Approved(vec![0])
+            );
+        }
+    }
+
+    /// `n` on a dialog the user staged is just another key.
+    #[test]
+    fn n_still_cancels_the_users_own_dialog() {
+        let mut l = Loop::new();
+        request_apply(&mut l.app);
+        l.app.request_destroy_confirm(&[1]);
+        l.type_burst("n");
+        l.pass().unwrap();
+        assert!(l.app.modal.is_none());
+        assert_eq!(l.app.open_requests().count(), 1);
+    }
+
+    /// Where `o` does nothing, it opens nothing behind the view either.
+    #[test]
+    fn o_does_nothing_under_fullscreen_output() {
+        let mut l = Loop::new();
+        request_apply(&mut l.app);
+        l.app.session.as_mut().unwrap().fullscreen = true;
+        l.type_burst("o");
+        l.pass().unwrap();
+        assert!(l.app.modal.is_none());
     }
 }

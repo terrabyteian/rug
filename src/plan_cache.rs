@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::task::Origin;
+use crate::task::{Origin, ResourceCounts};
 
 /// A nameless file holding terraform plan bytes.
 ///
@@ -86,6 +86,10 @@ pub struct PlanEntry {
     /// Resource addresses this plan was scoped to via `-target=`. Empty for a
     /// full (non-targeted) plan.
     pub targets: Vec<String>,
+    /// What the plan would change; `None` if it printed no summary. Kept here
+    /// for the same reason as `origin`: whoever approves the plan has to see
+    /// it, cleared row or not.
+    pub changes: Option<ResourceCounts>,
 }
 
 impl PlanEntry {
@@ -127,6 +131,7 @@ impl PlanCache {
         task_id: usize,
         targets: Vec<String>,
         origin: Origin,
+        changes: Option<ResourceCounts>,
     ) {
         self.entries.insert(
             module_path,
@@ -136,6 +141,7 @@ impl PlanCache {
                 origin,
                 created_at: Instant::now(),
                 targets,
+                changes,
             },
         );
     }
@@ -173,7 +179,7 @@ mod tests {
 
         // Full plan: empty targets → not targeted.
         let handle = PlanHandle::anonymous().unwrap();
-        cache.register(module.clone(), handle, 1, Vec::new(), Origin::User);
+        cache.register(module.clone(), handle, 1, Vec::new(), Origin::User, None);
         let entry = cache.get(&module).unwrap();
         assert!(entry.targets.is_empty());
         assert!(!entry.is_targeted());
@@ -186,6 +192,7 @@ mod tests {
             2,
             vec!["module.net".to_string(), "null_resource.a".to_string()],
             Origin::User,
+            None,
         );
         let entry = cache.get(&module).unwrap();
         assert!(entry.is_targeted());
@@ -234,6 +241,7 @@ mod tests {
             1,
             Vec::new(),
             Origin::User,
+            None,
         );
 
         let taken = cache.take(&module).unwrap();

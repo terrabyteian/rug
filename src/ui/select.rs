@@ -13,7 +13,7 @@ use ratatui::{
 use crate::app::{App, Modal, Screen};
 use crate::ui::keybar::render_keybar;
 use crate::ui::theme;
-use crate::ui::widgets::{count_spans, module_spans, path_tail, screen_title};
+use crate::ui::widgets::{count_spans, module_spans, path_tail, request_notice, screen_title};
 use crate::ui::ScreenAction;
 
 /// Render the Select screen into `area`, recording the list viewport height for
@@ -194,6 +194,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
+    let header1 = request_notice(f, header1, app.open_requests().count(), true);
     f.buffer_mut().set_style(header1, theme::bar());
     let mut title = screen_title("Select");
     let mut width =
@@ -327,6 +328,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
         // Refresh / reset.
         KeyCode::Char('r') => app.refresh_modules(),
         KeyCode::Char('R') => app.request_reset_confirm(),
+
+        // Review what `rug ctl` asked for.
+        KeyCode::Char('o') => app.open_oldest_request(),
 
         // State explorer for the highlighted module.
         KeyCode::Char('s') => {

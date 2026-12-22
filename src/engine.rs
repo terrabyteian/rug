@@ -277,6 +277,7 @@ impl TaskEngine {
                                 task.id,
                                 task.targets.clone(),
                                 task.origin,
+                                task.resource_counts.clone().filter(|c| c.has_summary),
                             ));
                         }
                     }
@@ -292,9 +293,9 @@ impl TaskEngine {
                 }
 
                 // Register the plan now that the mutable borrow is released.
-                if let Some((mp, handle, plan_task_id, plan_targets, origin)) = plan_to_register {
+                if let Some((mp, handle, id, targets, origin, changes)) = plan_to_register {
                     self.plan_cache
-                        .register(mp, handle, plan_task_id, plan_targets, origin);
+                        .register(mp, handle, id, targets, origin, changes);
                 }
 
                 // Dequeue the next task for this module, or mark it idle.

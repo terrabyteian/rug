@@ -236,24 +236,30 @@ started that way.
 
 `rug ctl` lets a coding agent, or a script, work with a rug that you have open
 in another terminal. It can see what ran, wait for it, and start plans and
-inits on your board. It can't apply, destroy, upgrade or unlock anything.
+inits on your board. It can also ask to apply, destroy, upgrade or unlock, but
+none of that runs until you approve it in rug.
 
 ```sh
 rug ctl modules                      # module names, latest tasks, cached plans
 rug ctl plan platform/networking platform/networking/subnets --show --wait
 rug ctl output platform/networking   # what the module's latest task printed
+rug ctl apply 1 --wait               # ask you to apply plan 1, and wait for it
 ```
 
 | Command | What it does |
 |---|---|
 | `ready` | Wait until a rug for this project is open (`--timeout`, 10 seconds by default) |
-| `status` | Show the active tasks and cached plans, with their ids |
+| `status` | Show the active tasks, cached plans and open requests, with their ids |
 | `modules` | List the modules, each with its latest task and cached plan |
 | `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
-| `wait <task id>…` | Wait for tasks to finish. `--timeout` stops the waiting, not the tasks |
+| `wait <id>…` | Wait for tasks to finish, or for you to answer requests and for what they start. `--timeout` stops the waiting, nothing else |
 | `plan <module>…` | Plan, caching each plan for a later apply. `--replace` is needed to replace a plan you made |
 | `init <module>…` | Run `init` |
-| `cancel <task id>…` | Interrupt tasks that `rug ctl` started |
+| `apply <plan id>…` | Ask you to apply exactly these cached plans |
+| `destroy <module>…` | Ask you to destroy |
+| `init --upgrade <module>…` | Ask you to run `init -upgrade` |
+| `unlock <module>…` | Ask you to force-unlock |
+| `cancel <id>…` | Interrupt tasks that `rug ctl` started, or take back requests |
 | `show <module>` | Put the module's output on your screen |
 
 `plan` and `init` print the new task ids and return at once. `--wait` waits for
@@ -264,8 +270,26 @@ a running one, refuses the whole command and starts nothing.
 Module names are exactly as `rug ctl modules` prints them. `--json` prints the
 answer as one JSON value, and escape codes are always removed from task output.
 
+**Requests.** `apply`, `destroy`, `init --upgrade` and `unlock` run nothing.
+Each makes a request with an id such as `r3`, and rug's header shows
+`1 request · o to review`. Nothing pops up over your work.
+
+1. On Select or Run, `o` opens the oldest request in the usual confirm dialog.
+   For an apply it shows each plan's id and what the plan would change.
+2. `y` runs it, `n` declines it, and any other key closes the dialog and leaves
+   the request open.
+
+A request is for the plan it named. If that plan is no longer the cached one
+when you press `o` or `y`, the request ends, nothing runs, and both you and the
+agent are told. The same goes for an unlock whose lock is gone or is another
+one. A request stays open when the command that made it stops or times out;
+asking for the same thing again returns the open request. Resetting the session
+(`R`) or leaving rug ends open requests.
+
 **What stays yours:**
 
+- **Approval.** Only a key you press in rug approves a request. `rug ctl` has no
+  way to skip that.
 - **Your plans.** `plan` refuses a module whose cached plan you made, or whose
   plan you are still running, unless it is given `--replace`.
 - **Your tasks.** `cancel` only interrupts tasks started through `rug ctl`. It
@@ -286,11 +310,12 @@ before `ctl`), otherwise one started above or below it. If several match,
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Done, and for `wait` or `--wait` every task succeeded |
-| `1` | A task failed or was cancelled, or rug refused the command |
+| `0` | Done, and for `wait` or `--wait` every task succeeded and every request was approved |
+| `1` | A task failed or was cancelled, a request ended without an answer, or rug refused the command |
 | `2` | Invalid command line |
 | `3` | No rug is open for this project, several are, or it can't be reached |
-| `5` | The wait timed out; the tasks are still running |
+| `4` | You declined the request |
+| `5` | The wait timed out; tasks are still running and requests still open |
 
 rug listens on a socket in `/tmp/rug-<uid>/` that only your user can open. The
 help overlay (`?`) shows whether agent control is on. Set `control = false` in
@@ -388,7 +413,8 @@ The output pane still follows the highlighted row.
 Only `y` confirms a dialog; any other key, `Enter` included, backs out. Keys
 that arrive before a dialog has been on screen for a moment are dropped, and
 pasted text only goes into a filter, so neither a paste nor a fast burst of
-keys can confirm something you have not seen.
+keys can confirm something you have not seen. On a [request](#agent-control)
+from `rug ctl`, `n` declines it and any other key leaves it open.
 
 **Select screen**
 
@@ -410,6 +436,7 @@ keys can confirm something you have not seen.
 | `p` / `a` | Plan / apply |
 | `d` / `U` | Destroy / force-unlock |
 | `s` | State explorer for the highlighted module |
+| `o` | Review the oldest request from [`rug ctl`](#agent-control) |
 | `r` / `R` | Refresh modules / reset session |
 | `?` | Help |
 | `q` / `Ctrl-C` | Quit — asks first while tasks are running ([Quitting](#quitting)) |
@@ -437,6 +464,7 @@ keys can confirm something you have not seen.
 | `Enter` | Fullscreen output |
 | `w` | Toggle output wrap |
 | `s` | State explorer for the highlighted module |
+| `o` | Review the oldest request from [`rug ctl`](#agent-control) |
 | `Esc` | Clear an active selection, then back to Select / exit fullscreen |
 | `?` | Help |
 | `q` / `Ctrl-C` | Quit — asks first while tasks are running ([Quitting](#quitting)) |

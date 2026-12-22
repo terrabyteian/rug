@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::control::{
-    CancelInfo, Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, Refusal, ShowInfo,
-    StartedInfo, StatusInfo, TaskInfo, WaitInfo,
+    CancelInfo, Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, Refusal, RequestInfo,
+    RequestStatus, RequestedInfo, ShowInfo, StartedInfo, StatusInfo, TaskInfo, WaitInfo,
 };
 use crate::control_socket::{self, Instance};
 use crate::task::{Origin, TaskStatus};
@@ -48,7 +48,7 @@ enum CtlCommand {
         #[arg(long, value_name = "SECONDS", default_value_t = 10)]
         timeout: u64,
     },
-    /// Show the active tasks and cached plans.
+    /// Show the active tasks, cached plans and open requests.
     Status,
     /// List the modules, each with its latest task and cached plan.
     Modules,
@@ -67,13 +67,15 @@ enum CtlCommand {
         #[arg(long, conflicts_with = "tail")]
         all: bool,
     },
-    /// Wait for tasks to finish.
+    /// Wait for tasks to finish, or for the user to answer requests. An
+    /// approved request is waited for until its tasks finish.
     Wait {
-        /// Task ids, as `rug ctl status` prints them.
-        #[arg(required = true, value_name = "TASK")]
-        ids: Vec<usize>,
+        /// Task ids, or request ids such as r3.
+        #[arg(required = true, value_name = "ID", value_parser = parse_id)]
+        ids: Vec<Id>,
 
-        /// Stop waiting after this many seconds. The tasks keep running.
+        /// Stop waiting after this many seconds. Tasks keep running and
+        /// requests stay open.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
@@ -96,15 +98,47 @@ enum CtlCommand {
         #[arg(required = true, value_name = "MODULE")]
         modules: Vec<String>,
 
+        /// Run `init -upgrade`. The user has to approve it in rug.
+        #[arg(long, conflicts_with = "show")]
+        upgrade: bool,
+
         #[command(flatten)]
         started: StartedArgs,
     },
-    /// Interrupt tasks started through `rug ctl`. Tasks the user started are
-    /// theirs to cancel.
+    /// Ask the user to apply cached plans. They approve it in rug.
+    Apply {
+        /// Plan ids, as `rug ctl status` prints them. Exactly these plans are
+        /// applied, or nothing is.
+        #[arg(required = true, value_name = "PLAN", value_parser = parse_plan_id)]
+        plans: Vec<usize>,
+
+        #[command(flatten)]
+        wait: WaitArgs,
+    },
+    /// Ask the user to destroy modules. They approve it in rug.
+    Destroy {
+        /// Module names, as `rug ctl modules` prints them.
+        #[arg(required = true, value_name = "MODULE")]
+        modules: Vec<String>,
+
+        #[command(flatten)]
+        wait: WaitArgs,
+    },
+    /// Ask the user to force-unlock modules. They approve it in rug.
+    Unlock {
+        /// Module names, as `rug ctl modules` prints them.
+        #[arg(required = true, value_name = "MODULE")]
+        modules: Vec<String>,
+
+        #[command(flatten)]
+        wait: WaitArgs,
+    },
+    /// Interrupt tasks started through `rug ctl`, or take back requests.
+    /// Tasks the user started are theirs to cancel.
     Cancel {
-        /// Task ids.
-        #[arg(required = true, value_name = "TASK")]
-        ids: Vec<usize>,
+        /// Task ids, or request ids such as r3.
+        #[arg(required = true, value_name = "ID", value_parser = parse_id)]
+        ids: Vec<Id>,
     },
     /// Put a module's output on the user's screen, unless they are busy.
     Show {
@@ -121,25 +155,65 @@ struct StartedArgs {
     #[arg(long)]
     show: bool,
 
-    /// Wait for the tasks to finish, and exit as `rug ctl wait` would.
+    #[command(flatten)]
+    wait: WaitArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct WaitArgs {
+    /// Wait until it is done, and exit as `rug ctl wait` would.
     #[arg(long)]
     wait: bool,
 
-    /// With --wait, stop waiting after this many seconds. The tasks keep
-    /// running.
+    /// With --wait, stop waiting after this many seconds. Tasks keep running
+    /// and requests stay open.
     #[arg(long, value_name = "SECONDS", requires = "wait")]
     timeout: Option<u64>,
+}
+
+/// What `wait` and `cancel` take: `12` is a task, `r3` a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Id {
+    Task(usize),
+    Request(usize),
+}
+
+fn parse_id(id: &str) -> Result<Id, String> {
+    let parsed = match id.strip_prefix('r') {
+        Some(request) => request.parse().map(Id::Request),
+        None => id.parse().map(Id::Task),
+    };
+    parsed.map_err(|_| "not a task id such as 12, or a request id such as r3".to_string())
+}
+
+fn parse_plan_id(id: &str) -> Result<usize, String> {
+    id.parse()
+        .map_err(|_| "not a plan id; `rug ctl status` lists the cached plans".to_string())
+}
+
+/// Task ids and request ids, apart.
+fn split_ids(ids: &[Id]) -> (Vec<usize>, Vec<usize>) {
+    let (mut tasks, mut requests) = (Vec::new(), Vec::new());
+    for id in ids {
+        match id {
+            Id::Task(id) => tasks.push(*id),
+            Id::Request(id) => requests.push(*id),
+        }
+    }
+    (tasks, requests)
 }
 
 /// What the exit code tells the caller. `2`, a bad command line, is clap's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Ok = 0,
-    /// A task did not succeed, or rug refused.
+    /// A task did not succeed, a request ended unanswered, or rug refused.
     Failed = 1,
     /// No rug to talk to, or no telling which.
     NoRug = 3,
-    /// Stopped waiting; the tasks run on.
+    /// The user said no.
+    Declined = 4,
+    /// Stopped waiting; tasks run on and requests stay open.
     TimedOut = 5,
 }
 
@@ -217,7 +291,8 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
             Ok(Exit::Ok)
         }
         CtlCommand::Wait { ids, timeout } => {
-            let (answer, info) = wait_for(&rug, ids, *timeout).map_err(failed)?;
+            let (tasks, requests) = split_ids(ids);
+            let (answer, info) = wait_for(&rug, tasks, requests, *timeout).map_err(failed)?;
             if args.json {
                 emit(&answer.to_string());
             } else {
@@ -237,19 +312,49 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
             };
             started_tasks(&rug, ask(command)?, started, args.json)
         }
-        CtlCommand::Init { modules, started } => {
+        CtlCommand::Init {
+            modules,
+            upgrade: true,
+            started,
+        } => {
+            let modules = module_names(modules);
+            let answer = ask(Command::InitUpgrade { modules })?;
+            requested(&rug, answer, &started.wait, args.json)
+        }
+        CtlCommand::Init {
+            modules,
+            upgrade: false,
+            started,
+        } => {
             let command = Command::Init {
                 modules: module_names(modules),
                 show: started.show,
             };
             started_tasks(&rug, ask(command)?, started, args.json)
         }
+        CtlCommand::Apply { plans, wait } => {
+            let plans = plans.clone();
+            let answer = ask(Command::Apply { plans })?;
+            requested(&rug, answer, wait, args.json)
+        }
+        CtlCommand::Destroy { modules, wait } => {
+            let modules = module_names(modules);
+            let answer = ask(Command::Destroy { modules })?;
+            requested(&rug, answer, wait, args.json)
+        }
+        CtlCommand::Unlock { modules, wait } => {
+            let modules = module_names(modules);
+            let answer = ask(Command::Unlock { modules })?;
+            requested(&rug, answer, wait, args.json)
+        }
         CtlCommand::Cancel { ids } => {
-            let answer = ask(Command::Cancel { ids: ids.clone() })?;
+            let (ids, requests) = split_ids(ids);
+            let answer = ask(Command::Cancel { ids, requests })?;
             if args.json {
                 emit(&answer.to_string());
             } else {
                 let info: CancelInfo = parse(answer).map_err(failed)?;
+                print_lines(request_lines(&info.requests));
                 print_lines(task_lines(&info.tasks));
             }
             Ok(Exit::Ok)
@@ -269,14 +374,16 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
     }
 }
 
-/// Wait in rug for tasks to finish: the answer as it came, and as read.
+/// Wait in rug for tasks and requests: the answer as it came, and as read.
 fn wait_for(
     rug: &Instance,
-    ids: &[usize],
+    ids: Vec<usize>,
+    requests: Vec<usize>,
     timeout: Option<u64>,
 ) -> Result<(Value, WaitInfo), Refusal> {
     let command = Command::Wait {
-        ids: ids.to_vec(),
+        ids,
+        requests,
         timeout_secs: timeout,
     };
     // rug keeps the time, so that it can say how far the tasks got.
@@ -300,7 +407,7 @@ fn started_tasks(
             warn(&format!("rug ctl: not shown: {}", refusal.message));
         }
     }
-    if !args.wait {
+    if !args.wait.wait {
         if json {
             emit(&answer.to_string());
         } else {
@@ -309,13 +416,49 @@ fn started_tasks(
         return Ok(Exit::Ok);
     }
 
-    let ids: Vec<usize> = info.tasks.iter().map(|t| t.id).collect();
-    let (mut waited, done) = wait_for(rug, &ids, args.timeout).map_err(failed)?;
+    let ids = info.tasks.iter().map(|t| t.id).collect();
+    let (mut waited, done) = wait_for(rug, ids, Vec::new(), args.wait.timeout).map_err(failed)?;
     if json {
         // One value, so the screen not moving is not lost by waiting.
         if let Some(refusal) = info.not_shown {
             waited["not_shown"] = json!(refusal);
         }
+        emit(&waited.to_string());
+    } else {
+        print_lines(wait_lines(&done));
+    }
+    Ok(wait_exit(&done))
+}
+
+/// Report a request, and wait for the user's answer and what it starts if
+/// asked.
+fn requested(
+    rug: &Instance,
+    answer: Value,
+    args: &WaitArgs,
+    json: bool,
+) -> Result<Exit, (Exit, Refusal)> {
+    let failed = |refusal| (Exit::Failed, refusal);
+    let RequestedInfo { request } = parse(answer.clone()).map_err(failed)?;
+    if !args.wait {
+        if json {
+            emit(&answer.to_string());
+        } else {
+            print_lines(request_lines(&[request]));
+        }
+        return Ok(Exit::Ok);
+    }
+
+    // Said before the wait, with --json too: a caller that is cut off needs
+    // the id to pick the wait up again.
+    let id = &request.id;
+    warn(&format!("rug ctl: {id} {WAITING_FOR_USER}"));
+    let requests = match parse_id(id) {
+        Ok(Id::Request(id)) => vec![id],
+        _ => return Err(failed(Refusal::new("bad_answer", format!("request {id}")))),
+    };
+    let (waited, done) = wait_for(rug, Vec::new(), requests, args.timeout).map_err(failed)?;
+    if json {
         emit(&waited.to_string());
     } else {
         print_lines(wait_lines(&done));
@@ -545,6 +688,50 @@ fn status_lines(info: &StatusInfo) -> Vec<String> {
             .map(|p| (p.module.as_str(), describe_plan(p)))
             .collect(),
     ));
+
+    if !info.requests.is_empty() {
+        lines.push(format!("open requests: {}", info.requests.len()));
+        lines.extend(request_lines(&info.requests));
+    }
+    lines
+}
+
+/// What an open request needs, for whoever reads the output.
+const WAITING_FOR_USER: &str = "is waiting for the user: `o` in rug opens it";
+
+/// `  request r3  apply  open  apps/api (plan 5)`, and under it what there is
+/// to say about its state.
+fn request_lines(requests: &[RequestInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for request in requests {
+        let modules: Vec<String> = request
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, name)| match request.plans.get(i) {
+                Some(plan) => format!("{name} (plan {plan})"),
+                None => name.clone(),
+            })
+            .collect();
+        let state = match request.state {
+            RequestStatus::Open => "open",
+            RequestStatus::Approved => "approved",
+            RequestStatus::Declined => "declined",
+            RequestStatus::Ended => "ended",
+        };
+        lines.push(format!(
+            "  request {}  {}  {state}  {}",
+            request.id,
+            request.command,
+            modules.join(", ")
+        ));
+        if request.state == RequestStatus::Open {
+            lines.push(format!("      {} {WAITING_FOR_USER}", request.id));
+        }
+        if let Some(reason) = &request.reason {
+            lines.push(format!("      {}: {}", reason.code, reason.message));
+        }
+    }
     lines
 }
 
@@ -591,20 +778,26 @@ fn wait_lines(info: &WaitInfo) -> Vec<String> {
         rows.map(|t| (t.module.as_str(), describe_task(t)))
             .collect(),
     );
-    let mut lines = Vec::new();
+    let mut lines = request_lines(&info.requests);
     for (task, row) in info.tasks.iter().zip(rows) {
         lines.push(row);
         lines.extend(task.output_tail.iter().map(|l| format!("      {l}")));
     }
     if info.timed_out {
-        lines.push("timed out; the unfinished tasks are still running".to_string());
+        let rest = "unfinished tasks keep running and open requests stay open";
+        lines.push(format!("timed out; {rest}"));
     }
     lines
 }
 
 fn wait_exit(info: &WaitInfo) -> Exit {
+    let any = |state| info.requests.iter().any(|r| r.state == state);
     if info.timed_out {
         Exit::TimedOut
+    } else if any(RequestStatus::Declined) {
+        Exit::Declined
+    } else if any(RequestStatus::Ended) {
+        Exit::Failed
     } else if info.tasks.iter().all(|t| t.status == TaskStatus::Success) {
         Exit::Ok
     } else {
@@ -694,7 +887,11 @@ mod tests {
     fn wait_exit_codes() {
         let exit = |timed_out, statuses: &[TaskStatus]| {
             let tasks = statuses.iter().map(|s| task(1, s.clone())).collect();
-            wait_exit(&WaitInfo { timed_out, tasks })
+            wait_exit(&WaitInfo {
+                timed_out,
+                requests: Vec::new(),
+                tasks,
+            })
         };
         use TaskStatus::*;
         assert_eq!(exit(false, &[Success, Success]), Exit::Ok);
@@ -717,6 +914,7 @@ mod tests {
         failed.output_tail = vec!["Error: nope".to_string()];
         let info = WaitInfo {
             timed_out: false,
+            requests: Vec::new(),
             tasks: vec![planned, failed],
         };
         let info: WaitInfo = parse(serde_json::to_value(&info).unwrap()).unwrap();
@@ -763,5 +961,62 @@ mod tests {
                 "  m5  task 5  plan  running  0.4s",
             ]
         );
+    }
+
+    fn request(state: RequestStatus) -> RequestInfo {
+        RequestInfo {
+            id: "r3".to_string(),
+            command: "apply".to_string(),
+            modules: vec!["apps/api".to_string()],
+            plans: vec![5],
+            state,
+            tasks: Vec::new(),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn request_answers_have_their_own_exit_codes() {
+        let exit = |timed_out, state, statuses: &[TaskStatus]| {
+            wait_exit(&WaitInfo {
+                timed_out,
+                requests: vec![request(state)],
+                tasks: statuses.iter().map(|s| task(1, s.clone())).collect(),
+            })
+        };
+        use RequestStatus::*;
+        assert_eq!(exit(false, Approved, &[TaskStatus::Success]), Exit::Ok);
+        assert_eq!(exit(false, Approved, &[TaskStatus::Failed]), Exit::Failed);
+        assert_eq!(exit(false, Declined, &[]), Exit::Declined);
+        assert_eq!(exit(false, Ended, &[]), Exit::Failed);
+        assert_eq!(exit(true, Open, &[]), Exit::TimedOut);
+    }
+
+    #[test]
+    fn request_lines_say_what_happens_next() {
+        assert_eq!(
+            request_lines(&[request(RequestStatus::Open)]),
+            [
+                "  request r3  apply  open  apps/api (plan 5)",
+                "      r3 is waiting for the user: `o` in rug opens it",
+            ]
+        );
+        let mut ended = request(RequestStatus::Ended);
+        ended.reason = Some(Refusal::new("reset", "why"));
+        assert_eq!(request_lines(&[ended])[1], "      reset: why");
+    }
+
+    #[test]
+    fn ids_and_flags_parse() {
+        assert_eq!(parse_id("12"), Ok(Id::Task(12)));
+        assert_eq!(parse_id("r3"), Ok(Id::Request(3)));
+        for bad in ["", "r", "3r", "rr3", "apps/api"] {
+            assert!(parse_id(bad).is_err(), "{bad:?}");
+        }
+        let ok = |line: &str| CtlArgs::try_parse_from(line.split(' ')).is_ok();
+        assert!(ok("ctl apply 1 2 --wait --timeout 5"));
+        assert!(!ok("ctl apply apps/api"), "a plan, not a module");
+        assert!(ok("ctl init a --upgrade --wait"));
+        assert!(!ok("ctl init a --upgrade --show"), "nothing to show yet");
     }
 }
