@@ -19,8 +19,8 @@ pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Skip ignored directories.
-            if e.file_type().is_dir() {
+            // Skip ignored directories, but never the root: it was asked for.
+            if e.depth() > 0 && e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
                 return !ignore.contains(name.as_ref());
             }
@@ -447,5 +447,27 @@ mod tests {
     fn malformed_tf_json_is_library() {
         let tmp = dir_with("main.tf.json", "{ not json");
         assert_eq!(classify_dir(tmp.path()), Some(ModuleKind::Library));
+    }
+
+    /// `ignore_dirs` prunes the walk; it does not veto where the walk starts.
+    #[test]
+    fn a_root_named_like_an_ignored_directory_is_still_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("legacy");
+        for dir in [root.join("app"), root.join("app/legacy")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("main.tf"), "").unwrap();
+            std::fs::write(dir.join(".terraform.lock.hcl"), "").unwrap();
+        }
+        let config = Config {
+            ignore_dirs: vec!["legacy".to_string()],
+            ..Default::default()
+        };
+        let names: Vec<String> = discover(&root, &config)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.display_name)
+            .collect();
+        assert_eq!(names, ["app"]);
     }
 }

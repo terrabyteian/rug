@@ -85,6 +85,7 @@ impl ResourceCounts {
 /// Handles:
 ///   "No changes. ..."
 ///   "Plan: N to add, N to change, N to destroy[, N to move][, N to import][, N to forget]."
+///     optionally followed by " Actions: N to invoke." on the same line (terraform 1.14+)
 ///   "Apply complete! Resources: N added, N changed, N destroyed[, ...]."
 ///   "Destroy complete! Resources: N destroyed."
 ///
@@ -125,14 +126,15 @@ pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
     None
 }
 
-/// Parse a comma-separated list of count segments.
+/// Parse a comma-separated list of count segments. A full stop ends a segment
+/// too: another sentence can follow on the line (`3 to destroy. Actions: …`),
+/// and taking it for part of the last count would lose what is destroyed.
 ///
 /// `sep` is the word between the number and the verb (e.g. "to" for plan).
 /// Pass `""` for apply/destroy format where number immediately precedes the verb.
 fn parse_segment(text: &str, sep: &str) -> ResourceCounts {
     let mut counts = ResourceCounts::default();
-    for part in text.split(',') {
-        let part = part.trim().trim_end_matches('.');
+    for part in text.split([',', '.']) {
         let tokens: Vec<&str> = part.split_whitespace().collect();
         let (n_str, verb) = if sep.is_empty() {
             // "N verb" — apply/destroy format
@@ -327,5 +329,18 @@ mod tests {
         assert!(parse_counts_from_line("Terraform will perform the following actions:").is_none());
         // Provisioner output that happens to use the word.
         assert!(parse_counts_from_line("x (local-exec): Resources: 9 added").is_none());
+    }
+
+    /// Terraform 1.14 adds its actions to the summary line. They are not
+    /// resources, and must not hide the count in front of them.
+    #[test]
+    fn an_actions_suffix_does_not_hide_the_destroy_count() {
+        for line in [
+            "Plan: 1 to add, 2 to change, 3 to destroy. Actions: 4 to invoke.",
+            "Apply complete! Resources: 1 added, 2 changed, 3 destroyed. Actions: 4 invoked.",
+        ] {
+            let counts = parse_counts_from_line(line).unwrap();
+            assert_eq!((counts.add, counts.change, counts.destroy), (1, 2, 3));
+        }
     }
 }

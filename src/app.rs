@@ -878,12 +878,10 @@ impl App {
         Some((frame, task.command.clone()))
     }
 
-    /// Resource counts from the plan currently cached for `path` (looked up via
-    /// the cache entry's owning task), if that task recorded a summary.
+    /// Resource counts of the plan currently cached for `path`, if it printed a
+    /// summary. From the cache entry, as the task's row can be cleared first.
     pub fn ready_plan_counts(&self, path: &Path) -> Option<&ResourceCounts> {
-        let entry = self.engine.plan_cache.get(path)?;
-        let task = self.engine.task(entry.task_id)?;
-        task.resource_counts.as_ref()
+        self.engine.plan_cache.get(path)?.changes.as_ref()
     }
 
     // ── Run session ──────────────────────────────────────────────────────────
@@ -1872,7 +1870,10 @@ impl App {
     }
 
     /// Detect a lock for a module by parsing the output of its most recent
-    /// terminal task that contains a "Lock Info:" block.
+    /// terminal task that contains a "Lock Info:" block, unless a later task
+    /// shows that lock to be gone: it was force-unlocked, or an apply or destroy
+    /// got the lock for itself. A plan that worked shows nothing, because plans
+    /// are often run with `-lock=false`.
     ///
     /// Used as a fallback for remote/S3 backends that don't write a local
     /// `.lock.info` file but do print the lock details to stdout/stderr when
@@ -1884,11 +1885,16 @@ impl App {
             .iter()
             .filter(|t| &t.module_path == module_path && t.status.is_terminal())
             .filter_map(|t| {
+                let lock_gone = t.status == TaskStatus::Success
+                    && matches!(t.command.as_str(), "force-unlock" | "apply" | "destroy");
+                if lock_gone {
+                    return Some((t.finished_at, None));
+                }
                 let lock = parse_lock_from_output(&t.output_lines)?;
-                Some((t.finished_at, lock))
+                Some((t.finished_at, Some(lock)))
             })
             .max_by_key(|(fa, _)| *fa)
-            .map(|(_, lock)| lock)
+            .and_then(|(_, lock)| lock)
     }
 
     /// Stage `force-unlock` for confirmation.
@@ -2225,6 +2231,20 @@ impl App {
     pub fn state_explorer_deactivate_filter(&mut self) {
         if let Some(explorer) = &mut self.state_explorer {
             explorer.filter_active = false;
+        }
+    }
+
+    /// `Esc` on the resource list: clear an applied filter first, and only
+    /// close the explorer once there is none.
+    pub fn state_explorer_back(&mut self) {
+        let filtered = self
+            .state_explorer
+            .as_ref()
+            .is_some_and(|e| !e.filter.is_empty());
+        if filtered {
+            self.state_explorer_clear_filter();
+        } else {
+            self.close_state_explorer();
         }
     }
 
@@ -2673,7 +2693,10 @@ impl App {
         let binary = self.config.binary.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
+        // Not `spawn_blocking`: the runtime waits for those when it shuts down,
+        // so quitting would hang for as long as a remote backend takes to
+        // answer. The read holds no lock, so exiting in the middle is fine.
+        std::thread::spawn(move || {
             let _ = tx.send(crate::state::read_state(&path, &binary));
         });
 
@@ -3964,5 +3987,66 @@ mod tests {
         app.paste("null\n");
         assert_eq!(app.state_explorer.as_ref().unwrap().filter, "null");
         assert_eq!(app.filter, "m[2");
+    }
+
+    #[test]
+    fn explorer_esc_clears_the_filter_before_closing() {
+        let mut app = test_app();
+        let mut explorer = explorer_with(&["null_resource.a", "null_resource.b"]);
+        explorer.filter = "b".to_string();
+        app.state_explorer = Some(explorer);
+
+        app.state_explorer_back();
+        assert_eq!(app.state_explorer.as_ref().unwrap().row_count(), 2);
+        app.state_explorer_back();
+        assert!(app.state_explorer.is_none());
+    }
+
+    /// `x` clears the plan's row, not the plan, so its counts stay on Select.
+    #[test]
+    fn cached_plan_counts_outlive_the_task_row() {
+        let mut app = test_app();
+        push_plan_task(&mut app, 1);
+        let path = app.modules[0].path.clone();
+        app.engine.plan_cache.register(
+            path.clone(),
+            PlanHandle::anonymous().unwrap(),
+            1,
+            Vec::new(),
+            Origin::User,
+            crate::task::parse_counts_from_line("Plan: 0 to add, 0 to change, 2 to destroy."),
+        );
+        app.clear_completed_tasks();
+        assert_eq!(app.ready_plan_counts(&path).unwrap().destroy, 2);
+    }
+
+    /// A lock read from old output is offered until something shows it is
+    /// gone, and a lock met after that counts again.
+    #[test]
+    fn a_lock_that_is_gone_is_not_offered_again() {
+        let mut app = test_app();
+        let start = Instant::now();
+        let finish = |app: &mut App, command: &str, status: TaskStatus, lock: Option<&str>| {
+            let id = app.engine.tasks.len();
+            push_plan_task(app, id);
+            let task = app.engine.tasks.last_mut().unwrap();
+            task.command = command.to_string();
+            task.status = status;
+            task.finished_at = Some(start + Duration::from_secs(id as u64));
+            if let Some(lock) = lock {
+                task.output_lines = vec!["Lock Info:".to_string(), format!("  ID: {lock}")];
+            }
+            app.detect_lock_from_tasks(0).map(|l| l.id)
+        };
+        use TaskStatus::{Failed, Success};
+        let one = Some("one".to_string());
+        assert_eq!(finish(&mut app, "apply", Failed, Some("one")), one);
+        // A plan may not have taken the lock, and a failed unlock removed none.
+        assert_eq!(finish(&mut app, "plan", Success, None), one);
+        assert_eq!(finish(&mut app, "force-unlock", Failed, None), one);
+        assert_eq!(finish(&mut app, "force-unlock", Success, None), None);
+        let two = Some("two".to_string());
+        assert_eq!(finish(&mut app, "plan", Failed, Some("two")), two);
+        assert_eq!(finish(&mut app, "apply", Success, None), None);
     }
 }
