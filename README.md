@@ -445,7 +445,8 @@ binary = "tofu"
 # Maximum number of concurrent terraform processes (default: 4, minimum: 1).
 parallelism = 4
 
-# Directories to skip during module discovery.
+# Directories to skip during module discovery. The start directory itself is
+# always searched, whatever its name.
 ignore_dirs = [".terraform", ".git", "node_modules", ".terragrunt-cache"]
 
 # Also list library modules (no backend/cloud/lock signals) in `rug list`,
@@ -565,14 +566,15 @@ covers, including those a filter hides.
 | `v` | In the attribute view: show / hide sensitive values |
 | `Space` | Select resource — or the whole module on a header row |
 | `c` | Clear selection |
-| `/` | Filter resources by address |
+| `/` | Filter resources by address (`Enter` keep, `Esc` clear) |
 | `p` | Targeted plan (`plan -target=…`) |
 | `a` | Targeted apply (`apply -target=…`, with confirmation) |
 | `d` | Targeted destroy (`destroy -target=…`, with confirmation) |
 | `t` | Taint (module selections expand to member resources; data sources skipped) |
 | `D` | Remove from state (`state rm`, accepts module addresses) |
 | `r` | Refresh state |
-| `Esc` / `q` | Close |
+| `Esc` | Clear the applied filter, then close |
+| `q` | Close |
 
 The attribute view hides every value the state file lists as sensitive —
 values fed from a `sensitive = true` variable, and provider-sensitive

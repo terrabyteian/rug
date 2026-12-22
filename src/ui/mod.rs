@@ -533,7 +533,8 @@ fn handle_key_event<B: ratatui::backend::Backend>(
             }
         } else {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
+                KeyCode::Esc => app.state_explorer_back(),
+                KeyCode::Char('q') => {
                     app.close_state_explorer();
                 }
                 KeyCode::Enter => {

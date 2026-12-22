@@ -442,8 +442,24 @@ fn parse_state_from_str(content: &str) -> StateContent {
 ///
 /// Instances are stored as raw `serde_json::Value` so the detail view can
 /// display the full body without re-reading the state file.
-fn expand_resource(r: TfResource) -> Vec<StateResource> {
+///
+/// A replacement that failed half-way (`create_before_destroy`) leaves the old
+/// object in the state as a *deposed* entry beside the current one, at the same
+/// address. `state list` prints that address once, and so must this: a second
+/// row would stand for something no command can address. The current object is
+/// the one kept; a deposed one shows only if there is nothing else.
+fn expand_resource(mut r: TfResource) -> Vec<StateResource> {
     let base = build_base_address(&r);
+    let is_deposed = |inst: &serde_json::Value| inst.get("deposed").is_some_and(|d| !d.is_null());
+    let (deposed, current): (Vec<_>, Vec<_>) = r.instances.into_iter().partition(is_deposed);
+    r.instances = current;
+    for inst in deposed {
+        let same_address =
+            |other: &serde_json::Value| other.get("index_key") == inst.get("index_key");
+        if !r.instances.iter().any(same_address) {
+            r.instances.push(inst);
+        }
+    }
 
     // Single unindexed instance → plain resource, no suffix.
     if r.instances.len() == 1 {
@@ -974,5 +990,35 @@ mod tests {
             r.instance["sensitive_attributes"]
         );
         assert_eq!(hidden, 1);
+    }
+
+    /// One row per address, as `state list` has it: the current object if
+    /// there is one, whatever order the state file lists them in.
+    #[test]
+    fn a_deposed_object_adds_no_second_row() {
+        let r = TfResource {
+            mode: "managed".to_string(),
+            resource_type: "null_resource".to_string(),
+            name: "a".to_string(),
+            module: None,
+            instances: vec![
+                json!({"index_key": 0, "deposed": "aa"}),
+                json!({"index_key": 0, "status": "tainted"}),
+                json!({"index_key": 1}),
+                json!({"index_key": 2, "deposed": "bb"}),
+                json!({"index_key": 2, "deposed": "cc"}),
+            ],
+        };
+        let rows = expand_resource(r);
+        let addrs: Vec<&str> = rows.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(
+            addrs,
+            [
+                "null_resource.a[0]",
+                "null_resource.a[1]",
+                "null_resource.a[2]"
+            ]
+        );
+        assert!(rows[0].is_tainted());
     }
 }
