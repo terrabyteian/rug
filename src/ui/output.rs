@@ -2,9 +2,13 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use unicode_width::UnicodeWidthChar;
 
-/// Parse a raw string that may contain ANSI SGR escape sequences into a
-/// ratatui `Line` made up of styled `Span`s.
+use crate::util::{pieces, Piece};
+
+/// Parse a line of task output into a ratatui `Line`, turning its SGR escape
+/// sequences into styled `Span`s and dropping every other one. The spans'
+/// contents add up to exactly `strip_ansi(s)`.
 ///
 /// Covers the subset of SGR codes that terraform/tofu actually emits:
 /// resets, bold/dim, standard colours (30-37), bright colours (90-97),
@@ -14,32 +18,16 @@ pub(crate) fn parse_ansi(s: &str) -> Line<'static> {
     let mut style = Style::default();
     let mut text = String::new();
 
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next(); // consume '['
-
-            // Collect up to the terminating letter.
-            let mut seq = String::new();
-            let mut terminator = 'm'; // default; we only care about SGR ('m')
-            for ch in chars.by_ref() {
-                if ch.is_ascii_alphabetic() {
-                    terminator = ch;
-                    break;
-                }
-                seq.push(ch);
-            }
-
-            if terminator == 'm' {
+    for piece in pieces(s) {
+        match piece {
+            Piece::Char(c) => text.push(c),
+            Piece::Sgr(params) => {
                 // Flush accumulated text with current style before changing it.
                 if !text.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut text), style));
                 }
-                style = apply_sgr(&seq, style);
+                style = apply_sgr(params, style);
             }
-            // Non-SGR sequences (cursor movement etc.) are silently dropped.
-        } else {
-            text.push(c);
         }
     }
 
@@ -48,6 +36,19 @@ pub(crate) fn parse_ansi(s: &str) -> Line<'static> {
     }
 
     Line::from(spans)
+}
+
+/// Distance between tab stops.
+const TAB: usize = 8;
+
+/// Cells `ch` fills when drawn at column `col` of its row. A tab runs to the
+/// next stop: a terminal would move its cursor there, but a ratatui cell can't
+/// hold a tab, so `slice_spans` draws the gap as spaces.
+pub(crate) fn cell_width(ch: char, col: usize) -> usize {
+    match ch {
+        '\t' => TAB - col % TAB,
+        _ => UnicodeWidthChar::width(ch).unwrap_or(0),
+    }
 }
 
 /// Apply one SGR escape sequence (the part between `\x1b[` and `m`) to a
@@ -106,8 +107,9 @@ fn apply_sgr(seq: &str, base: Style) -> Style {
 }
 
 /// Sub-line of `line` covering char range `range`, with the intersection of
-/// `sel` restyled reversed. Both ranges are char indices over the
-/// concatenation of the line's span contents (= the ANSI-stripped text).
+/// `sel` restyled reversed and tabs expanded for a row starting at column 0.
+/// Both ranges are char indices over the concatenation of the line's span
+/// contents (= the ANSI-stripped text).
 pub(crate) fn slice_spans(
     line: &Line<'static>,
     range: std::ops::Range<usize>,
@@ -115,6 +117,7 @@ pub(crate) fn slice_spans(
 ) -> Line<'static> {
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut offset = 0usize;
+    let mut col = 0usize;
 
     for span in line.spans.iter() {
         let chars: Vec<char> = span.content.chars().collect();
@@ -149,7 +152,16 @@ pub(crate) fn slice_spans(
             if a >= b {
                 continue;
             }
-            let text: String = chars[(a - span_start)..(b - span_start)].iter().collect();
+            let mut text = String::new();
+            for &ch in &chars[(a - span_start)..(b - span_start)] {
+                let width = cell_width(ch, col);
+                if ch == '\t' {
+                    text.extend(std::iter::repeat_n(' ', width));
+                } else {
+                    text.push(ch);
+                }
+                col += width;
+            }
             let mut style = span.style;
             if let Some(sel) = &sel {
                 if a >= sel.start && b <= sel.end {
@@ -284,6 +296,16 @@ mod tests {
             .all(|s| !s.style.add_modifier.contains(Modifier::REVERSED)));
     }
 
+    /// Tabs line up on stops counted from the row's left edge, across spans.
+    #[test]
+    fn slice_expands_tabs_to_stops() {
+        let line = parse_ansi("NAME\t\x1b[32mREADY\x1b[0m\tAGE");
+        let drawn = |range| slice_spans(&line, range, None).to_string();
+        assert_eq!(drawn(0..14), "NAME    READY   AGE");
+        // A row that starts mid-line has its own column 0.
+        assert_eq!(drawn(5..14), "READY   AGE");
+    }
+
     #[test]
     fn slice_multibyte() {
         let line = Line::from(vec![Span::styled(
@@ -307,6 +329,9 @@ mod tests {
             "\x1b[1;32mgreen\x1b[0m mixed",
             "pre\x1b[2Kpost",
             "trailing\x1b[3",
+            "a\tb\rc",
+            "\x1b]52;c;UFdO\x07osc\x1b(B\x1b[31mred\u{9b}2K",
+            "cut\x1b]0;off\x1b[1mbold",
         ];
         for s in cases {
             let parsed_text: String = parse_ansi(s)

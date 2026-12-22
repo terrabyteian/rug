@@ -81,8 +81,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
                     is_multi,
                 );
                 // Running activity indicator.
-                if let Some((frame, command)) = app.module_activity(&module.path) {
-                    let glyph = theme::SPINNER_FRAMES[frame];
+                if let Some((glyph, command)) = app.module_activity(&module.path) {
                     spans.push(Span::styled(
                         format!("  {glyph}"),
                         Style::default().fg(theme::MARK),

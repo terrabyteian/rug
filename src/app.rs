@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,9 @@ pub struct ConfirmTarget {
     pub module_name: String,
     /// Human-readable plan age ("2m ago") or None if no prior plan.
     pub plan_age: Option<String>,
+    /// For Apply: the plan task whose cached plan the dialog shows. Confirming
+    /// applies that plan or nothing (see `App::confirm_execute`).
+    pub plan_task: Option<usize>,
     /// For Apply: `-target=` addresses of the cached plan (empty = full plan).
     pub plan_targets: Vec<String>,
     /// Lock ID (for ForceUnlock confirmations).
@@ -157,14 +160,19 @@ impl ConfirmKind {
 pub struct PendingConfirm {
     pub kind: ConfirmKind,
     pub targets: Vec<ConfirmTarget>,
+    /// This dialog replaced one whose cached plans changed while it was up.
+    pub plans_changed: bool,
 }
 
 /// A single overlay modal. At most one is active at a time.
 pub enum Modal {
     Help,
     Confirm(PendingConfirm),
-    /// Task IDs staged for cancel confirmation. Always non-empty.
+    /// Task IDs staged to be interrupted. Always non-empty.
     CancelTasks(Vec<usize>),
+    /// Task IDs that ignored their interrupt so far, staged for SIGKILL.
+    /// Always non-empty.
+    KillTasks(Vec<usize>),
     ClearTasks,
     Reset,
     /// Leaving with tasks still active. Two stages, told apart by
@@ -387,49 +395,33 @@ pub fn build_explorer_rows(
     let filter_lower = filter.to_lowercase();
     let matches = |addr: &str| filter.is_empty() || addr.to_lowercase().contains(&filter_lower);
 
+    // One pass: root resources go straight to `rows` in original order, module
+    // members are collected per prefix, which the map keeps sorted. This runs
+    // on every frame and keypress, so it must stay linear in the resources.
     let mut rows = Vec::new();
-
-    // Root resources first, in original order.
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, r) in resources.iter().enumerate() {
-        if crate::state::module_prefix(&r.address).is_none() && matches(&r.address) {
-            rows.push(ExplorerRow::Resource {
+        if !matches(&r.address) {
+            continue;
+        }
+        match crate::state::module_prefix(&r.address) {
+            Some(prefix) => groups.entry(prefix).or_default().push(idx),
+            None => rows.push(ExplorerRow::Resource {
                 res_idx: idx,
                 indent: false,
-            });
+            }),
         }
     }
 
-    // Distinct module prefixes, sorted lexicographically.
-    let mut prefixes: Vec<String> = resources
-        .iter()
-        .filter_map(|r| crate::state::module_prefix(&r.address))
-        .collect();
-    prefixes.sort();
-    prefixes.dedup();
-
-    for prefix in prefixes {
-        let members: Vec<usize> = resources
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                crate::state::module_prefix(&r.address).as_deref() == Some(prefix.as_str())
-                    && matches(&r.address)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if members.is_empty() {
-            continue;
-        }
+    for (prefix, members) in groups {
         rows.push(ExplorerRow::ModuleHeader {
             prefix,
             count: members.len(),
         });
-        for idx in members {
-            rows.push(ExplorerRow::Resource {
-                res_idx: idx,
-                indent: true,
-            });
-        }
+        rows.extend(members.into_iter().map(|res_idx| ExplorerRow::Resource {
+            res_idx,
+            indent: true,
+        }));
     }
 
     rows
@@ -542,6 +534,21 @@ impl StateExplorer {
                 None => Vec::new(),
             }
         }
+    }
+
+    /// How many resources a module address covers, nested modules included and
+    /// whatever the filter hides: what an operation on it really reaches.
+    /// `None` if `addr` is not a module address.
+    pub fn module_coverage(&self, addr: &str) -> Option<usize> {
+        let resources = self.resources()?;
+        if resources.iter().any(|r| r.address == addr) {
+            return None;
+        }
+        let covered = resources
+            .iter()
+            .filter(|r| crate::state::is_covered_by(&r.address, addr))
+            .count();
+        (covered > 0).then_some(covered)
     }
 
     /// Addresses to pass to an operation of `kind`. For `Taint` (which accepts
@@ -780,16 +787,16 @@ impl App {
         }
     }
 
-    /// Spinner frame index + command for the newest non-terminal task on
+    /// Spinner frame + command for the newest non-terminal task on
     /// `path`, if any. Used to draw a running indicator next to a module.
-    pub fn module_activity(&self, path: &Path) -> Option<(usize, String)> {
+    pub fn module_activity(&self, path: &Path) -> Option<(&'static str, String)> {
         let task = self
             .engine
             .tasks
             .iter()
             .filter(|t| t.module_path == *path && !t.status.is_terminal())
             .max_by_key(|t| t.id)?;
-        let frame = (self.spinner_tick as usize / 2) % crate::ui::theme::SPINNER_FRAMES.len();
+        let frame = crate::ui::theme::spinner(self.spinner_tick);
         Some((frame, task.command.clone()))
     }
 
@@ -1035,22 +1042,29 @@ impl App {
 
     /// Stage a cancel confirmation for the non-terminal display tasks of the
     /// modules in `targets` (raw indices). No-op if none are active.
+    ///
+    /// Tasks already cancelling are left out as long as anything else is
+    /// active, so cancelling "the rest" never kills one that is still
+    /// releasing its state lock. Only when they are all that is left does the
+    /// request escalate, to a dialog that says so.
     pub fn request_cancel_run_scope(&mut self, targets: &[usize]) {
-        let paths: Vec<PathBuf> = targets
+        let (cancelling, active): (Vec<&Task>, Vec<&Task>) = targets
             .iter()
-            .filter_map(|&i| self.modules.get(i).map(|m| m.path.clone()))
-            .collect();
-        let mut ids = Vec::new();
-        for p in paths {
-            if let Some((t, _)) = self.display_task_for(&p) {
-                if !t.status.is_terminal() {
-                    ids.push(t.id);
-                }
-            }
-        }
-        if !ids.is_empty() {
-            self.modal = Some(Modal::CancelTasks(ids));
-        }
+            .filter_map(|&i| self.modules.get(i))
+            .filter_map(|m| self.display_task_for(&m.path))
+            .map(|(t, _)| t)
+            .filter(|t| !t.status.is_terminal())
+            .partition(|t| t.status == TaskStatus::Cancelling);
+        let ids = |tasks: Vec<&Task>| tasks.iter().map(|t| t.id).collect::<Vec<_>>();
+
+        let modal = if !active.is_empty() {
+            Modal::CancelTasks(ids(active))
+        } else if !cancelling.is_empty() {
+            Modal::KillTasks(ids(cancelling))
+        } else {
+            return;
+        };
+        self.modal = Some(modal);
     }
 
     /// Scroll the Run output pane by `delta` DISPLAY rows (positive = scroll
@@ -1571,6 +1585,7 @@ impl App {
                     module_idx: idx,
                     module_name: m.display_name.clone(),
                     plan_age: entry.map(|e| e.age_str()),
+                    plan_task: entry.map(|e| e.task_id),
                     plan_targets: entry.map(|e| e.targets.clone()).unwrap_or_default(),
                     lock_id: None,
                     lock_who: None,
@@ -1580,6 +1595,7 @@ impl App {
                 module_idx: idx,
                 module_name: m.display_name.clone(),
                 plan_age: None,
+                plan_task: None,
                 plan_targets: Vec::new(),
                 lock_id: None,
                 lock_who: None,
@@ -1590,6 +1606,7 @@ impl App {
                     module_idx: idx,
                     module_name: m.display_name.clone(),
                     plan_age: None,
+                    plan_task: None,
                     plan_targets: Vec::new(),
                     lock_id: Some(lock.id),
                     lock_who: Some(lock.who),
@@ -1619,12 +1636,37 @@ impl App {
         self.modal = Some(Modal::Confirm(PendingConfirm {
             kind,
             targets: confirm_targets,
+            plans_changed: false,
         }));
     }
 
+    /// True if a module's cached plan is not the one `confirm` shows for it:
+    /// a plan that was running finished while the dialog was up.
+    fn confirmed_plans_changed(&self, confirm: &PendingConfirm) -> bool {
+        confirm.kind == ConfirmKind::Apply
+            && confirm.targets.iter().any(|t| {
+                let cached = self
+                    .modules
+                    .get(t.module_idx)
+                    .and_then(|m| self.engine.plan_cache.get(&m.path));
+                cached.map(|e| e.task_id) != t.plan_task
+            })
+    }
+
     /// Execute the confirmed command. Call after user presses `y`.
+    ///
+    /// An apply runs exactly the plans the dialog showed: if any of them has
+    /// changed since, nothing runs and the dialog goes up again with what is
+    /// cached now.
     pub fn confirm_execute(&mut self) {
         match self.modal.take() {
+            Some(Modal::Confirm(confirm)) if self.confirmed_plans_changed(&confirm) => {
+                let indices: Vec<usize> = confirm.targets.iter().map(|t| t.module_idx).collect();
+                self.stage_module_confirm(confirm.kind, &indices);
+                if let Some(Modal::Confirm(restaged)) = &mut self.modal {
+                    restaged.plans_changed = true;
+                }
+            }
             Some(Modal::Confirm(confirm)) => {
                 let ids = match confirm.kind {
                     ConfirmKind::Apply => {
@@ -1723,17 +1765,26 @@ impl App {
         ids
     }
 
-    pub fn cancel_confirm(&mut self) {
-        self.modal = None;
-    }
-
-    /// Execute cancellation for all staged task IDs.
+    /// Take the confirmed step for the staged tasks: interrupt them, or kill
+    /// them. A task that is no longer at the stage the dialog showed is left
+    /// alone, because `TaskEngine::cancel_task` would take the next step.
     pub fn cancel_staged_tasks(&mut self) {
-        let Some(Modal::CancelTasks(ids)) = self.modal.take() else {
-            return;
+        let (ids, kill) = match self.modal.take() {
+            Some(Modal::CancelTasks(ids)) => (ids, false),
+            Some(Modal::KillTasks(ids)) => (ids, true),
+            other => {
+                self.modal = other;
+                return;
+            }
         };
         for id in ids {
-            self.engine.cancel_task(id);
+            let cancelling = self
+                .engine
+                .task(id)
+                .is_some_and(|t| t.status == TaskStatus::Cancelling);
+            if cancelling == kill {
+                self.engine.cancel_task(id);
+            }
         }
     }
 
@@ -1918,6 +1969,36 @@ impl App {
         }
     }
 
+    /// Pasted text goes into whichever filter is taking input, minus control
+    /// characters (a trailing newline, escape sequences). Anywhere else it is
+    /// dropped: acting on it key by key could run commands.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.chars().filter(|c| !c.is_control());
+        if self.modal.is_some() {
+            return;
+        }
+        if let Some(explorer) = &mut self.state_explorer {
+            if explorer.filter_active {
+                explorer.filter.extend(text);
+                self.clamp_state_explorer_selection();
+            }
+        } else if self.screen == Screen::Select && self.filter_active {
+            self.filter.extend(text);
+            self.clamp_module_selection();
+        }
+    }
+
+    /// True while a dialog waits for the user to confirm something.
+    pub fn awaiting_confirm(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|m| !matches!(m, Modal::Help))
+            || self
+                .state_explorer
+                .as_ref()
+                .is_some_and(|e| e.op_confirm.is_some())
+    }
+
     fn clamp_state_explorer_selection(&mut self) {
         let Some(explorer) = &mut self.state_explorer else {
             return;
@@ -2051,7 +2132,7 @@ impl App {
     }
 
     /// Enqueue a targeted plan for the selected (or multi-selected) resources.
-    /// Runs as a normal task (appears in the task list). No confirmation needed.
+    /// Runs as a normal task (appears on the Run board). No confirmation needed.
     pub fn enqueue_targeted_plan(&mut self) {
         let Some(explorer) = self.state_explorer.as_ref() else {
             return;
@@ -2156,7 +2237,7 @@ impl App {
                 let label = if n == 1 {
                     targets.remove(0)
                 } else {
-                    format!("{} targeted resources", n)
+                    format!("{} targeted addresses", n)
                 };
                 let task_id =
                     self.push_task_for(module_idx, kind.command(), args, None, task_targets, None);
@@ -2269,8 +2350,8 @@ impl App {
 
     /// Re-read the state file for the current explorer module in the
     /// background and update the resource list once it lands. The view shows
-    /// a loading spinner while the read is in flight (unlike the old
-    /// synchronous refresh, which froze the UI thread for remote backends).
+    /// a loading spinner while the read is in flight; done on the UI thread, a
+    /// remote backend would freeze it.
     pub fn refresh_state_explorer(&mut self) {
         self.spawn_state_load();
     }
@@ -2777,7 +2858,7 @@ mod tests {
         assert!(!body(&app).contains("s3cret"));
     }
 
-    // ── Targeted plan/apply threading (Package 2) ─────────────────────────────
+    // ── Targeted plan/apply threading ─────────────────────────────────────────
 
     /// App whose engine spawns `echo` (in a real temp dir) instead of a real
     /// binary. `echo` prints the command line back on stdout, so the `-target=`
@@ -2912,7 +2993,7 @@ mod tests {
         );
     }
 
-    // ── Explorer tasks become first-class on the Run board (Package 3) ────────
+    // ── Explorer tasks become first-class on the Run board ────────
 
     /// Multi-module `echo` app; each module lives in a real subdir of `root`.
     fn echo_multi_app(root: PathBuf, n: usize) -> App {
@@ -3349,5 +3430,190 @@ mod tests {
         app.selected_module = 1;
         app.decrease_depth();
         assert_eq!(app.target_indices(), vec![0]);
+    }
+
+    /// An apply runs the plan its dialog showed or nothing. A plan that
+    /// finishes while the dialog is up puts a new dialog up instead — whether
+    /// it replaces the shown plan, or there was none — and so does a shown plan
+    /// that is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_confirm_restages_when_the_cached_plan_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        for shown in [Some(vec!["null_resource.x".to_string()]), None] {
+            let mut app = echo_app_at(path.clone());
+            if let Some(targets) = shown.clone() {
+                let handle = PlanHandle::anonymous().unwrap();
+                app.engine
+                    .plan_cache
+                    .register(path.clone(), handle, 900, targets);
+            }
+            let plan_id = app.enqueue_plan(&[0])[0];
+            app.request_apply_confirm(&[0]);
+            drain_engine(&mut app).await;
+
+            app.confirm_execute();
+            let Some(Modal::Confirm(c)) = &app.modal else {
+                panic!("a changed plan must not be applied unseen ({shown:?})");
+            };
+            assert!(c.plans_changed);
+            assert_eq!(c.targets[0].plan_task, Some(plan_id));
+            assert!(c.targets[0].plan_targets.is_empty());
+            assert!(app.engine.tasks.iter().all(|t| t.command == "plan"));
+
+            // Confirming what the new dialog shows applies it.
+            app.confirm_execute();
+            assert!(app.modal.is_none());
+            drain_engine(&mut app).await;
+            let apply = app.engine.tasks.last().unwrap();
+            assert!(apply.output_lines[0].starts_with("apply /dev/fd/"));
+        }
+
+        // Shown, then gone: never fall back to an unplanned -auto-approve.
+        let mut app = echo_app_at(path.clone());
+        app.enqueue_plan(&[0]);
+        drain_engine(&mut app).await;
+        app.request_apply_confirm(&[0]);
+        app.engine.plan_cache.clear();
+        app.confirm_execute();
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("a vanished plan must not become an unplanned apply");
+        };
+        assert!(c.plans_changed && c.targets[0].plan_task.is_none());
+        assert_eq!(app.engine.tasks.len(), 1);
+    }
+
+    /// `C` escalates to a kill only when nothing else in scope is left to
+    /// interrupt, and then through a dialog of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_cancel_spares_cancelling_tasks_until_only_they_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = echo_multi_app(dir.path().to_path_buf(), 2);
+        app.engine = TaskEngine::new("sh".to_string(), 2);
+        app.multi_select = vec![0, 1];
+        app.enter_run();
+        let script = "trap '' INT; echo ready; while :; do sleep 0.05; done";
+        let ids = app.enqueue_command("-c", vec![script.to_string()], &[0, 1]);
+        app.record_session_tasks(&ids);
+        let ready = async {
+            while app.engine.tasks.iter().any(|t| t.output_lines.is_empty()) {
+                app.engine.next_update().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("children did not start within 10s");
+        let status = |app: &App, i: usize| app.engine.task(ids[i]).unwrap().status.clone();
+
+        app.request_cancel_run_scope(&[0]);
+        app.cancel_staged_tasks();
+        assert_eq!(status(&app, 0), TaskStatus::Cancelling);
+
+        // The whole scope: only the untouched task is staged, and task 0
+        // outlives the confirmation.
+        app.request_cancel_run_scope(&[0, 1]);
+        assert!(matches!(&app.modal, Some(Modal::CancelTasks(v)) if *v == vec![ids[1]]));
+        app.cancel_staged_tasks();
+        pump(&mut app, Duration::from_millis(300)).await;
+        assert_eq!(status(&app, 0), TaskStatus::Cancelling);
+        assert_eq!(status(&app, 1), TaskStatus::Cancelling);
+
+        // Nothing left to interrupt: the kill dialog, and only then the kill.
+        app.request_cancel_run_scope(&[0, 1]);
+        assert!(matches!(&app.modal, Some(Modal::KillTasks(v)) if *v == ids));
+        app.cancel_staged_tasks();
+        drain_engine(&mut app).await;
+        assert_eq!(status(&app, 0), TaskStatus::Cancelled);
+        assert_eq!(status(&app, 1), TaskStatus::Cancelled);
+    }
+
+    /// A task cancelled some other way while the dialog was up must not be
+    /// killed by a confirmation that only offered to interrupt it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_confirmation_never_escalates() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "trap '' INT; echo ready; while :; do sleep 0.05; done";
+        let (mut app, id) = sh_app_running(dir.path().to_path_buf(), script).await;
+        app.modal = Some(Modal::CancelTasks(vec![id]));
+        app.engine.cancel_task(id);
+        app.cancel_staged_tasks();
+        pump(&mut app, Duration::from_millis(300)).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Cancelling);
+        app.engine.force_shutdown();
+        drain_engine(&mut app).await;
+    }
+
+    /// The count a confirm dialog shows ignores the filter and reaches into
+    /// nested modules and keyed instances; a resource has none.
+    #[test]
+    fn module_coverage_counts_everything_an_operation_reaches() {
+        let mut ex = explorer_with(&[
+            "aws_vpc.main",
+            "module.net.null_resource.alpha",
+            "module.net.null_resource.beta",
+            "module.net.module.db.null_resource.c",
+            "module.net[\"a\"].null_resource.d",
+            "module.net2.null_resource.e",
+        ]);
+        ex.filter = "alpha".to_string();
+        assert_eq!(ex.module_coverage("module.net"), Some(4));
+        assert_eq!(ex.module_coverage("module.net.module.db"), Some(1));
+        assert_eq!(ex.module_coverage("aws_vpc.main"), None);
+    }
+
+    /// Members scattered through the state still group under one sorted
+    /// header each, in their original order.
+    #[test]
+    fn build_explorer_rows_groups_interleaved_members() {
+        let ex = explorer_with(&[
+            "module.b.null_resource.x",
+            "module.a.module.n.null_resource.y",
+            "module.b.null_resource.a",
+            "aws_vpc.main",
+            "module.a.null_resource.z",
+        ]);
+        let rows: Vec<String> = ex
+            .rows()
+            .iter()
+            .map(|row| match row {
+                ExplorerRow::ModuleHeader { prefix, count } => format!("{prefix}={count}"),
+                ExplorerRow::Resource { res_idx, .. } => res_idx.to_string(),
+            })
+            .collect();
+        let expected = [
+            "3",
+            "module.a=1",
+            "4",
+            "module.a.module.n=1",
+            "1",
+            "module.b=2",
+            "0",
+            "2",
+        ];
+        assert_eq!(rows, expected);
+    }
+
+    /// Pasted text only ever reaches an active filter, without its controls.
+    #[test]
+    fn paste_goes_to_an_active_filter_only() {
+        let mut app = multi_module_app(3);
+        app.paste("dy\r");
+        assert!(app.filter.is_empty() && app.modal.is_none());
+
+        app.filter_active = true;
+        app.paste("m\x1b[2\r\n");
+        assert_eq!(app.filter, "m[2");
+
+        app.filter_active = false;
+        app.state_explorer = Some(explorer_with(&["null_resource.a"]));
+        app.paste("x");
+        assert!(app.state_explorer.as_ref().unwrap().filter.is_empty());
+        app.state_explorer.as_mut().unwrap().filter_active = true;
+        app.paste("null\n");
+        assert_eq!(app.state_explorer.as_ref().unwrap().filter, "null");
+        assert_eq!(app.filter, "m[2");
     }
 }

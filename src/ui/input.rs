@@ -34,6 +34,15 @@ pub struct InputReader {
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+impl InputReader {
+    /// A reader with no thread behind it, for driving the event loop's side.
+    pub fn from_events(events: Receiver<Input>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        Self { events, stop }
+    }
+}
+
 impl Drop for InputReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);

@@ -174,19 +174,19 @@ pub fn status_style(status: &TaskStatus) -> Style {
     }
 }
 
-/// Presentation icon (moved out of the domain layer — delete TaskStatus::icon()).
+/// Static status icon, for lists that don't animate.
 pub fn status_icon(status: &TaskStatus) -> &'static str {
     match status {
         TaskStatus::Pending => "○",
         TaskStatus::Running => "⟳",
-        TaskStatus::Cancelling => "◐", // overridden with animated frames in tasks.rs
+        TaskStatus::Cancelling => "◐",
         TaskStatus::Success => "✓",
         TaskStatus::Failed => "✗",
         TaskStatus::Cancelled => "⊘",
     }
 }
 
-pub const SPINNER_FRAMES: &[&str] = &["◐", "◓", "◑", "◒"];
+const SPINNER_FRAMES: &[&str] = &["◐", "◓", "◑", "◒"];
 
 pub const COUNT_ADD: Color = Color::Green;
 pub const COUNT_CHANGE: Color = Color::Yellow;

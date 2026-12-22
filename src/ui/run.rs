@@ -474,7 +474,7 @@ fn board_row(
 /// (icon, word, style) for a board row's display task.
 fn status_parts(app: &App, task: Option<&Task>) -> (String, &'static str, Style) {
     let Some(t) = task else {
-        return ("·".to_string(), status_word_for(None), theme::dim());
+        return ("·".to_string(), status_word(None), theme::dim());
     };
     let style = theme::status_style(&t.status);
     let icon = match t.status {
@@ -486,25 +486,25 @@ fn status_parts(app: &App, task: Option<&Task>) -> (String, &'static str, Style)
         TaskStatus::Failed => "✗".to_string(),
         TaskStatus::Cancelled => "⊘".to_string(),
     };
-    (icon, status_word_for(Some(&t.status)), style)
+    (icon, status_word(Some(&t.status)), style)
 }
 
 /// The status word `status_parts` shows for a task's status (or "—" when
 /// idle) — pulled out so `BoardLayout::compute` can size the STATUS column
 /// from the same source instead of duplicating the word list.
-fn status_word_for(status: Option<&TaskStatus>) -> &'static str {
+fn status_word(status: Option<&TaskStatus>) -> &'static str {
     match status {
         None => "—",
         Some(TaskStatus::Pending) => "queued",
         Some(TaskStatus::Running) => "running",
-        Some(TaskStatus::Cancelling) => "cancel",
+        Some(TaskStatus::Cancelling) => "cancelling",
         Some(TaskStatus::Success) => "done",
         Some(TaskStatus::Failed) => "failed",
         Some(TaskStatus::Cancelled) => "cancelled",
     }
 }
 
-/// Longest word `status_word_for` can produce, across every status plus the
+/// Longest word `status_word` can produce, across every status plus the
 /// idle "—" case — used to size the STATUS column on W1.
 fn status_word_max_len() -> usize {
     [
@@ -517,7 +517,7 @@ fn status_word_max_len() -> usize {
         Some(TaskStatus::Cancelled),
     ]
     .iter()
-    .map(|s| status_word_for(s.as_ref()).chars().count())
+    .map(|s| status_word(s.as_ref()).chars().count())
     .max()
     .unwrap_or(0)
 }
@@ -536,7 +536,7 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
             theme::command_text(),
         ));
         title.push(Span::styled(
-            format!("{} ", status_word(&task.status)),
+            format!("{} ", status_word(Some(&task.status))),
             theme::status_style(&task.status),
         ));
     }
@@ -556,17 +556,6 @@ fn cmd_label(t: &Task) -> String {
         t.command.clone()
     } else {
         format!("{}·T{}", t.command, t.targets.len())
-    }
-}
-
-fn status_word(status: &TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "queued",
-        TaskStatus::Running => "running",
-        TaskStatus::Cancelling => "cancelling",
-        TaskStatus::Success => "done",
-        TaskStatus::Failed => "failed",
-        TaskStatus::Cancelled => "cancelled",
     }
 }
 
