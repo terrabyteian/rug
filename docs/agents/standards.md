@@ -120,6 +120,8 @@ the headless driver; `app.rs` is the UI-agnostic state machine (`App`,
 `RunSession`, `StateExplorer`, `Modal`); `engine.rs` / `runner.rs` /
 `task.rs` / `plan_cache.rs` are the execution layer both front ends share;
 `signals.rs` turns SIGINT/SIGTERM/SIGHUP into values both front ends poll;
+`control.rs` answers `rug ctl` from the event loop, `control_socket.rs` is the
+socket under it (both ends) and `ctl.rs` the client command;
 `ui/mod.rs` owns terminal setup, the event loop, `draw` dispatch and every
 overlay, with `ui/select.rs` and `ui/run.rs` as the two screens (each exports
 `render` + `handle_key`) and `ui/input.rs` reading the terminal on its own

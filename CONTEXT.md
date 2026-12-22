@@ -5,7 +5,8 @@ tree and runs one command across many of them in parallel, as a ratatui TUI or
 a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
 (clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
 `runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/signals.rs`
-(termination signals), `src/ui/` (screens and overlays).
+(termination signals), `src/control.rs` / `control_socket.rs` / `ctl.rs`
+(agent control), `src/ui/` (screens and overlays).
 
 This file holds the project's vocabulary and its hard constraints. Decisions
 with a rationale worth preserving live in `docs/adr/`. What shipped when lives
@@ -118,6 +119,26 @@ prefixed `[module]` on stdout with ANSI stripped unless stdout is a terminal
 and `NO_COLOR` is unset, a per-module summary on stderr once every task has
 finished (`main::summary_lines`), exit `1` if any task fails or nothing
 matches, and `128 + signal` if a signal stopped the run.
+
+### Agent control
+
+**Control** — the TUI answering `rug ctl` while it runs (`control::Control`).
+Requests are handled on the event loop's thread, once per pass, so `App` keeps
+one owner. On unless `control = false`; if the socket can't be opened rug runs
+without it and the help overlay says why (`ControlStatus`).
+
+**Control socket** — `/tmp/rug-<uid>/<pid>.sock`, one per running TUI
+(`control_socket::Server`). One JSON line each way per connection. Both sides
+check that the directory belongs to the user and nobody else can enter it.
+
+**Instance** — one running TUI as `rug ctl` sees it: pid, root, version
+(`control_socket::Instance`). `ctl::pick` matches one to a directory and never
+guesses between several.
+_Avoid_: session (that is the Run screen's set of modules).
+
+**Wait** — a `rug ctl wait` that has not been answered (`control::Waiter`). It
+keeps the last state it saw of each task, because `x` and `R` can remove a row
+while it waits.
 
 ### Screens and sessions
 

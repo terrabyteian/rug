@@ -37,6 +37,7 @@ use crate::app::{
     App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Screen,
     SIGNAL_GRACE,
 };
+use crate::control::{Control, ControlStatus};
 use crate::signals::{Signal, Signals};
 
 /// How long one event-loop pass waits for input before draining task events
@@ -115,6 +116,9 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
     // orphan (or, on a hangup, kill) every running terraform.
     let mut signals = Signals::install()?;
 
+    // Also before the terminal, so its status is known by the first frame.
+    let mut control = Control::start(app);
+
     // A panic unwinds past the restore below; without this hook it would
     // leave the shell in raw mode on the alternate screen with mouse capture
     // on, and the panic message would be invisible.
@@ -157,7 +161,7 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
 
     // After the probe above, which reads its reply through the same reader.
     let input = input::spawn(TICK);
-    let result = event_loop(&mut terminal, app, &mut signals, &input);
+    let result = event_loop(&mut terminal, app, &mut signals, &input, &mut control);
     drop(input);
 
     // Every step is attempted and none can fail the exit: after a hangup
@@ -181,6 +185,9 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
     // exit after a hangup into a crash.
     std::mem::forget(terminal);
 
+    // Last, as it can take a moment: the user already has their shell back.
+    control.close(app);
+
     result
 }
 
@@ -189,6 +196,7 @@ fn event_loop<B: ratatui::backend::Backend>(
     app: &mut App,
     signals: &mut Signals,
     input: &input::InputReader,
+    control: &mut Control,
 ) -> Result<Option<Signal>> {
     // The first signal received; it decides the exit status.
     let mut stopped_by: Option<Signal> = None;
@@ -202,6 +210,7 @@ fn event_loop<B: ratatui::backend::Backend>(
     loop {
         // Drain pending task events.
         app.drain_events();
+        control.tick(app, Instant::now());
 
         while let Some(sig) = signals.try_recv() {
             if stopped_by.is_none() {
@@ -863,7 +872,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
 
     match &app.modal {
         Some(Modal::Quit) => render_quit_wait(f, area, app),
-        Some(Modal::Help) => render_help(f, area, app.screen),
+        Some(Modal::Help) => render_help(f, area, app.screen, &app.control_status),
         Some(Modal::Confirm(confirm)) => render_confirm(f, area, confirm),
         Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
         Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
@@ -959,7 +968,12 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("? / q", "help / quit"),
 ];
 
-fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Screen) {
+fn render_help(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    screen: Screen,
+    control: &ControlStatus,
+) {
     use ratatui::{
         layout::Alignment,
         style::{Modifier, Style},
@@ -970,6 +984,12 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
     let (entries, title): (&[(&str, &str)], &str) = match screen {
         Screen::Select => (SELECT_HELP, " Help — Select (any key to close) "),
         Screen::Run => (RUN_HELP, " Help — Run (any key to close) "),
+    };
+
+    // In the border, where it costs no row on a small terminal.
+    let control = match control {
+        ControlStatus::On => " rug ctl: on ".to_string(),
+        ControlStatus::Off(why) => format!(" rug ctl: off ({why}) "),
     };
 
     let key_style = Style::default()
@@ -1025,7 +1045,11 @@ fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, screen: Scre
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(rows)
-            .block(widgets::panel(theme::overlay_border_accent()).title(title))
+            .block(
+                widgets::panel(theme::overlay_border_accent())
+                    .title(title)
+                    .title_bottom(control),
+            )
             .alignment(Alignment::Left),
         popup,
     );
@@ -2884,6 +2908,24 @@ mod tests {
         // 120/80 → two-column; 60/45/40 → single-column. None may panic.
         for &(w, h) in SIZES {
             draw_at(&mut app, w, h);
+        }
+    }
+
+    /// The help overlay is the only place that says why `rug ctl` can't reach
+    /// this rug, so it has to fit at every size.
+    #[test]
+    fn help_shows_agent_control_status() {
+        let mut app = demo_app(3);
+        app.modal = Some(Modal::Help);
+        for (status, shown) in [
+            (ControlStatus::On, "rug ctl: on"),
+            (ControlStatus::Off("why".into()), "rug ctl: off (why)"),
+        ] {
+            app.control_status = status;
+            for &(w, h) in SIZES {
+                let screen = render_to_string(&mut app, w, h);
+                assert!(screen.contains(shown), "{shown} at {w}x{h}");
+            }
         }
     }
 

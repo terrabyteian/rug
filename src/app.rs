@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::control::ControlStatus;
 use crate::discovery;
 use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
 use crate::lock::{parse_lock_from_output, read_lock_info};
@@ -624,6 +625,8 @@ pub struct App {
     /// SIGKILLs what is left (`shutdown_tick`). `None` for a quit from the
     /// keyboard: the user is there to escalate.
     pub shutdown_deadline: Option<Instant>,
+    /// Whether `rug ctl` can reach this rug; shown in the help overlay.
+    pub control_status: ControlStatus,
 }
 
 impl App {
@@ -649,6 +652,7 @@ impl App {
             session: None,
             output_layout: OutputLayout::default(),
             shutdown_deadline: None,
+            control_status: ControlStatus::Off("not started".to_string()),
         }
     }
 
