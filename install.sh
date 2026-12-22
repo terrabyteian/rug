@@ -7,7 +7,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | sh
 #
 # Specific version:
-#   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.13.3 sh
+#   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.16.0 sh
 #
 # Override the install location with RUG_INSTALL_DIR.
 set -eu
@@ -15,11 +15,14 @@ set -eu
 # --- Project config ---------------------------------------------------------
 REPO="terrabyteian/rug"
 BINARY="rug"
-ENV_PREFIX="RUG"   # honours ${ENV_PREFIX}_VERSION and ${ENV_PREFIX}_INSTALL_DIR
 # ---------------------------------------------------------------------------
 
-eval "VERSION=\"\${${ENV_PREFIX}_VERSION:-}\""
-eval "INSTALL_DIR=\"\${${ENV_PREFIX}_INSTALL_DIR:-\$HOME/.local/bin}\""
+# Everything runs from main, called on the last line, so a `curl | sh` that is
+# cut off mid-download is a syntax error instead of a half-run install.
+main() {
+
+VERSION="${RUG_VERSION:-}"
+INSTALL_DIR="${RUG_INSTALL_DIR:-$HOME/.local/bin}"
 
 # ---------------------------------------------------------------------------
 # Detect OS / architecture
@@ -98,9 +101,9 @@ curl -fsSL "$URL" -o "${TMP}/${ARCHIVE}"
 # - SHA256SUMS present: the archive must be listed in it with a matching hash,
 #   otherwise abort. A checksum file that exists but does not match is always
 #   fatal.
-# - SHA256SUMS absent (HTTP 404): releases cut before checksums were
-#   published have none. Warn and install unverified, so pinning an older
-#   version via ${ENV_PREFIX}_VERSION keeps working.
+# - SHA256SUMS absent (HTTP 404): releases up to v0.13.3 were cut before
+#   checksums were published. Warn and install those unverified, so pinning
+#   one via RUG_VERSION keeps working. For any later release it is fatal.
 # - Any other failure fetching it (network error, 5xx, ...) is fatal, so a
 #   flaky or blocked request cannot quietly skip verification.
 # ---------------------------------------------------------------------------
@@ -137,6 +140,13 @@ case "$SUMS_STATUS" in
     echo "==> Verified SHA-256 checksum"
     ;;
   404)
+    case "$VERSION" in
+      v0.[0-9].* | v0.1[0-3].*) ;;
+      *)
+        echo "error: ${VERSION} has no ${SUMS}; nothing was installed." >&2
+        exit 1
+        ;;
+    esac
     echo "warning: ${VERSION} predates published checksums (no ${SUMS} in the release)." >&2
     echo "warning: installing ${ARCHIVE} WITHOUT integrity verification." >&2
     ;;
@@ -170,9 +180,19 @@ trap 'rm -rf "$TMP"; $SUDO rm -f "$STAGE"' EXIT
 
 $SUDO cp "${TMP}/${BINARY}" "$STAGE"
 $SUDO chmod 755 "$STAGE"
+
+# Run it before it replaces a working install: a libc mismatch only shows up
+# at exec.
+INSTALLED="$("$STAGE" --version)" || {
+  echo "error: the ${BINARY} ${VERSION} binary does not run on this system; nothing was installed." >&2
+  if [ "$OS" = "linux" ]; then
+    echo "       The Linux builds need glibc 2.30 or newer (Alpine/musl is not supported)." >&2
+  fi
+  exit 1
+}
 $SUDO mv -f "$STAGE" "${INSTALL_DIR}/${BINARY}"
 
-echo "==> Installed: ${INSTALL_DIR}/${BINARY} ($("${INSTALL_DIR}/${BINARY}" --version))"
+echo "==> Installed: ${INSTALL_DIR}/${BINARY} (${INSTALLED})"
 
 # Warn if the install dir isn't on PATH (common for ~/.local/bin on a fresh setup).
 case ":${PATH}:" in
@@ -182,3 +202,7 @@ case ":${PATH}:" in
     echo "         export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
+
+}
+
+main "$@"
