@@ -25,6 +25,18 @@ impl TaskStatus {
     }
 }
 
+/// Who started a task, and so who owns the plan it makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// A key in the TUI, or a headless run.
+    #[default]
+    User,
+    /// `rug ctl`. An agent may cancel only these tasks, and replace only the
+    /// plans they made unless it says `--replace`.
+    Ctl,
+}
+
 /// Counts of resource operations extracted from a plan or apply summary line.
 ///
 /// Covers all operation types that appear in the Plan:/Apply complete! summary:
@@ -217,6 +229,7 @@ pub struct Task {
     /// Handle for gracefully cancelling the spawned task (SIGINT → SIGKILL).
     /// None for tasks that are still in the module queue (not yet spawned).
     pub cancel_handle: Option<CancelHandle>,
+    pub origin: Origin,
 }
 
 impl Task {

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use app::App;
 use config::Config;
-use task::{ResourceCounts, Task, TaskStatus};
+use task::{Origin, ResourceCounts, Task, TaskStatus};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -536,6 +536,7 @@ async fn run_headless(
                 plan_output: None,
                 targets: Vec::new(),
                 apply_plan: None,
+                origin: Origin::User,
             })
         })
         .collect();
@@ -666,6 +667,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         }
     }
 

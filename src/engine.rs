@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::plan_cache::{PlanCache, PlanHandle};
 use crate::runner::spawn_task;
-use crate::task::{Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus};
+use crate::task::{Origin, Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus};
 
 /// Parameters for a task that is queued behind a running task on the same module.
 struct QueuedTask {
@@ -40,6 +40,7 @@ pub struct TaskSpec {
     /// For apply tasks consuming a cached plan: dropped (fd closed) once the
     /// task reaches a terminal state.
     pub apply_plan: Option<PlanHandle>,
+    pub origin: Origin,
 }
 
 /// A processed engine event, returned to the caller so it can react (update
@@ -120,6 +121,7 @@ impl TaskEngine {
                 apply_plan: None,
                 resource_counts: None,
                 cancel_handle: None,
+                origin: spec.origin,
             });
             return task_id;
         }
@@ -140,6 +142,7 @@ impl TaskEngine {
             apply_plan: spec.apply_plan,
             resource_counts: None,
             cancel_handle: None,
+            origin: spec.origin,
         });
 
         if !self.running_modules.contains(&spec.module_path) {
@@ -273,6 +276,7 @@ impl TaskEngine {
                                 handle,
                                 task.id,
                                 task.targets.clone(),
+                                task.origin,
                             ));
                         }
                     }
@@ -288,9 +292,9 @@ impl TaskEngine {
                 }
 
                 // Register the plan now that the mutable borrow is released.
-                if let Some((mp, handle, plan_task_id, plan_targets)) = plan_to_register {
+                if let Some((mp, handle, plan_task_id, plan_targets, origin)) = plan_to_register {
                     self.plan_cache
-                        .register(mp, handle, plan_task_id, plan_targets);
+                        .register(mp, handle, plan_task_id, plan_targets, origin);
                 }
 
                 // Dequeue the next task for this module, or mark it idle.
@@ -411,6 +415,12 @@ impl TaskEngine {
         self.shutting_down
     }
 
+    /// True if a task for `path` is waiting behind the one running there,
+    /// which the next task pushed for it would displace.
+    pub fn has_queued(&self, path: &std::path::Path) -> bool {
+        self.module_queues.contains_key(path)
+    }
+
     pub fn task(&self, id: usize) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
     }
@@ -446,6 +456,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         };
 
         let a = engine.push_task(spec("a"));
@@ -489,6 +500,7 @@ mod tests {
             plan_output: Some(handle.clone()),
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         });
 
         let drain = async {
@@ -530,6 +542,7 @@ mod tests {
             plan_output: Some(handle.clone()),
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         });
 
         let drain = async {
@@ -566,6 +579,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         });
         // Queued behind a; carries a cached-plan handle.
         let b = engine.push_task(TaskSpec {
@@ -576,6 +590,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: Some(handle.clone()),
+            origin: Origin::User,
         });
         // Displaces b before it ever starts.
         let _c = engine.push_task(TaskSpec {
@@ -586,6 +601,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         });
 
         assert_eq!(engine.task(b).unwrap().status, TaskStatus::Cancelled);
@@ -615,6 +631,7 @@ mod tests {
             plan_output: None,
             targets: Vec::new(),
             apply_plan: None,
+            origin: Origin::User,
         }
     }
 

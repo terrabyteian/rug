@@ -275,6 +275,11 @@ fn draw_and_read<B: ratatui::backend::Backend>(
     // Drain everything already queued before the next render, so a burst of
     // input doesn't cost one full draw per event.
     while let Some(received) = next {
+        if let input::Input::Event(event) = &received {
+            if is_user_action(event) {
+                app.last_input = Some(Instant::now());
+            }
+        }
         match received {
             input::Input::Event(Event::Mouse(mouse)) => handle_mouse(app, mouse),
             input::Input::Event(Event::Key(key)) => {
@@ -301,6 +306,18 @@ fn draw_and_read<B: ratatui::backend::Backend>(
         next = input.events.try_recv().ok();
     }
     Ok(ScreenAction::None)
+}
+
+/// Whether an event means the user is doing something, so `rug ctl show`
+/// should not move the screen under them. The pointer merely passing over the
+/// terminal does not count, and neither does a key being let go.
+fn is_user_action(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind != KeyEventKind::Release,
+        Event::Mouse(mouse) => !matches!(mouse.kind, event::MouseEventKind::Moved),
+        Event::Paste(_) => true,
+        _ => false,
+    }
 }
 
 /// Dispatch one key event against the app. Returns `ScreenAction::Quit`
@@ -958,6 +975,7 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("a / d", "apply / destroy"),
     ("u / U", "upgrade / unlock"),
     ("I/P/A/D", "same, this row"),
+    ("+ row", "added by rug ctl: mark it to include"),
     ("C / x", "cancel / clear tasks"),
     ("Enter", "fullscreen output"),
     ("drag / y", "select / copy output"),
@@ -2252,6 +2270,7 @@ mod tests {
     use crate::app::{OutputSelection, RunSession, SelPos, SessionModule};
     use crate::config::Config;
     use crate::module::{Module, ModuleKind};
+    use crate::task::Origin;
     use crate::task::{ResourceCounts, Task, TaskStatus};
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
@@ -2289,6 +2308,7 @@ mod tests {
                 module_idx: i,
                 path: m.path.clone(),
                 name: m.display_name.clone(),
+                guest: false,
             })
             .collect();
         app.session = Some(RunSession::new(mods));
@@ -2330,6 +2350,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         });
         app.session.as_mut().unwrap().latest_task.insert(path, id);
     }
@@ -2447,6 +2468,7 @@ mod tests {
                 apply_plan: None,
                 resource_counts: None,
                 cancel_handle: None,
+                origin: Origin::User,
             });
             app.session.as_mut().unwrap().latest_task.insert(path, 0);
 
@@ -2501,6 +2523,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         });
         app.session.as_mut().unwrap().latest_task.insert(path0, 0);
 
@@ -2519,6 +2542,7 @@ mod tests {
             apply_plan: None,
             resource_counts: None,
             cancel_handle: None,
+            origin: Origin::User,
         });
         app.session.as_mut().unwrap().latest_task.insert(path1, 1);
         // Module 2 ("queue") intentionally has no task.
@@ -2842,6 +2866,7 @@ mod tests {
                 apply_plan: None,
                 resource_counts,
                 cancel_handle: None,
+                origin: Origin::User,
             });
             app.session.as_mut().unwrap().latest_task.insert(path, id);
         }
@@ -2860,6 +2885,49 @@ mod tests {
             for &(w, h) in SIZES {
                 let buffer = draw_buffer(&mut app, w, h);
                 assert_cursor_bar_is_lifted(&buffer, w, h, &format!("run board row {cursor}"));
+            }
+        }
+    }
+
+    /// A guest row and a `rug ctl` task say so on the board, legibly under
+    /// the cursor too, and the header counts only what a lowercase key
+    /// reaches.
+    #[test]
+    fn run_board_marks_guest_rows_and_ctl_tasks() {
+        let mut app = demo_app(3);
+        make_session(&mut app);
+        attach_board_tasks(&mut app);
+        app.session.as_mut().unwrap().modules[2].guest = true;
+        app.engine.tasks[1].origin = crate::task::Origin::Ctl;
+        app.session.as_mut().unwrap().cursor = 1;
+
+        let screen = render_to_string(&mut app, 120, 30);
+        let row = |name: &str| {
+            let rows = screen.lines();
+            rows.into_iter()
+                .find(|l| l.contains(name))
+                .unwrap()
+                .to_string()
+        };
+        assert!(screen.lines().next().unwrap().contains("2 modules +1"));
+        assert!(row("network/mod2").contains("+ infra/network/mod2"));
+        assert!(row("network/mod1").contains("apply·ctl"));
+        assert!(!row("network/mod0").contains("·ctl"));
+        // The output's title names it too, at a width with no command column.
+        let narrow = render_to_string(&mut app, 60, 18);
+        assert!(narrow.contains("apply·ctl"));
+
+        // Marked, a guest looks like any other marked row.
+        app.session.as_mut().unwrap().selected = vec![2];
+        let screen = render_to_string(&mut app, 120, 30);
+        assert!(screen.contains("● infra/network/mod2"));
+
+        app.session.as_mut().unwrap().selected.clear();
+        for cursor in 0..3 {
+            app.session.as_mut().unwrap().cursor = cursor;
+            for &(w, h) in SIZES {
+                let buffer = draw_buffer(&mut app, w, h);
+                assert_cursor_bar_is_lifted(&buffer, w, h, &format!("guest board row {cursor}"));
             }
         }
     }
@@ -3161,9 +3229,13 @@ mod tests {
         make_session(&mut app);
         let module_path = app.modules[0].path.clone();
         let handle = crate::plan_cache::PlanHandle::anonymous().unwrap();
-        app.engine
-            .plan_cache
-            .register(module_path, handle, 1, vec!["module.net".to_string()]);
+        app.engine.plan_cache.register(
+            module_path,
+            handle,
+            1,
+            vec!["module.net".to_string()],
+            Origin::User,
+        );
 
         // The `P:{age}·T{n}` badge is a wide-tier-only extra (`show_extras`).
         let s = render_to_string(&mut app, 120, 35);
@@ -3178,9 +3250,13 @@ mod tests {
         let mut app = demo_app(3);
         let module_path = app.modules[0].path.clone();
         let handle = crate::plan_cache::PlanHandle::anonymous().unwrap();
-        app.engine
-            .plan_cache
-            .register(module_path, handle, 1, vec!["module.net".to_string()]);
+        app.engine.plan_cache.register(
+            module_path,
+            handle,
+            1,
+            vec!["module.net".to_string()],
+            Origin::User,
+        );
 
         // The `P:{age}·T{n}` badge only renders once the list is wide enough
         // (`show_age`, width ≥ 80); use 120×35 to be safely inside that tier.
@@ -3201,6 +3277,7 @@ mod tests {
             handle,
             1,
             vec!["module.net".to_string(), "null_resource.a".to_string()],
+            Origin::User,
         );
 
         app.request_apply_confirm(&[0]);
@@ -4102,7 +4179,7 @@ mod tests {
             let targets = (0..8).map(|t| format!("null_resource.r{t}")).collect();
             app.engine
                 .plan_cache
-                .register(m.path.clone(), handle, i, targets);
+                .register(m.path.clone(), handle, i, targets, Origin::User);
         }
         let all: Vec<usize> = (0..60).collect();
         app.request_apply_confirm(&all);

@@ -12,7 +12,7 @@ use ratatui::{
 };
 
 use crate::app::App;
-use crate::task::{Task, TaskStatus};
+use crate::task::{Origin, Task, TaskStatus};
 use crate::ui::keybar::render_keybar;
 use crate::ui::layout::{Breakpoints, HeightTier, WidthTier};
 use crate::ui::output_layout;
@@ -189,10 +189,16 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
             theme::multi_select_marker(),
         ));
     } else {
+        // What a lowercase key would reach, then the rows it passes by.
+        let guests = session.modules.iter().filter(|m| m.guest).count();
+        let own = n - guests;
         header.push(Span::raw(format!(
-            "{n} module{}",
-            if n == 1 { "" } else { "s" }
+            "{own} module{}",
+            if own == 1 { "" } else { "s" }
         )));
+        if guests > 0 {
+            header.push(Span::styled(format!(" +{guests}"), theme::dim()));
+        }
     }
     let wide = area.width >= 60;
     for (count, icon, label, color) in [
@@ -303,15 +309,19 @@ impl BoardLayout {
 }
 
 /// Cell width of a task's command group: the command string plus its
-/// `·T{n}` chip when the task has targets. Shared by `BoardLayout::compute`
-/// (sizing) and `board_row` (padding).
+/// `·T{n}` chip when the task has targets and its `·ctl` tag when `rug ctl`
+/// started it. Shared by `BoardLayout::compute` (sizing) and `board_row`
+/// (padding).
 fn command_group_len(t: &Task) -> usize {
     let mut n = t.command.chars().count();
     if !t.targets.is_empty() {
         n += format!("\u{b7}T{}", t.targets.len()).chars().count();
     }
-    n
+    n + CTL_TAG.chars().count() * usize::from(t.origin == Origin::Ctl)
 }
+
+/// Marks a task `rug ctl` started, after its command.
+const CTL_TAG: &str = "\u{b7}ctl";
 
 fn render_col_header(f: &mut Frame, area: Rect, w: WidthTier, layout: &BoardLayout) {
     // 3-space prefix mirrors the row's cursor bar (1 cell) + multi-select
@@ -382,6 +392,13 @@ fn board_row(
     layout: &BoardLayout,
 ) -> Line<'static> {
     let mut spans = module_spans(&sm.name, layout.name_w, is_cursor, is_multi);
+    // A guest row shows that lowercase keys pass it by, until it is marked.
+    if sm.guest && !is_multi {
+        spans[1] = Span::styled("+ ", theme::dim());
+        if let Some(leaf) = spans.last_mut() {
+            leaf.style = theme::muted();
+        }
+    }
     let used = spans.iter().map(Span::width).sum::<usize>();
     spans.push(Span::raw(
         " ".repeat((3 + layout.name_w).saturating_sub(used)),
@@ -412,6 +429,9 @@ fn board_row(
                     format!("·T{}", t.targets.len()),
                     theme::plan_marker_targeted(),
                 ));
+            }
+            if t.origin == Origin::Ctl {
+                spans.push(Span::styled(CTL_TAG, theme::dim()));
             }
         }
         let pad = layout.cmd_w.saturating_sub(content_w);
@@ -549,14 +569,18 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// A task's command with its target-count suffix (`apply·T2`), for the plain
-/// (unstyled) titles in the separator and fullscreen headers.
+/// A task's command with its target-count suffix and `·ctl` tag
+/// (`apply·T2`, `plan·ctl`), for the plain (unstyled) titles in the
+/// separator and fullscreen headers.
 fn cmd_label(t: &Task) -> String {
-    if t.targets.is_empty() {
-        t.command.clone()
-    } else {
-        format!("{}·T{}", t.command, t.targets.len())
+    let mut label = t.command.clone();
+    if !t.targets.is_empty() {
+        label.push_str(&format!("·T{}", t.targets.len()));
     }
+    if t.origin == Origin::Ctl {
+        label.push_str(CTL_TAG);
+    }
+    label
 }
 
 /// Render the output pane: exactly the rows the viewport can show, built by
@@ -787,22 +811,22 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
         // Terraform actions — scope = subset-or-all; Shift = highlighted.
         KeyCode::Char('i') => {
             let t = app.run_scope_indices();
-            let ids = app.enqueue_command("init", vec![], &t);
+            let ids = app.enqueue_command("init", vec![], &t, Origin::User);
             app.record_session_tasks(&ids);
         }
         KeyCode::Char('I') => {
             let t = highlight(app);
-            let ids = app.enqueue_command("init", vec![], &t);
+            let ids = app.enqueue_command("init", vec![], &t, Origin::User);
             app.record_session_tasks(&ids);
         }
         KeyCode::Char('p') => {
             let t = app.run_scope_indices();
-            let ids = app.enqueue_plan(&t);
+            let ids = app.enqueue_plan(&t, Origin::User);
             app.record_session_tasks(&ids);
         }
         KeyCode::Char('P') => {
             let t = highlight(app);
-            let ids = app.enqueue_plan(&t);
+            let ids = app.enqueue_plan(&t, Origin::User);
             app.record_session_tasks(&ids);
         }
         KeyCode::Char('a') => {

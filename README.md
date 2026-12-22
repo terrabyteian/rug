@@ -234,14 +234,14 @@ started that way.
 
 ## Agent control
 
-`rug ctl` lets a coding agent, or a script, follow a rug that you have open in
-another terminal. It is read-only: it can see what ran and wait for it, but it
-can't start, cancel or confirm anything.
+`rug ctl` lets a coding agent, or a script, work with a rug that you have open
+in another terminal. It can see what ran, wait for it, and start plans and
+inits on your board. It can't apply, destroy, upgrade or unlock anything.
 
 ```sh
-rug ctl status                       # active tasks and cached plans
+rug ctl modules                      # module names, latest tasks, cached plans
+rug ctl plan platform/networking platform/networking/subnets --show --wait
 rug ctl output platform/networking   # what the module's latest task printed
-rug ctl wait 3 4                     # block until tasks 3 and 4 finish
 ```
 
 | Command | What it does |
@@ -251,9 +251,34 @@ rug ctl wait 3 4                     # block until tasks 3 and 4 finish
 | `modules` | List the modules, each with its latest task and cached plan |
 | `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
 | `wait <task id>…` | Wait for tasks to finish. `--timeout` stops the waiting, not the tasks |
+| `plan <module>…` | Plan, caching each plan for a later apply. `--replace` is needed to replace a plan you made |
+| `init <module>…` | Run `init` |
+| `cancel <task id>…` | Interrupt tasks that `rug ctl` started |
+| `show <module>` | Put the module's output on your screen |
+
+`plan` and `init` print the new task ids and return at once. `--wait` waits for
+the tasks as `wait` would, and `--show` also shows the first module's output.
+One unknown module name, or one module that already has a task queued behind
+a running one, refuses the whole command and starts nothing.
 
 Module names are exactly as `rug ctl modules` prints them. `--json` prints the
 answer as one JSON value, and escape codes are always removed from task output.
+
+**What stays yours:**
+
+- **Your plans.** `plan` refuses a module whose cached plan you made, or whose
+  plan you are still running, unless it is given `--replace`.
+- **Your tasks.** `cancel` only interrupts tasks started through `rug ctl`. It
+  never kills: cancelling a task twice does nothing the second time.
+- **Your screen.** `show` and `--show` leave it alone if you pressed a key in
+  the last two seconds, or have a dialog, a filter, selected output text,
+  fullscreen output or the state explorer open. `plan --show` and `init --show`
+  still start their tasks.
+- **Your session.** Tasks started through `rug ctl` appear on the Run board,
+  tagged `·ctl`. With no session yet, their modules become one. Otherwise a
+  module your session lacks joins as a *guest row*, marked `+`: the `Shift`
+  keys work on it, but lowercase keys skip it unless you mark it, and it
+  doesn't stop `Enter` from resuming your session.
 
 **Which rug:** the one started in the current directory (or `--dir`, which goes
 before `ctl`), otherwise one started above or below it. If several match,
@@ -261,11 +286,11 @@ before `ctl`), otherwise one started above or below it. If several match,
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Done, and for `wait` every task succeeded |
+| `0` | Done, and for `wait` or `--wait` every task succeeded |
 | `1` | A task failed or was cancelled, or rug refused the command |
 | `2` | Invalid command line |
 | `3` | No rug is open for this project, several are, or it can't be reached |
-| `5` | `wait` timed out; the tasks are still running |
+| `5` | The wait timed out; the tasks are still running |
 
 rug listens on a socket in `/tmp/rug-<uid>/` that only your user can open. The
 help overlay (`?`) shows whether agent control is on. Set `control = false` in
@@ -399,7 +424,7 @@ keys can confirm something you have not seen.
 | `Space` | Toggle row in the board subset |
 | `Ctrl+Space` | Range-select rows |
 | `*` / `c` | Select all rows / clear subset |
-| `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked) |
+| `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked; a `+` [guest row](#agent-control) only if marked) |
 | `I` / `P` / `A` / `D` | Same, highlighted row only |
 | `u` / `U` | Init `-upgrade` / force-unlock |
 | `C` | Cancel active tasks in scope; once all are cancelling, offer to kill them |
