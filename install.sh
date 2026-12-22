@@ -7,7 +7,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | sh
 #
 # Specific version:
-#   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.17.0 sh
+#   curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.17.1 sh
 #
 # Override the install location with RUG_INSTALL_DIR.
 set -eu

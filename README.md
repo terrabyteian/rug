@@ -32,6 +32,9 @@ rug skill install      # once: teaches your agents to use rug
 
 - **Any agent with a shell.** Agents use the `rug ctl` command, so there is no
   plugin or MCP server to run.
+- **Any terminal.** Side by side in tmux, herdr, Rex, Zellij or another
+  multiplexer, or in two ordinary terminal windows. If rug is already open, the
+  agent uses that one.
 - **One board for both of you.** The agent's tasks appear on your board, tagged
   `·ctl`, and use the same cached plans.
 - **It can plan, but it can't approve.** Apply, destroy, `init -upgrade` and
@@ -59,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh 
 Pin a specific version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.17.0 sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/rug/master/install.sh | RUG_VERSION=v0.17.1 sh
 ```
 
 The installer places the `rug` binary in `~/.local/bin` (override with `RUG_INSTALL_DIR`) — make sure that directory is on your `PATH`.
@@ -279,9 +282,19 @@ rug skill install
 ```
 
 Then ask for what you want: "open rug and plan the networking modules", and
-later "apply the first one". The agent opens rug beside it if it can (in Rex or
-tmux, say), or works with the one you have open, and tells you what the plans
-would change before it asks to apply them.
+later "apply the first one". The agent tells you what the plans would change
+before it asks to apply them.
+
+**Where rug runs** doesn't matter: `rug ctl` finds it by project, not by window.
+
+- **Already open?** The agent uses that rug, in whatever terminal it is.
+- **Not open, in a multiplexer:** the agent opens rug in a pane beside itself.
+  The guide has the commands for tmux, herdr and Rex, and tells the agent to use
+  the equivalent in others, such as Zellij, screen, WezTerm or kitty.
+- **Not open, in a plain terminal:** the agent asks you to run `rug` in another
+  window or tab of the same project, and carries on when it is open.
+
+Both have to run on the same machine, as the same user.
 
 `rug skill install` writes a short skill, `rug/SKILL.md`, in `~/.agents/skills`,
 and in Claude Code's skills directory (`~/.claude/skills`, or under

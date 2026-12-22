@@ -185,12 +185,22 @@ a second one for the same project. If it exits 3, read the message:
 - *not allowed to connect*: your shell is sandboxed. See "Sandboxes".
 
 **To open one**, start `rug` in a new pane beside yours without taking the
-focus, in the project's directory:
+focus, in the project's directory. rug runs in any terminal, so use whatever you
+are running in. `env` shows which it is:
 
 ```sh
-rex split -b "$REX_BLOCK" --focus=false -c "$PWD" -- rug    # in Rex
-tmux split-window -h -d -c "$PWD" rug                       # in tmux
+# Rex: REX_BLOCK is set
+rex split -b "$REX_BLOCK" --focus=false -c "$PWD" -- rug
+# tmux: TMUX is set
+tmux split-window -h -d -c "$PWD" rug
+# herdr: HERDR_ENV is 1. The first command prints the new pane's id
+herdr pane split --current --direction right --cwd "$PWD" --no-focus
+herdr pane run <pane id> rug
 ```
+
+In anything else that can open a pane, tab or window from a command (Zellij,
+screen, WezTerm or kitty, say), do the same with its own command. Look it up in
+its help.
 
 Then run `rug ctl ready`. If that gives up, rug probably failed to start.
 `rug list` prints the same error, or the modules it finds. If that looks fine,
