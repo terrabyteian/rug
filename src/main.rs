@@ -10,6 +10,7 @@ mod module;
 mod plan_cache;
 mod runner;
 mod signals;
+mod skill;
 mod state;
 mod task;
 mod ui;
@@ -63,6 +64,8 @@ enum Commands {
     List,
     /// Talk to a rug that is open in another terminal.
     Ctl(ctl::CtlArgs),
+    /// Teach coding agents to use rug.
+    Skill(skill::SkillArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -131,6 +134,12 @@ async fn main() -> Result<ExitCode> {
 
     let cli = Cli::parse();
 
+    // Before anything else: it has nothing to do with a project.
+    if let Some(Commands::Skill(args)) = &cli.command {
+        skill::run(args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let root = cli
         .dir
         .canonicalize()
@@ -183,7 +192,7 @@ async fn main() -> Result<ExitCode> {
         }
 
         // Handled before the config was loaded.
-        Some(Commands::Ctl(_)) => {}
+        Some(Commands::Ctl(_) | Commands::Skill(_)) => {}
 
         Some(Commands::Init(args)) => {
             return run_headless_cmd(&config, &all_modules, "init", &[], &args, false).await;

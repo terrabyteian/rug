@@ -129,6 +129,9 @@ covers — nothing sneaks in.
   matter where you run from. See [Configuration](#configuration).
 - **Arbitrary subcommands** — `rug exec validate --all` runs anything the
   binary supports.
+- **Works with coding agents** — ask one to plan some modules, watch the plans
+  on your own board, and approve what it wants to apply. See
+  [Agent control](#agent-control).
 - **Clean shutdown** — quitting, `Ctrl-C`, a `kill`, a CI cancel or a dropped
   ssh session interrupts running tasks so terraform can release its state
   locks before rug exits. See [Quitting](#quitting) and
@@ -238,6 +241,27 @@ started that way.
 in another terminal. It can see what ran, wait for it, and start plans and
 inits on your board. It can also ask to apply, destroy, upgrade or unlock, but
 none of that runs until you approve it in rug.
+
+**Set up your agent** once:
+
+```sh
+rug skill install
+```
+
+Then ask for what you want: "open rug and plan the networking modules", and
+later "apply the first one". The agent opens rug beside it if it can (in Rex or
+tmux, say), or works with the one you have open, and tells you what the plans
+would change before it asks to apply them.
+
+`rug skill install` writes a short skill, `rug/SKILL.md`, in `~/.agents/skills`,
+and in Claude Code's skills directory (`~/.claude/skills`, or under
+`CLAUDE_CONFIG_DIR`) if you use Claude Code. It never overwrites a file that rug
+didn't write. The skill tells the agent to run `rug skill show`, which prints the
+full guide from the rug you have installed, so upgrading rug upgrades the guide
+too. For an agent that reads neither directory, tell it to run `rug skill show`.
+To remove the skill, delete those `rug` directories.
+
+**What the agent uses**, and you can too:
 
 ```sh
 rug ctl modules                      # module names, latest tasks, cached plans
