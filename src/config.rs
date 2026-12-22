@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Path to the terraform/tofu binary.
@@ -48,17 +49,20 @@ impl Config {
     /// Testable core of `load`: takes the `TF_BINARY` override as a parameter
     /// so tests never depend on the real environment.
     fn load_with(dir: &Path, env_override: Option<&str>) -> Result<Self> {
-        let found = find_config_file(dir).or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|cwd| find_config_file(&cwd))
-        });
+        // Paired with the directory each walk started from: whose tree this is
+        // decides whose config is trusted (`check_owner`).
+        let found = find_config_file(dir)
+            .map(|path| (path, dir.to_path_buf()))
+            .or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                find_config_file(&cwd).map(|path| (path, cwd))
+            });
 
         let mut cfg = match &found {
-            Some(path) => Self::from_file(path)?,
+            Some((path, start)) => Self::from_file(path, start)?,
             None => Self::default(),
         };
-        cfg.source = found;
+        cfg.source = found.map(|(path, _)| path);
 
         cfg.binary = resolve_binary(env_override, &cfg.binary, binary_on_path)?;
         Ok(cfg)
@@ -67,8 +71,13 @@ impl Config {
     /// Read and parse a `rug.toml` that is known to exist. Unlike discovery, a file
     /// that is present but unreadable or malformed is an error rather than a miss —
     /// otherwise a typo would silently hand the run to an ancestor's config.
-    fn from_file(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    fn from_file(path: &Path, start: &Path) -> Result<Self> {
+        let mut file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+        // Checked on the open file, so it cannot be swapped before the read.
+        check_owner(path, &file, start)?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .with_context(|| path.display().to_string())?;
         let cfg: Self = toml::from_str(&content).with_context(|| path.display().to_string())?;
         // Zero permits would park every task on the semaphore forever.
         if cfg.parallelism == 0 {
@@ -76,6 +85,47 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+/// Refuse a `rug.toml` that belongs to some other user.
+///
+/// `binary` names a program rug runs with the caller's credentials, and outside
+/// a repo and `$HOME` the walk goes all the way to `/`. On a shared host that
+/// would let anyone who can write to `/tmp` pick the binary for every project
+/// below it. An error rather than a skip: silently ignoring a config the user
+/// can see would be just as surprising.
+#[cfg(unix)]
+fn check_owner(path: &Path, file: &std::fs::File, start: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = file
+        .metadata()
+        .with_context(|| path.display().to_string())?
+        .uid();
+    let start_owner = std::fs::metadata(start).ok().map(|m| m.uid());
+    // SAFETY: geteuid is a plain syscall that cannot fail.
+    let user = unsafe { libc::geteuid() };
+    if !owner_is_trusted(owner, user, start_owner) {
+        bail!(
+            "{}: owned by another user (uid {owner}), refusing to use it; \
+            put a rug.toml of your own nearer to the modules",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_owner(_path: &Path, _file: &std::fs::File, _start: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Trusted owners are the user, root, and whoever owns the directory the walk
+/// started from. The last keeps a repo bind-mounted into a container (files
+/// owned by the host's uid, rug running as root or a CI user) working, and
+/// gives nothing away: running terraform there already runs that owner's code.
+fn owner_is_trusted(owner: u32, user: u32, start_owner: Option<u32>) -> bool {
+    owner == user || owner == 0 || Some(owner) == start_owner
 }
 
 /// Walk up from `start` to the nearest `rug.toml`, using `$HOME` as the ceiling.
@@ -112,8 +162,7 @@ fn find_config_file_in(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// `Path::new(".").ancestors()` yields only `"."`, so a relative start would never
-/// walk. Callers can't be trusted to have resolved it: main() canonicalizes
-/// best-effort and keeps the raw path on failure.
+/// walk.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -332,6 +381,18 @@ mod tests {
         let cfg = Config::load_with(tmp.path(), Some("from-env")).unwrap();
         assert_eq!(cfg.binary, "from-env");
         assert_eq!(cfg.source, Some(cfg_path));
+    }
+
+    /// A stranger's config is refused; the user's own, root's, and one owned by
+    /// whoever owns the tree (a repo mounted into a container) are not.
+    #[test]
+    fn only_a_strangers_config_is_untrusted() {
+        assert!(owner_is_trusted(501, 501, Some(501)));
+        assert!(owner_is_trusted(0, 501, Some(501)));
+        assert!(owner_is_trusted(1000, 0, Some(1000)));
+        assert!(!owner_is_trusted(666, 501, Some(501)));
+        assert!(!owner_is_trusted(666, 0, Some(1000)));
+        assert!(!owner_is_trusted(666, 501, None));
     }
 
     /// `parallelism = 0` would park every task on a zero-permit semaphore.

@@ -62,11 +62,13 @@ enum Commands {
 
 #[derive(Parser, Debug)]
 struct RunArgs {
-    /// Run on all discovered modules (root modules).
+    /// Run on all discovered root modules (the default without --filter).
+    // Never read: it exists so a script can say what it means.
     #[arg(long)]
     all: bool,
 
-    /// Only run on modules whose path contains this substring.
+    /// Only run on modules whose path, as shown by `rug list`, contains this
+    /// substring.
     #[arg(long)]
     filter: Option<String>,
 
@@ -84,9 +86,12 @@ struct ExecArgs {
     #[arg(trailing_var_arg = true)]
     extra: Vec<String>,
 
+    /// Run on all discovered root modules (the default without --filter).
     #[arg(long)]
     all: bool,
 
+    /// Only run on modules whose path, as shown by `rug list`, contains this
+    /// substring.
     #[arg(long)]
     filter: Option<String>,
 }
@@ -121,7 +126,10 @@ async fn main() -> Result<ExitCode> {
 
     let cli = Cli::parse();
 
-    let root = cli.dir.canonicalize().unwrap_or(cli.dir.clone());
+    let root = cli
+        .dir
+        .canonicalize()
+        .with_context(|| format!("--dir {}", cli.dir.display()))?;
 
     let mut config = Config::load(&root).context("loading config")?;
     // The flag can only turn library listing on; it must not clobber
@@ -150,15 +158,15 @@ async fn main() -> Result<ExitCode> {
 
         Some(Commands::List) => {
             match &config.source {
-                Some(path) => println!("config: {}", path.display()),
-                None => println!("config: (defaults)"),
+                Some(path) => emit(&format!("config: {}", path.display())),
+                None => emit("config: (defaults)"),
             }
             if all_modules.is_empty() {
-                println!("No modules found under {}", root.display());
+                emit(&format!("No modules found under {}", root.display()));
             } else {
                 for m in &all_modules {
                     let tag = if m.is_root() { "" } else { " (library)" };
-                    println!("{}{}", m.display_name, tag);
+                    emit(&format!("{}{}", m.display_name, tag));
                 }
             }
         }
@@ -234,7 +242,8 @@ fn color_enabled(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
 }
 
 /// One line of the per-module stream: `[module] line`, with the child's ANSI
-/// escapes removed unless `color` is set.
+/// escapes removed, or all but its colours if `color` is set: provider output
+/// has no business writing the clipboard or moving the cursor.
 ///
 /// Stripping here, rather than passing `-no-color` to the binary, is what
 /// makes it work for every subcommand: `-no-color` is accepted by `plan`,
@@ -247,7 +256,7 @@ fn color_enabled(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
 /// already strip — are untouched.
 fn stream_line(module_name: &str, line: &str, color: bool) -> String {
     if color {
-        format!("[{module_name}] {line}")
+        format!("[{module_name}] {}", util::keep_sgr(line))
     } else {
         format!("[{module_name}] {}", util::strip_ansi(line))
     }
@@ -410,6 +419,11 @@ async fn run_headless_cmd(
     needs_confirm: bool,
 ) -> Result<ExitCode> {
     let filter = run_args.filter.as_deref().unwrap_or("");
+    // Every path contains "", so `destroy -y --filter "$UNSET"` would hit
+    // every module. Someone who passes a filter means to narrow the run.
+    if run_args.filter.is_some() && filter.is_empty() {
+        anyhow::bail!("--filter is empty; leave it out to run on every module");
+    }
     let modules: Vec<&module::Module> = all_modules
         .iter()
         .filter(|m| m.is_root())
@@ -457,20 +471,11 @@ fn confirm_headless(command: &str, modules: &[&module::Module]) -> Result<()> {
 /// Run `command` on every module in `modules`, streaming output to stdout,
 /// via the same `TaskEngine` the TUI uses.
 ///
-/// Accepted trade-offs versus the old hand-rolled channel/semaphore loop:
-/// - Termination is driven by `engine.has_active_tasks()` rather than the
-///   event channel closing — the engine holds its own sender for the whole
-///   run, so the channel never closes on its own.
-/// - Output lines are now also buffered in `Task.output_lines` (previously
-///   headless mode only ever printed them and threw them away); harmless,
-///   just a bit more memory retained for very chatty commands.
-/// - Failures now propagate through `anyhow::bail!` instead of an immediate
-///   forced-exit call, so a failure prints as `Error: ...` and the process
-///   exits 1 via `main`'s `Result` return path.
-/// - `TaskEngine`'s per-module run/queue bookkeeping never actually engages
-///   here, because every module in `modules` has a distinct path, so at most
-///   one task per module is ever pushed — semantics match the old
-///   implementation, which had no queueing at all.
+/// Two consequences of sharing the engine:
+/// - Termination is driven by `engine.has_active_tasks()`, not by the event
+///   channel closing: the engine holds its own sender for the whole run.
+/// - Output lines stay buffered in `Task.output_lines` after they are printed,
+///   so a very chatty run costs memory.
 ///
 /// When every task has finished — including after a signal — a per-module
 /// summary goes to stderr (`summary_lines`), ahead of the closing `Error:` or
@@ -531,7 +536,7 @@ async fn run_headless(
                         }
                     }
                 }
-                Some(EngineUpdate::Started { .. }) | Some(EngineUpdate::Finished { .. }) => {}
+                Some(EngineUpdate::Started) | Some(EngineUpdate::Finished { .. }) => {}
                 // Channel closed unexpectedly (shouldn't happen — the engine
                 // holds its own sender for as long as it's alive).
                 None => break,

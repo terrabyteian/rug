@@ -14,18 +14,21 @@ pub enum ModuleKind {
 pub struct Module {
     /// Absolute path to the module directory.
     pub path: PathBuf,
-    /// Human-friendly name (relative path from the discovery root).
+    /// Human-friendly name: the path relative to the discovery root, `.` for
+    /// the root itself. Control characters are escaped, because this is printed
+    /// to the terminal and a directory name can hold anything but `/` and NUL.
     pub display_name: String,
     pub kind: ModuleKind,
 }
 
 impl Module {
     pub fn new(path: PathBuf, root: &Path, kind: ModuleKind) -> Self {
-        let display_name = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let display_name = if relative.is_empty() {
+            ".".to_string()
+        } else {
+            escape_controls(&relative)
+        };
         Self {
             path,
             display_name,
@@ -35,5 +38,44 @@ impl Module {
 
     pub fn is_root(&self) -> bool {
         self.kind == ModuleKind::Root
+    }
+}
+
+/// `s` with every control character written as its Rust escape (`\n`,
+/// `\u{1b}`), so a hostile name can neither drive the terminal nor forge extra
+/// lines in a confirmation prompt.
+fn escape_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(path: &str) -> String {
+        Module::new(PathBuf::from(path), Path::new("/r"), ModuleKind::Root).display_name
+    }
+
+    #[test]
+    fn display_name_is_relative_and_never_empty() {
+        assert_eq!(name("/r/infra/vpc"), "infra/vpc");
+        assert_eq!(name("/r"), ".");
+    }
+
+    /// A directory name cannot put escapes or line breaks on the terminal.
+    #[test]
+    fn display_name_escapes_control_characters() {
+        assert_eq!(
+            name("/r/a\nb\x1b]52;c;eA==\x07é"),
+            "a\\nb\\u{1b}]52;c;eA==\\u{7}é"
+        );
     }
 }

@@ -14,7 +14,6 @@ use crate::module::{Module, ModuleKind};
 pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
     let ignore: HashSet<&str> = config.ignore_dirs.iter().map(|s| s.as_str()).collect();
     let mut modules = Vec::new();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
 
     let walker = WalkDir::new(root)
         .follow_links(false)
@@ -33,10 +32,6 @@ pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
             continue;
         }
         let dir = entry.path().to_path_buf();
-        if !visited.insert(dir.clone()) {
-            continue;
-        }
-
         let Some(kind) = classify_dir(&dir) else {
             continue;
         };
@@ -106,8 +101,9 @@ fn collect_config_files(dir: &Path) -> Vec<PathBuf> {
         Ok(entries) => entries
             .flatten()
             .filter(|e| {
-                e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                    && is_config_file_name(&e.file_name().to_string_lossy())
+                // `Path::is_file` follows symlinks, as terraform does when it
+                // loads configuration (`DirEntry::file_type` does not).
+                is_config_file_name(&e.file_name().to_string_lossy()) && e.path().is_file()
             })
             .map(|e| e.path())
             .collect(),
@@ -128,29 +124,23 @@ fn file_declares_backend_or_cloud(path: &Path) -> bool {
     if is_json_config(&name) {
         json_declares_backend_or_cloud(&content)
     } else {
-        hcl_has_backend(&content) || hcl_has_cloud(&content)
+        hcl_declares_backend_or_cloud(&content)
     }
 }
 
-/// Line heuristic for a `backend "type" { ... }` block declaration.
-fn hcl_has_backend(content: &str) -> bool {
-    content.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("backend ") || trimmed == "backend{"
-    })
-}
-
-/// Line heuristic for a `cloud { ... }` block directly inside a top-level
-/// `terraform { ... }` block, the only place terraform accepts one.
+/// Line heuristic for a `backend "type" { ... }` or `cloud { ... }` block
+/// directly inside a top-level `terraform { ... }` block, the only place
+/// terraform accepts one.
 ///
-/// `cloud` is a common word, so unlike [`hcl_has_backend`] this tracks brace
-/// depth: a `cloud {` line counts only at depth 1 of a block opened by a
-/// top-level `terraform` line. That rules out `cloud = ...` arguments and
-/// `cloud` blocks nested in resources, providers or modules. Braces inside
+/// Both are common words, so this tracks brace depth: the line counts only at
+/// depth 1 of a block opened by a top-level `terraform` line. That rules out
+/// `backend = "s3"` in a `terraform_remote_state` data source (which would
+/// turn a library module into one `apply` runs on), `cloud = ...` arguments,
+/// and blocks nested in resources, providers or modules. Braces inside
 /// `"..."` strings and after `#` / `//` comments are ignored. Not covered:
 /// heredocs and `/* */` comments containing unbalanced braces, and a
 /// `terraform { cloud {` written on a single line.
-fn hcl_has_cloud(content: &str) -> bool {
+fn hcl_declares_backend_or_cloud(content: &str) -> bool {
     let mut depth: usize = 0;
     let mut in_terraform = false;
     for line in content.lines() {
@@ -159,10 +149,13 @@ fn hcl_has_cloud(content: &str) -> bool {
         // A `{` alone on the next line still opens the block named above it.
         if depth == 0 && !trimmed.is_empty() && !trimmed.starts_with('{') {
             in_terraform = first_word(trimmed) == "terraform";
-        } else if depth == 1 && in_terraform && first_word(trimmed) == "cloud" {
-            let after = trimmed["cloud".len()..].trim_start();
-            if after.starts_with('{') {
-                return true;
+        } else if depth == 1 && in_terraform {
+            let word = first_word(trimmed);
+            let after = trimmed[word.len()..].trim_start();
+            match word {
+                "cloud" if after.starts_with('{') => return true,
+                "backend" if !after.is_empty() && !after.starts_with('=') => return true,
+                _ => {}
             }
         }
         for c in unquoted_chars(code) {
@@ -285,6 +278,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify_dir(tmp.path()), Some(ModuleKind::Root));
+    }
+
+    /// `backend` as an argument (every `terraform_remote_state` has one) is not
+    /// a backend declaration.
+    #[test]
+    fn remote_state_backend_argument_is_library() {
+        let tmp = dir_with(
+            "main.tf",
+            concat!(
+                "data \"terraform_remote_state\" \"net\" {\n",
+                "  backend = \"s3\"\n",
+                "  config = {\n",
+                "    bucket = \"b\"\n",
+                "  }\n",
+                "}\n",
+            ),
+        );
+        assert_eq!(classify_dir(tmp.path()), Some(ModuleKind::Library));
+    }
+
+    /// Symlinked configuration files count, as they do for terraform; a
+    /// dangling link does not.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_config_files_are_read() {
+        let shared = dir_with("backend.tf", "terraform {\n  backend \"s3\" {}\n}\n");
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("backend.tf");
+        std::os::unix::fs::symlink(shared.path().join("backend.tf"), &link).unwrap();
+        assert_eq!(classify_dir(tmp.path()), Some(ModuleKind::Root));
+
+        std::fs::remove_file(shared.path().join("backend.tf")).unwrap();
+        assert_eq!(classify_dir(tmp.path()), None);
     }
 
     #[test]
