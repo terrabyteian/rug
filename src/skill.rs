@@ -225,7 +225,11 @@ Leave rug open when you are done. Closing it drops the cached plans.
   all of them, ask.** Don't guess. "The networking modules" is every module with
   networking in its name; "networking" alone could be one of them or all. Say
   which ones you took it to mean.
-- A module that you just added is missing until the user presses `r` in rug.
+- After you add or remove a module's directory, run `rug ctl refresh`. It prints
+  what changed in rug's list. A new module is listed once it has a `backend` or
+  `cloud` block, or a `.terraform.lock.hcl`. If it has none of them, run `init` in
+  its directory with the project's binary (`rug ctl status --json` names it), then
+  refresh again.
 - A module that has never been initialised fails to plan ("Initial configuration
   of the requested backend", or a missing provider or module). Run
   `rug ctl init platform/dns --wait`, then plan again.

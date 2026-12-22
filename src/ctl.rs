@@ -12,8 +12,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::control::{
-    CancelInfo, Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, Refusal, RequestInfo,
-    RequestStatus, RequestedInfo, ShowInfo, StartedInfo, StatusInfo, TaskInfo, WaitInfo,
+    CancelInfo, Command, ModulesInfo, OutputInfo, OutputOf, PlanInfo, RefreshInfo, Refusal,
+    RequestInfo, RequestStatus, RequestedInfo, ShowInfo, StartedInfo, StatusInfo, TaskInfo,
+    WaitInfo,
 };
 use crate::control_socket::{self, Instance};
 use crate::task::{Origin, TaskStatus};
@@ -52,6 +53,8 @@ enum CtlCommand {
     Status,
     /// List the modules, each with its latest task and cached plan.
     Modules,
+    /// Look for modules again, after adding or removing one.
+    Refresh,
     /// Print a task's output.
     Output {
         /// A module name, for its latest task, or a task id. Write a module
@@ -272,6 +275,15 @@ fn execute(dir: &Path, args: &CtlArgs) -> Result<Exit, (Exit, Refusal)> {
                 emit(&answer.to_string());
             } else {
                 print_lines(module_lines(&parse(answer).map_err(failed)?));
+            }
+            Ok(Exit::Ok)
+        }
+        CtlCommand::Refresh => {
+            let answer = ask(Command::Refresh)?;
+            if args.json {
+                emit(&answer.to_string());
+            } else {
+                print_lines(refresh_lines(&parse(answer).map_err(failed)?));
             }
             Ok(Exit::Ok)
         }
@@ -751,6 +763,17 @@ fn module_lines(info: &ModulesInfo) -> Vec<String> {
         .into_iter()
         .map(|line| line.trim_start().to_string())
         .collect()
+}
+
+fn refresh_lines(info: &RefreshInfo) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.extend(info.added.iter().map(|name| format!("added {name}")));
+    lines.extend(info.removed.iter().map(|name| format!("removed {name}")));
+    if lines.is_empty() {
+        lines.push("nothing added or removed".to_string());
+    }
+    lines.push(format!("modules: {}", info.modules));
+    lines
 }
 
 fn output_header(info: &OutputInfo) -> String {

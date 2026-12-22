@@ -326,7 +326,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
         KeyCode::Char(']') => app.increase_depth(),
 
         // Refresh / reset.
-        KeyCode::Char('r') => app.refresh_modules(),
+        KeyCode::Char('r') => {
+            // Best effort: the old list stays if it fails.
+            let _ = app.refresh_modules();
+        }
         KeyCode::Char('R') => app.request_reset_confirm(),
 
         // Review what `rug ctl` asked for.
