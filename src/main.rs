@@ -1,5 +1,8 @@
 mod app;
 mod config;
+mod control;
+mod control_socket;
+mod ctl;
 mod discovery;
 mod engine;
 mod lock;
@@ -58,6 +61,8 @@ enum Commands {
     Exec(ExecArgs),
     /// List discovered modules and exit.
     List,
+    /// Talk to a rug that is open in another terminal.
+    Ctl(ctl::CtlArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -131,6 +136,12 @@ async fn main() -> Result<ExitCode> {
         .canonicalize()
         .with_context(|| format!("--dir {}", cli.dir.display()))?;
 
+    // Before the config and discovery: the open rug has both already, and a
+    // client must not need a terraform binary or wait for a tree walk.
+    if let Some(Commands::Ctl(args)) = cli.command {
+        return Ok(ctl::run(&root, args));
+    }
+
     let mut config = Config::load(&root).context("loading config")?;
     // The flag can only turn library listing on; it must not clobber
     // `show_library_modules = true` from rug.toml.
@@ -170,6 +181,9 @@ async fn main() -> Result<ExitCode> {
                 }
             }
         }
+
+        // Handled before the config was loaded.
+        Some(Commands::Ctl(_)) => {}
 
         Some(Commands::Init(args)) => {
             return run_headless_cmd(&config, &all_modules, "init", &[], &args, false).await;

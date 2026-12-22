@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -6,7 +7,8 @@ use crate::plan_cache::PlanHandle;
 use crate::util::strip_ansi;
 
 /// Status of a task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
     Pending,
     Running,
@@ -37,7 +39,7 @@ impl TaskStatus {
 ///
 /// `has_summary` is set when any terminal Plan/Apply/Destroy summary line was
 /// parsed, allowing the UI to distinguish "saw 0 changes" from "no output yet".
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceCounts {
     pub add: u32,
     pub change: u32,
@@ -47,7 +49,13 @@ pub struct ResourceCounts {
     /// A "No changes." line was seen.
     pub no_changes: bool,
     /// A terminal summary line was parsed (Plan:, Apply complete!, Destroy complete!).
+    /// Not sent to `rug ctl`, which only ever gets counts that have one.
+    #[serde(skip_serializing, default = "summary_seen")]
     pub has_summary: bool,
+}
+
+fn summary_seen() -> bool {
+    true
 }
 
 impl ResourceCounts {

@@ -15,6 +15,8 @@ pub struct Config {
     /// Also list library modules (those without backend/lock signals) in
     /// `rug list`. The TUI and the run subcommands only ever act on root modules.
     pub show_library_modules: bool,
+    /// Let `rug ctl` talk to the TUI over a local socket.
+    pub control: bool,
     /// Path of the `rug.toml` this config came from; `None` when using defaults.
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -32,6 +34,7 @@ impl Default for Config {
                 ".terragrunt-cache".into(),
             ],
             show_library_modules: false,
+            control: true,
             source: None,
         }
     }
@@ -404,6 +407,15 @@ mod tests {
         let err = Config::load_with(tmp.path(), Some("tf")).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("parallelism"), "error should say why: {msg}");
+    }
+
+    #[test]
+    fn control_is_on_unless_turned_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = write_config(tmp.path());
+        assert!(Config::load_with(tmp.path(), Some("tf")).unwrap().control);
+        std::fs::write(cfg_path, "control = false\n").unwrap();
+        assert!(!Config::load_with(tmp.path(), Some("tf")).unwrap().control);
     }
 
     #[test]

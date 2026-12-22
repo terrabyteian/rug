@@ -232,6 +232,53 @@ to finish the operation it is in the middle of.
 `nohup rug …` survives a closed terminal: rug leaves SIGHUP ignored when it was
 started that way.
 
+## Agent control
+
+`rug ctl` lets a coding agent, or a script, follow a rug that you have open in
+another terminal. It is read-only: it can see what ran and wait for it, but it
+can't start, cancel or confirm anything.
+
+```sh
+rug ctl status                       # active tasks and cached plans
+rug ctl output platform/networking   # what the module's latest task printed
+rug ctl wait 3 4                     # block until tasks 3 and 4 finish
+```
+
+| Command | What it does |
+|---|---|
+| `ready` | Wait until a rug for this project is open (`--timeout`, 10 seconds by default) |
+| `status` | Show the active tasks and cached plans, with their ids |
+| `modules` | List the modules, each with its latest task and cached plan |
+| `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
+| `wait <task id>…` | Wait for tasks to finish. `--timeout` stops the waiting, not the tasks |
+
+Module names are exactly as `rug ctl modules` prints them. `--json` prints the
+answer as one JSON value, and escape codes are always removed from task output.
+
+**Which rug:** the one started in the current directory (or `--dir`, which goes
+before `ctl`), otherwise one started above or below it. If several match,
+`rug ctl` lists them and you choose with `--pid`.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done, and for `wait` every task succeeded |
+| `1` | A task failed or was cancelled, or rug refused the command |
+| `2` | Invalid command line |
+| `3` | No rug is open for this project, several are, or it can't be reached |
+| `5` | `wait` timed out; the tasks are still running |
+
+rug listens on a socket in `/tmp/rug-<uid>/` that only your user can open. The
+help overlay (`?`) shows whether agent control is on. Set `control = false` in
+`rug.toml` to turn it off.
+
+An agent whose shell is sandboxed may not be allowed to use Unix sockets.
+`rug ctl` then says it can't connect. For Claude Code's sandbox, allow the
+directory in its `settings.json`, with your own user id (`id -u`):
+
+```json
+{ "sandbox": { "network": { "allowUnixSockets": ["/tmp/rug-501"] } } }
+```
+
 ## Extra arguments, workspaces and ordering
 
 **Extra arguments.** Tasks inherit rug's environment, so terraform's own
@@ -287,6 +334,9 @@ ignore_dirs = [".terraform", ".git", "node_modules", ".terragrunt-cache"]
 # Also list library modules (no backend/cloud/lock signals) in `rug list`,
 # like --show-library (default: false).
 show_library_modules = false
+
+# Let `rug ctl` talk to an open rug (default: true).
+control = true
 ```
 
 **Binary detection priority:**
