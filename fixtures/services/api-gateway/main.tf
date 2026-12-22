@@ -1,9 +1,8 @@
 terraform {
   required_version = ">= 1.0"
 
-  # No backend block here — this module is detected as a root module
-  # solely because .terraform.lock.hcl exists (initialized but backend
-  # configured elsewhere, e.g. via TF_BACKEND_CONFIG).
+  # No backend block here — detected as a root module from its
+  # .terraform.lock.hcl and terraform.tfstate.
 
   required_providers {
     null = {

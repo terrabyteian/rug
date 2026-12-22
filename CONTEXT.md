@@ -22,7 +22,8 @@ listed is current.
 **Module** — a directory directly containing configuration files: `*.tf`,
 `*.tf.json`, `*.tofu` or `*.tofu.json`, whichever binary is configured
 (`module::Module`). Identified by its absolute `path`; shown by its
-`display_name`, the path relative to the root. Every task, session entry,
+`display_name`, the path relative to the root (`.` for the root itself), with
+control characters escaped. Every task, session entry,
 plan-cache entry, and lock lookup keys on the path, never on a list index.
 _Avoid_: stack, project, workspace (terraform's own, unrelated term).
 
@@ -40,7 +41,8 @@ directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r`
 **Root** — the directory discovery starts from: `--dir`, canonicalized once in
 `main` and stored as `App::root`. Config discovery walks *up* from it to the
 nearest `rug.toml`, stopping after the directory holding `.git` or `$HOME`
-(`config::find_config_file_in`).
+(`config::find_config_file_in`). A `rug.toml` owned by a stranger is an error
+(`config::check_owner`).
 _Avoid_: cwd (the process cwd is only a fallback for config lookup).
 
 **Binary** — the terraform or tofu executable rug spawns (`Config::binary`).
@@ -73,7 +75,7 @@ child process is created. The child leads a session of its own, with
 sends one SIGINT to the child's process group (what a terminal Ctrl-C does)
 and moves the task to `Cancelling`, so terraform can release its state lock;
 a second request sends SIGKILL to the group. The engine never sends SIGKILL
-first.
+first, and the TUI asks separately before the second (`Modal::KillTasks`).
 _Avoid_: kill (for the first level).
 
 **Shutdown** — cancel applied to the whole engine, and the only way rug
@@ -88,7 +90,8 @@ _Avoid_: force quit (rug no longer exits past its children).
 
 **Signal** — SIGINT, SIGTERM or SIGHUP as `signals::Signal`. Each starts a
 shutdown; a second one escalates it. A run a signal stopped exits
-`128 + number`.
+`128 + number`. A SIGHUP that was ignored when rug started (`nohup`) stays
+ignored.
 
 **Resource counts** — the add/change/destroy/import/forget numbers parsed from
 a task's `Plan:` / `Apply complete!` / `Destroy complete!` / `No changes.`
@@ -155,9 +158,12 @@ only arms a `PendingSel`; a drag materializes it; release copies (native
 clipboard plus OSC 52). A plain click never selects, it only clears.
 
 **Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
-`CancelTasks`, `ClearTasks`, `Reset`, `Quit`. Mutually exclusive by
-construction. Destructive commands (`ConfirmKind`: apply, destroy,
-init -upgrade, force-unlock) always pass through `Confirm`. `Quit` is the one
+`CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`. Mutually exclusive
+by construction. Only a plain `y` confirms one, and not before it has been
+drawn and input has paused (`ui::ConfirmGuard`). Destructive commands (`ConfirmKind`: apply, destroy,
+init -upgrade, force-unlock) always pass through `Confirm`, which for an apply
+names the cached plan it showed: a different one by the time it is confirmed
+puts the dialog up again. `Quit` is the one
 modal that can sit over fullscreen output and the state explorer, and it has
 two stages (`App::quit_step`): a confirmation, then — once a shutdown has
 begun — the list of tasks rug is waiting on.
@@ -166,7 +172,9 @@ begun — the list of tasks rug is waiting on.
 
 **State explorer** — the full-window browser of one module's terraform state
 (`app::StateExplorer`, content from `state::read_state`, loaded in the
-background). Rows are grouped by module prefix (`app::ExplorerRow`): a
+background). It reads the state terraform's own commands would act on: the
+active workspace's file for a local backend, `state pull` for a remote one,
+never a leftover local file. Rows are grouped by module prefix (`app::ExplorerRow`): a
 selectable *module header* above its indented member resources.
 
 **Resource detail** — the drill-down from an explorer row
@@ -214,6 +222,10 @@ say so explicitly rather than drifting.
 - **Config lookup is bounded.** The `rug.toml` walk stops at the repo root or
   `$HOME`, and a malformed file is an error, never a silent fall-through to an
   ancestor.
+- **Untrusted text never drives the terminal.** Task output, directory names,
+  resource keys and lock holders are data. Every reading of output goes through
+  `util::pieces`, module names are escaped in `Module::new`, and `ui::draw`
+  neutralises control characters in the finished frame.
 - **The terminal is always restored.** `run_tui` pops the keyboard-enhancement
   flags before leaving the alternate screen and never prints while raw mode is
   on. Termination signals are handled, not fatal, so this covers a `kill` and

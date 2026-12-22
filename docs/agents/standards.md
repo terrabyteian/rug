@@ -11,12 +11,12 @@ Code is cited by symbol, not line number, so the citations survive edits.
 Nothing lands red. `.github/workflows/ci.yml` runs these three commands on
 every push to `master` and every pull request (docs-only changes are
 skipped), on `ubuntu-latest` with the stable toolchain. It is the only job; it
-does no release work. It is Linux-only on purpose, to stay inside the free
+does no release work, but `release.yml` calls it and waits for it. It is Linux-only on purpose, to stay inside the free
 Actions tier even if the repo goes private — don't add macOS or larger
 runners. CI is what executes the `target_os = "linux"` code (the `memfd` plan
 cache) under test; macOS is covered by `scripts/release.sh`, which runs the
-same three on the maintainer's Mac before it will build anything (its
-"Checks" step), so a release is gated even if CI is red or unavailable:
+same three on macOS (the release runner, or the maintainer's Mac) before it will build anything (its
+"Checks" step), so a local release is gated even if CI is unavailable:
 
 ```
 cargo fmt --all -- --check
@@ -26,14 +26,14 @@ cargo test --workspace
 
 Clippy is zero-warning, not warning-tolerant: every `#[allow(...)]` in the
 tree carries its reason beside it (`runner::spawn_task`,
-`EngineUpdate::Started`, `LockInfo::operation`, `App::ready_plan_for_task`,
+`LockInfo::operation`, `App::ready_plan_for_task`,
 and two in `ui/output_layout.rs`). `cargo fmt` output is
 authoritative. `--skip-checks` is a recovery flag, not a workflow.
 
 ## Testing
 
 **All tests are inline**, in a `mod tests` at the bottom of the file they
-test — 17 files, ~160 `#[test]` plus 22 `#[tokio::test]`, no `tests/`
+test — 18 files, ~235 `#[test]` plus 27 `#[tokio::test]`, no `tests/`
 directory. Don't add a `tests/` file for something that could be a `mod tests`.
 
 **Seams are pure functions with the environment passed in.** `config.rs`
@@ -64,8 +64,9 @@ a cursor-row legibility test built on the `lift_color(fg) == fg` invariant
 (`ui::theme::lift_color`). A new screen or overlay gets both.
 
 Mouse behaviour is driven by calling `handle_mouse` with synthesized events.
-**Key handlers are not driven from tests** — nothing calls `handle_key_event`
-or a screen's `handle_key`; tests construct state (`demo_app`, `make_session`,
+**Key handlers are mostly not driven from tests**: the exceptions feed keys
+through `draw_and_read` to test how confirm dialogs treat input. Otherwise tests
+construct state (`demo_app`, `make_session`,
 `attach_output`) and call `App` methods. Keys are covered end-to-end by the
 `/verify` skill instead: build, drive the binary in a pty against `fixtures/`,
 snapshot the `pyte` screen (`.claude/skills/verify/SKILL.md` has the DA1-reply
@@ -125,8 +126,8 @@ overlay, with `ui/select.rs` and `ui/run.rs` as the two screens (each exports
 thread. A new `ui/` module gets a `pub mod` line at the top
 of `ui/mod.rs` and nothing else.
 
-Visibility is **`pub` by default**: ~185 `pub fn` against 4 `pub(crate) fn`
-(`state::resolve_state_path`, `ui::output::parse_ansi` / `slice_spans`,
+Visibility is **`pub` by default**: ~220 `pub fn` against 5 `pub(crate) fn`
+(`state::resolve_state_path`, `ui::output::parse_ansi` / `cell_width` / `slice_spans`,
 `ui::theme::lift_color`). `App` fields are `pub` and read directly by `ui/`;
 mutation goes through `App` methods, and render passes write back only
 geometry (`ViewportHeights`, `OutputLayout`). `app.rs` groups its impl under
@@ -141,7 +142,8 @@ that.
 ## Dependencies
 
 Thirteen crates in the single `Cargo.toml`, caret versions except
-`unicode-width = "=0.2.0"` and `arboard = "3.6.1"`. `Cargo.lock` is committed
+`unicode-width = "=0.2.0"` (it must match ratatui's). `arboard` is built
+without its default image support; rug only copies text. `Cargo.lock` is committed
 (it's a binary). No `rust-version`; the tree uses `Option::is_none_or` and
 `c"…"` literals, so it needs a recent stable.
 
@@ -184,6 +186,6 @@ fan-out (`tapes/README.md`). Run `fixtures/reset.sh --keep-init` before
 recording or verifying.
 
 README GIFs are recorded, not drawn: `tapes/*.tape` → `docs/demo-*.gif` via
-`scripts/record-demos.sh`, which resets fixtures between mutating tapes and
+`scripts/record-demos.sh`, which gives each mutating tape a fresh copy of the fixtures and
 warns above 2 MB. Change a key binding or a screen layout, re-record the tapes
 that show it.

@@ -57,6 +57,3 @@ none).
   reintroduce them.
 - `cargo-zigbuild` lives in `~/.cargo/bin`, which non-interactive shells may
   not have on PATH; the script exports it itself.
-- Git identity is repo-local on this machine (global is unset); a fresh
-  clone needs `git config user.name "Ian Hall"` / `git config user.email
-  terrabytian@gmail.com` before committing.

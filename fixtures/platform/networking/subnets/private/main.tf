@@ -2,7 +2,7 @@ terraform {
   required_version = ">= 1.0"
 
   backend "local" {
-    path = "../../../../../.state/platform-networking-subnets-private.tfstate"
+    path = "../../../../.state/platform-networking-subnets-private.tfstate"
   }
 
   required_providers {

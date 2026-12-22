@@ -1,7 +1,6 @@
 /target
 /dist
 /.claude/settings.local.json
-/.state/
 fixtures/.state/
 **/.terraform/
 **/*.tfstate.backup
