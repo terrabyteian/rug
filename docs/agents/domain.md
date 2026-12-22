@@ -18,7 +18,7 @@ one crate:
 ```
 /
 ├── CONTEXT.md
-├── docs/adr/            ← created with the first ADR; absent until then
+├── docs/adr/
 └── src/
     ├── main.rs  app.rs  engine.rs  runner.rs  task.rs  ...
     └── ui/

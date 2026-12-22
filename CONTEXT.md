@@ -6,7 +6,8 @@ a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
 (clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
 `runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/signals.rs`
 (termination signals), `src/control.rs` / `control_socket.rs` / `ctl.rs`
-(agent control), `src/ui/` (screens and overlays).
+(agent control), `src/skill.rs` (what agents are told about it), `src/ui/`
+(screens and overlays).
 
 This file holds the project's vocabulary and its hard constraints. Decisions
 with a rationale worth preserving live in `docs/adr/`. What shipped when lives
@@ -161,6 +162,13 @@ already had (`SessionModule::guest`), marked `+` on the board. The `Shift` keys
 reach it; lowercase keys only once it is marked; and it does not count when
 `Enter` decides whether to resume. With no session, `ctl` modules become one
 with normal rows instead.
+
+**Guide / stub** — the two texts of `rug skill` (`skill::GUIDE`, `skill::STUB`).
+The guide explains `rug ctl` to an agent and is printed from the binary by
+`rug skill show`, so it matches the installed version. The stub is the
+`SKILL.md` that `rug skill install` writes; it only says when to use rug and to
+read the guide. A line in it (`skill::MARKER`) marks the file as rug's to
+replace.
 
 ### Screens and sessions
 

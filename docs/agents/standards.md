@@ -33,7 +33,7 @@ authoritative. `--skip-checks` is a recovery flag, not a workflow.
 ## Testing
 
 **All tests are inline**, in a `mod tests` at the bottom of the file they
-test — 18 files, ~235 `#[test]` plus 27 `#[tokio::test]`, no `tests/`
+test — 23 files, ~280 `#[test]` plus 45 `#[tokio::test]`, no `tests/`
 directory. Don't add a `tests/` file for something that could be a `mod tests`.
 
 **Seams are pure functions with the environment passed in.** `config.rs`
@@ -122,6 +122,8 @@ the headless driver; `app.rs` is the UI-agnostic state machine (`App`,
 `signals.rs` turns SIGINT/SIGTERM/SIGHUP into values both front ends poll;
 `control.rs` answers `rug ctl` from the event loop, `control_socket.rs` is the
 socket under it (both ends) and `ctl.rs` the client command;
+`skill.rs` holds the guide that teaches agents to use it, and installs the
+pointer to it;
 `ui/mod.rs` owns terminal setup, the event loop, `draw` dispatch and every
 overlay, with `ui/select.rs` and `ui/run.rs` as the two screens (each exports
 `render` + `handle_key`) and `ui/input.rs` reading the terminal on its own
@@ -171,7 +173,9 @@ constraint someone would otherwise undo is the point.
 
 Keep `README.md` in sync with user-visible behaviour — commands, flags, key
 bindings, config fields, install, platforms — and nothing internal
-(`CLAUDE.md`, `AGENTS.md`). Keep `CONTEXT.md` in sync when a term or an
+(`CLAUDE.md`, `AGENTS.md`). A change to `rug ctl` usually needs the agents'
+guide (`skill::GUIDE`) changed too; a test checks that the commands in it exist,
+not that what it says about them is true. Keep `CONTEXT.md` in sync when a term or an
 architectural constraint changes. Recent commits use conventional prefixes
 (`fix:`, `chore:`, `docs:`); release notes are generated from them, so write
 for a changelog reader.
