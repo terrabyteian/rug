@@ -228,6 +228,24 @@ pub enum RequestEnd {
     Quit,
 }
 
+/// What a refresh did to the module list, by display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleChanges {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Why a refresh left the module list as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshError {
+    /// Discovery failed, and how.
+    Discovery(String),
+    /// This module is gone from disk, but the user has a confirm dialog or the
+    /// state explorer open on it. Taking either away under their hands could
+    /// send their next key somewhere else.
+    InUse(String),
+}
+
 /// A single overlay modal. At most one is active at a time.
 pub enum Modal {
     Help,
@@ -833,16 +851,89 @@ impl App {
     }
 
     /// Re-run module discovery against the original root directory and update
-    /// the module list. Selection is clamped; multi-select is cleared since
-    /// indices may have shifted.
-    pub fn refresh_modules(&mut self) {
-        let Ok(modules) = discovery::discover(&self.root, &self.config) else {
-            return;
+    /// the module list. `rug ctl refresh` can do this at any moment, so
+    /// whatever the user has marked or open stays on the modules it was on. On
+    /// an error the old list stays.
+    pub fn refresh_modules(&mut self) -> Result<ModuleChanges, RefreshError> {
+        let found = discovery::discover(&self.root, &self.config)
+            .map_err(|e| RefreshError::Discovery(format!("{e:#}")))?;
+        self.replace_modules(found.into_iter().filter(|m| m.is_root()).collect())
+    }
+
+    /// Swap in a new module list, moving every index into the old one by path.
+    fn replace_modules(&mut self, new: Vec<Module>) -> Result<ModuleChanges, RefreshError> {
+        let index: HashMap<&Path, usize> = new
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.path.as_path(), i))
+            .collect();
+        // Where each module of the old list is in the new one.
+        let moved: Vec<Option<usize>> = self
+            .modules
+            .iter()
+            .map(|m| index.get(m.path.as_path()).copied())
+            .collect();
+        let new_idx = |old: usize| moved.get(old).copied().flatten();
+
+        for old in self.overlay_modules() {
+            if new_idx(old).is_none() {
+                let name = self.modules.get(old).map(|m| m.display_name.clone());
+                return Err(RefreshError::InUse(name.unwrap_or_default()));
+            }
+        }
+
+        let kept: HashSet<usize> = moved.iter().flatten().copied().collect();
+        let added = new.iter().enumerate().filter(|(i, _)| !kept.contains(i));
+        let gone = self
+            .modules
+            .iter()
+            .zip(&moved)
+            .filter(|(_, to)| to.is_none());
+        let changes = ModuleChanges {
+            added: added.map(|(_, m)| m.display_name.clone()).collect(),
+            removed: gone.map(|(m, _)| m.display_name.clone()).collect(),
         };
-        self.modules = modules.into_iter().filter(|m| m.is_root()).collect();
-        self.multi_select.clear();
+
+        // The cursor and the anchor are positions in the visible list.
+        let visible = self.visible_module_indices();
+        let at = |pos: usize| visible.get(pos).and_then(|&old| new_idx(old));
+        let cursor = at(self.selected_module);
+        let anchor = self.multi_select_anchor.and_then(at);
+
+        self.modules = new;
+        self.multi_select = self
+            .multi_select
+            .iter()
+            .filter_map(|&old| new_idx(old))
+            .collect();
+        let visible = self.visible_module_indices();
+        let position = |idx: Option<usize>| visible.iter().position(|&i| Some(i) == idx);
+        if let Some(pos) = position(cursor) {
+            self.selected_module = pos;
+        }
+        self.multi_select_anchor = position(anchor);
         self.clamp_module_selection();
+
+        if let Some(Modal::Confirm(confirm)) = &mut self.modal {
+            for target in &mut confirm.targets {
+                target.module_idx = new_idx(target.module_idx).unwrap_or(target.module_idx);
+            }
+        }
+        if let Some(explorer) = &mut self.state_explorer {
+            explorer.module_idx = new_idx(explorer.module_idx).unwrap_or(explorer.module_idx);
+        }
         self.remap_session();
+        Ok(changes)
+    }
+
+    /// The modules that an open confirm dialog or state explorer acts on.
+    fn overlay_modules(&self) -> Vec<usize> {
+        let mut modules = Vec::new();
+        if let Some(Modal::Confirm(confirm)) = &self.modal {
+            modules.extend(confirm.targets.iter().map(|t| t.module_idx));
+        }
+        modules.extend(self.state_explorer.as_ref().map(|e| e.module_idx));
+        modules
     }
 
     /// `*` key: select every visible module, or clear them all if they are
@@ -3639,6 +3730,58 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A refresh can come from `rug ctl` while the user is in the middle of
+    /// something: marks, cursor, dialog and explorer stay on their modules
+    /// although every index moves.
+    #[test]
+    fn a_refresh_keeps_everything_on_its_module() {
+        let mut app = multi_module_app(4);
+        let all = app.modules.clone();
+        app.modules = all[1..].to_vec();
+        app.multi_select = vec![0, 2];
+        app.selected_module = 1;
+        app.multi_select_anchor = Some(2);
+        app.stage_module_confirm(ConfirmKind::Destroy, &[2]);
+
+        // `m0` appears in front and `m1`, which is marked, goes.
+        let new = vec![all[0].clone(), all[2].clone(), all[3].clone()];
+        let changes = app.replace_modules(new).unwrap();
+        assert_eq!(changes.added, ["m0"]);
+        assert_eq!(changes.removed, ["m1"]);
+        assert_eq!(app.multi_select, [2]);
+        assert_eq!(app.selected_module, 1);
+        assert_eq!(app.multi_select_anchor, Some(2));
+
+        app.replace_modules(all).unwrap();
+        assert_eq!(app.multi_select, [3]);
+        assert_eq!(app.selected_module, 2);
+        let Some(Modal::Confirm(confirm)) = &app.modal else {
+            panic!("the dialog went away");
+        };
+        assert_eq!(confirm.targets[0].module_name, "m3");
+        assert_eq!(confirm.targets[0].module_idx, 3);
+    }
+
+    /// Nothing the user is about to answer disappears from under them: the
+    /// refresh is refused and the list stays as it was.
+    #[test]
+    fn a_refresh_never_takes_away_an_open_dialog_or_explorer() {
+        let mut app = multi_module_app(2);
+        let in_use = Err(RefreshError::InUse("m1".to_string()));
+        let without_m1 = vec![app.modules[0].clone()];
+
+        app.stage_module_confirm(ConfirmKind::Destroy, &[1]);
+        assert_eq!(app.replace_modules(without_m1.clone()), in_use);
+        assert_eq!(app.modules.len(), 2);
+        app.modal = None;
+
+        app.open_state_explorer(1);
+        assert_eq!(app.replace_modules(without_m1.clone()), in_use);
+        let without_m0 = vec![app.modules[1].clone()];
+        app.replace_modules(without_m0).unwrap();
+        assert_eq!(app.state_explorer.as_ref().unwrap().module_idx, 0);
     }
 
     /// Guest rows: lowercase keys pass them by unless marked; refreshing away

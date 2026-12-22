@@ -318,6 +318,7 @@ rug ctl apply 1 --wait               # ask you to apply plan 1, and wait for it
 | `ready` | Wait until a rug for this project is open (`--timeout`, 10 seconds by default) |
 | `status` | Show the active tasks, cached plans and open requests, with their ids |
 | `modules` | List the modules, each with its latest task and cached plan |
+| `refresh` | Look for modules again, as `r` does, and print which were added or removed |
 | `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
 | `wait <id>…` | Wait for tasks to finish, or for you to answer requests and for what they start. `--timeout` stops the waiting, nothing else |
 | `plan <module>…` | Plan, caching each plan for a later apply. `--replace` is needed to replace a plan you made |
@@ -364,7 +365,9 @@ asking for the same thing again returns the open request. Resetting the session
 - **Your screen.** `show` and `--show` leave it alone if you pressed a key in
   the last two seconds, or have a dialog, a filter, selected output text,
   fullscreen output or the state explorer open. `plan --show` and `init --show`
-  still start their tasks.
+  still start their tasks. `refresh` keeps your marks and cursor where they are,
+  and is refused if it would remove a module you have a dialog or the state
+  explorer open on.
 - **Your session.** Tasks started through `rug ctl` appear on the Run board,
   tagged `·ctl`. With no session yet, their modules become one. Otherwise a
   module your session lacks joins as a *guest row*, marked `+`: the `Shift`

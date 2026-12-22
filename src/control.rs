@@ -17,7 +17,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::app::{App, ConfirmKind, Request, RequestEnd, RequestState, RequestTarget};
+use crate::app::{
+    App, ConfirmKind, RefreshError, Request, RequestEnd, RequestState, RequestTarget,
+};
 use crate::control_socket::Server;
 use crate::plan_cache::PlanEntry;
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
@@ -46,6 +48,8 @@ pub enum Command {
     Hello,
     Status,
     Modules,
+    /// Look for modules again, as `r` does.
+    Refresh,
     Output {
         of: OutputOf,
         /// Only the last this many lines; all of them if `None`.
@@ -120,9 +124,9 @@ pub struct Reply {
     pub pid: u32,
     pub version: String,
     pub root: String,
-    /// The answer: `StatusInfo`, `ModulesInfo`, `OutputInfo`, `WaitInfo`,
-    /// `StartedInfo`, `RequestedInfo`, `CancelInfo` or `ShowInfo`, matching
-    /// the command.
+    /// The answer: `StatusInfo`, `ModulesInfo`, `RefreshInfo`, `OutputInfo`,
+    /// `WaitInfo`, `StartedInfo`, `RequestedInfo`, `CancelInfo` or `ShowInfo`,
+    /// matching the command.
     /// Absent when `error` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<Value>,
@@ -175,6 +179,16 @@ pub struct ModuleInfo {
     pub task: Option<TaskInfo>,
     /// The cached plan the next apply would use.
     pub plan: Option<PlanInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefreshInfo {
+    /// How many modules there are now.
+    pub modules: usize,
+    /// Names of the modules that were not in the list before.
+    pub added: Vec<String>,
+    /// Names of the modules that are not in the list any more.
+    pub removed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,6 +387,7 @@ impl Control {
                 Command::Hello => Ok(Value::Null),
                 Command::Status => to_answer(&status(app)),
                 Command::Modules => to_answer(&modules(app)),
+                Command::Refresh => refresh(app).and_then(|info| to_answer(&info)),
                 Command::Output { of, tail } => {
                     output(app, &of, tail).and_then(|out| to_answer(&out))
                 }
@@ -532,6 +547,27 @@ fn modules(app: &App) -> ModulesInfo {
             })
             .collect(),
     }
+}
+
+fn refresh(app: &mut App) -> Result<RefreshInfo, Refusal> {
+    let changes = app.refresh_modules().map_err(|e| match e {
+        RefreshError::Discovery(why) => Refusal::new(
+            "discovery_failed",
+            format!("kept the old module list: {why}"),
+        ),
+        RefreshError::InUse(name) => Refusal::new(
+            "view_busy",
+            format!(
+                "kept the old module list: {name} is gone, but the user has a dialog or \
+                 the state explorer open on it; try again once they have closed it"
+            ),
+        ),
+    })?;
+    Ok(RefreshInfo {
+        modules: app.modules.len(),
+        added: changes.added,
+        removed: changes.removed,
+    })
 }
 
 fn output(app: &App, of: &OutputOf, tail: Option<usize>) -> Result<OutputInfo, Refusal> {
@@ -839,7 +875,10 @@ fn unknown_request(id: usize) -> Refusal {
 fn unknown_module(name: &str) -> Refusal {
     Refusal::new(
         "unknown_module",
-        format!("no module named {name}; names are as `rug ctl modules` prints them"),
+        format!(
+            "no module named {name}; names are as `rug ctl modules` prints them, and \
+             `rug ctl refresh` picks up new ones"
+        ),
     )
 }
 
@@ -1040,6 +1079,36 @@ mod tests {
         assert_eq!(info.modules[0].task.as_ref().unwrap().id, newest);
         assert_eq!(info.modules[0].path, "/r/a");
         assert!(info.modules[1].task.is_none());
+    }
+
+    #[test]
+    fn refresh_says_what_changed_and_keeps_the_list_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let add = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("main.tf"), "").unwrap();
+            std::fs::write(dir.join(".terraform.lock.hcl"), "").unwrap();
+        };
+        let mut app = App::new(Config::default(), root.clone(), Vec::new());
+        let mut refresh = || -> Result<RefreshInfo, Refusal> {
+            ask(&mut app, Command::Refresh).map(|info| serde_json::from_value(info).unwrap())
+        };
+        add("a");
+        assert_eq!(refresh().unwrap().added, ["a"]);
+
+        add("b");
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        let info = refresh().unwrap();
+        assert_eq!(info.modules, 1);
+        assert_eq!(info.added, ["b"]);
+        assert_eq!(info.removed, ["a"]);
+
+        // A project that can't be read is not one without modules.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(refresh().unwrap_err().code, "discovery_failed");
+        assert_eq!(app.modules.len(), 1);
     }
 
     #[test]

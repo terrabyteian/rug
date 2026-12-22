@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -11,7 +11,11 @@ use crate::module::{Module, ModuleKind};
 /// Root modules: directories with configuration files AND backend/cloud/lock
 /// signals. Library modules: directories with configuration files but no
 /// signals (excluded unless `config.show_library_modules` is true).
+///
+/// Directories that can't be read are passed over, except the root: without it
+/// a project that is gone would look like one with no modules.
 pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
+    std::fs::read_dir(root).with_context(|| format!("reading {}", root.display()))?;
     let ignore: HashSet<&str> = config.ignore_dirs.iter().map(|s| s.as_str()).collect();
     let mut modules = Vec::new();
 

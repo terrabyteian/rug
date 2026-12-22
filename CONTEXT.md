@@ -37,8 +37,10 @@ library modules are listed only under `--show-library` /
 `show_library_modules`.
 
 **Discovery** — the `WalkDir` pass from the root that classifies every
-directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r`
-(`App::refresh_modules`), after which the session is remapped by path.
+directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r` and
+`rug ctl refresh` (`App::refresh_modules`), after which the session, the marks,
+the cursor and an open dialog or state explorer are remapped by path. Refused if
+the module of that dialog or explorer is gone.
 
 **Root** — the directory discovery starts from: `--dir`, canonicalized once in
 `main` and stored as `App::root`. Config discovery walks *up* from it to the
