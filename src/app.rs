@@ -1138,6 +1138,18 @@ impl App {
         }
     }
 
+    /// What `C` acts on: the same, except that on a guest row with nothing
+    /// marked it is that row alone. The scope passes a guest row by, so `C`
+    /// would offer to stop every task but the one under the cursor.
+    pub fn run_cancel_indices(&self) -> Vec<usize> {
+        let unmarked = self.session.as_ref().filter(|s| s.selected.is_empty());
+        let row = unmarked.and_then(|s| s.modules.get(s.cursor));
+        match row.filter(|m| m.guest) {
+            Some(guest) => vec![guest.module_idx],
+            None => self.run_scope_indices(),
+        }
+    }
+
     /// Raw `app.modules` index of the highlighted board row.
     pub fn run_highlight_index(&self) -> Option<usize> {
         let s = self.session.as_ref()?;
@@ -4284,6 +4296,23 @@ mod tests {
         let session = app.session.as_ref().unwrap();
         assert!(session.modules.iter().all(|m| !m.guest));
         assert_eq!(app.run_scope_indices(), [0, 1]);
+    }
+
+    /// `C` on a guest row stops that row's tasks and no others. From a row of
+    /// the user's it leaves guests alone, and marks decide as for any key.
+    #[test]
+    fn cancel_reaches_the_guest_row_under_the_cursor() {
+        let mut app = multi_module_app(3);
+        app.multi_select = vec![0, 1];
+        app.enter_run();
+        app.join_session(2, true);
+        assert_eq!(app.run_cancel_indices(), [0, 1]);
+        app.run_set_cursor(2);
+        assert_eq!(app.run_cancel_indices(), [2]);
+        assert_eq!(app.run_scope_indices(), [0, 1]);
+
+        app.session.as_mut().unwrap().selected = vec![1];
+        assert_eq!(app.run_cancel_indices(), [1]);
     }
 
     /// With nothing active, a quit key leaves at once and opens no modal.

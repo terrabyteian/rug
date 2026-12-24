@@ -983,7 +983,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
 
         // Cancel active display tasks in scope.
         KeyCode::Char('C') => {
-            let t = app.run_scope_indices();
+            let t = app.run_cancel_indices();
             app.request_cancel_run_scope(&t);
         }
         // Clear completed history (engine-wide).
