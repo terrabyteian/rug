@@ -213,7 +213,7 @@ impl TaskEngine {
     /// for a stale `Finished` event that should be skipped entirely.
     fn apply_event(&mut self, event: TaskEvent) -> Option<EngineUpdate> {
         match event {
-            TaskEvent::Started { task_id } => {
+            TaskEvent::Started { task_id, at } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     // A cancel can land before this event is read. Going back
                     // to `Running` would hide the task from `force_shutdown`
@@ -221,7 +221,7 @@ impl TaskEngine {
                     if task.status == TaskStatus::Pending {
                         task.status = TaskStatus::Running;
                     }
-                    task.started_at = Some(std::time::Instant::now());
+                    task.started_at = Some(at);
                 }
                 Some(EngineUpdate::Started)
             }
@@ -239,7 +239,11 @@ impl TaskEngine {
                 }
                 Some(EngineUpdate::Line { task_id })
             }
-            TaskEvent::Finished { task_id, success } => {
+            TaskEvent::Finished {
+                task_id,
+                success,
+                at,
+            } => {
                 // Skip stale Finished events for tasks that were already
                 // fully cancelled (e.g. task completed just before SIGINT).
                 // Cancelling tasks are NOT skipped — we need the event to
@@ -292,13 +296,14 @@ impl TaskEngine {
                     } else {
                         TaskStatus::Failed
                     };
-                    task.finished_at = Some(std::time::Instant::now());
+                    task.finished_at = Some(at);
                 }
 
                 // Register the plan now that the mutable borrow is released.
                 if let Some((mp, handle, id, targets, origin, changes)) = plan_to_register {
                     self.plan_cache
-                        .register(mp, handle, id, targets, origin, changes);
+                        .register(mp, handle, id, targets, origin, changes)
+                        .created_at = at;
                 }
 
                 // Dequeue the next task for this module, or mark it idle.
@@ -555,6 +560,51 @@ mod tests {
                 .expect("engine did not settle within 10s");
             let counts = engine.task(id).unwrap().resource_counts.clone().unwrap();
             assert_eq!((counts.destroy, counts.outputs_only), expected);
+        }
+    }
+
+    /// Times are when the task started and ended, not when the front end got
+    /// round to reading about it. A binary that can't be spawned has both too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn times_do_not_depend_on_when_events_are_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        for binary in ["echo", "rug-test-no-such-binary"] {
+            let mut engine = TaskEngine::new(binary.to_string(), 1);
+            let id = engine.push_task(TaskSpec {
+                module_path: tmp.path().to_path_buf(),
+                module_name: "m".to_string(),
+                command: "plan".to_string(),
+                args: Vec::new(),
+                plan_output: Some(PlanHandle::anonymous().unwrap()),
+                targets: Vec::new(),
+                apply_plan: None,
+                origin: Origin::User,
+            });
+
+            // Started, one line of output, Finished: all sent, none read.
+            let all_sent = async {
+                while engine.event_rx.len() < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), all_sent)
+                .await
+                .expect("task did not finish within 10s");
+            let read_at = std::time::Instant::now();
+            engine.drain_events();
+
+            let task = engine.task(id).unwrap();
+            assert!(task.status.is_terminal(), "{binary}");
+            assert!(task.started_at.unwrap() < task.finished_at.unwrap());
+            assert!(task.finished_at.unwrap() <= read_at, "{binary}");
+            if let Some(plan) = engine.plan_cache.get(tmp.path()) {
+                assert_eq!(Some(plan.created_at), task.finished_at);
+            }
+            assert_eq!(
+                engine.plan_cache.entry_count(),
+                usize::from(binary == "echo")
+            );
         }
     }
 

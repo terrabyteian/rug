@@ -139,6 +139,8 @@ impl PlanCache {
         Self::default()
     }
 
+    /// Cache a plan as made just now, replacing the module's previous one.
+    /// Returns the entry, for a caller that knows better when it was made.
     pub fn register(
         &mut self,
         module_path: PathBuf,
@@ -147,18 +149,19 @@ impl PlanCache {
         targets: Vec<String>,
         origin: Origin,
         changes: Option<ResourceCounts>,
-    ) {
-        self.entries.insert(
-            module_path,
-            PlanEntry {
-                handle,
-                task_id,
-                origin,
-                created_at: Instant::now(),
-                targets,
-                changes,
-            },
-        );
+    ) -> &mut PlanEntry {
+        let entry = PlanEntry {
+            handle,
+            task_id,
+            origin,
+            created_at: Instant::now(),
+            targets,
+            changes,
+        };
+        self.entries
+            .entry(module_path)
+            .insert_entry(entry)
+            .into_mut()
     }
 
     pub fn get(&self, module_path: &Path) -> Option<&PlanEntry> {
