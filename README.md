@@ -543,7 +543,9 @@ rug leaves the arguments for terraform to judge, but two affect the summary:
 
 - `-json` leaves the resource counts out of it.
 - `rug plan` refuses `-detailed-exitcode`. It makes terraform exit `2` when a
-  plan has changes, which rug would report as a failure.
+  plan has changes, which rug would report as a failure. If the flag is in
+  `TF_CLI_ARGS_plan` or `TF_CLI_ARGS`, rug turns it off for every plan it runs,
+  in the TUI too.
 
 Before `--`, `--parallelism` and `--exclude` are about modules. After it,
 `-parallelism=N` limits the resources each terraform works on at once, and

@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +30,25 @@ pub fn no_prompt_env(user_tf_input: Option<&OsStr>) -> Option<(&'static str, &'s
         Some(_) => None,
         None => Some(("TF_INPUT", "0")),
     }
+}
+
+/// The argument that turns off a `-detailed-exitcode` from the environment, or
+/// `None` if there is none to turn off. With it a plan that worked and has
+/// changes exits 2, and every status but 0 is a failed task. Reading a 2 as
+/// success instead would need to be sure that the flag was in force.
+///
+/// terraform puts the arguments from these variables before those on its command
+/// line, where the last one wins. `env` looks up a variable, so that tests need
+/// not set any.
+fn plain_exitcode_arg(
+    command: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<&'static str> {
+    let has_it = |name: &&str| {
+        env(name).is_some_and(|args| args.to_string_lossy().contains("-detailed-exitcode"))
+    };
+    let mut names = ["TF_CLI_ARGS", "TF_CLI_ARGS_plan"].iter();
+    (command == "plan" && names.any(has_it)).then_some("-detailed-exitcode=false")
 }
 
 /// Send `sig` to the child's whole process group (the child leads it — see
@@ -131,6 +150,7 @@ pub fn spawn_task(
 
         let mut cmd = Command::new(&binary);
         cmd.arg(&command)
+            .args(plain_exitcode_arg(&command, |name| std::env::var_os(name)))
             .args(&args)
             .current_dir(&module_path)
             // Never rug's stdin: a terraform prompt would block forever on
@@ -376,6 +396,22 @@ mod tests {
         assert_eq!(no_prompt_env(None), Some(("TF_INPUT", "0")));
         assert_eq!(no_prompt_env(Some(OsStr::new("1"))), None);
         assert_eq!(no_prompt_env(Some(OsStr::new(""))), None);
+    }
+
+    /// Only a plan gets the argument, as no other command knows the flag, and
+    /// only when there is something to turn off.
+    #[test]
+    fn a_detailed_exitcode_from_the_environment_is_turned_off() {
+        let arg = |command: &str, name: &str, value: &str| {
+            plain_exitcode_arg(command, |n| (n == name).then(|| value.into()))
+        };
+        let off = Some("-detailed-exitcode=false");
+        assert_eq!(arg("plan", "TF_CLI_ARGS_plan", "-detailed-exitcode"), off);
+        let among_others = "-lock=false --detailed-exitcode=true -no-color";
+        assert_eq!(arg("plan", "TF_CLI_ARGS", among_others), off);
+        assert_eq!(arg("plan", "TF_CLI_ARGS_plan", "-lock=false"), None);
+        assert_eq!(arg("plan", "OTHER", "-detailed-exitcode"), None);
+        assert_eq!(arg("apply", "TF_CLI_ARGS", "-detailed-exitcode"), None);
     }
 
     /// Run `sh -c <script>` through `spawn_task`.
