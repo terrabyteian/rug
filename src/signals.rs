@@ -102,6 +102,13 @@ impl Signals {
         Ok(Self { rx })
     }
 
+    /// Signals that come from the returned sender only.
+    #[cfg(test)]
+    pub fn for_test() -> (mpsc::UnboundedSender<Signal>, Self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, Self { rx })
+    }
+
     /// Wait for the next signal.
     pub async fn recv(&mut self) -> Signal {
         match self.rx.recv().await {

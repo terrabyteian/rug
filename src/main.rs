@@ -9,6 +9,7 @@ mod lock;
 mod module;
 mod output_search;
 mod plan_cache;
+mod plan_first;
 mod plan_inputs;
 mod runner;
 mod signals;
@@ -29,6 +30,8 @@ use std::time::Duration;
 
 use app::App;
 use config::Config;
+use engine::{EngineUpdate, TaskEngine, TaskSpec};
+use signals::{Signal, Signals};
 use task::{Origin, ResourceCounts, Task, TaskStatus};
 
 #[derive(Parser, Debug)]
@@ -57,9 +60,11 @@ enum Commands {
     Init(RunArgs),
     /// Run `plan` on matching modules.
     Plan(RunArgs),
-    /// Run `apply -auto-approve` on matching modules.
+    /// Plan matching modules, show what would change, and apply those plans if
+    /// you agree. With -y, run `apply -auto-approve` instead.
     Apply(RunArgs),
-    /// Run `destroy -auto-approve` on matching modules.
+    /// Plan to destroy matching modules, show what would go, and do it if you
+    /// agree. With -y, run `destroy -auto-approve` instead.
     Destroy(RunArgs),
     /// Run an arbitrary terraform subcommand on matching modules.
     Exec(ExecArgs),
@@ -113,7 +118,7 @@ struct RunArgs {
     #[command(flatten)]
     flags: RunFlags,
 
-    /// Skip confirmation prompt (for apply and destroy).
+    /// Don't plan first and don't ask (for apply and destroy).
     #[arg(long, short = 'y')]
     yes: bool,
 
@@ -575,16 +580,36 @@ async fn run_headless_cmd(
         ));
     }
 
-    if needs_confirm && !run_args.yes {
-        confirm_headless(command, &modules, &run_args.extra)?;
-    }
-
     let parallelism = run_args
         .flags
         .parallelism
         .map_or(config.parallelism, NonZeroUsize::get);
+    let mut run = HeadlessRun::new(config, parallelism)?;
+
+    if needs_confirm && !run_args.yes {
+        let extra = &run_args.extra;
+        let env = |name: &str| Some(std::env::var_os(name)?.to_string_lossy().into_owned());
+        let steps = plan_first::Steps::split(command, extra, env);
+        match steps.and_then(|s| plan_first::check_backends(&modules).map(|()| s)) {
+            Ok(steps) => {
+                return plan_first::run(&mut run, command, &modules, &steps, extra).await;
+            }
+            Err(why_not) => {
+                warn(&unplanned_lines(command, &modules, &why_not));
+                if let Some(stopped) = run.confirm(extra).await? {
+                    return Ok(stopped);
+                }
+            }
+        }
+    }
+
     let args = [rug_args, &run_args.extra].concat();
-    run_headless(config, &modules, command, &args, parallelism).await
+    let specs = modules
+        .iter()
+        .map(|m| task_spec(m, command, args.clone()))
+        .collect();
+    let ids = run.run(specs).await;
+    run.finish(&ids)
 }
 
 /// Arguments as one line for a person to check. One that has a space, a quote
@@ -614,160 +639,225 @@ fn no_root_modules(message: &str, libraries: usize, config: &Config) -> String {
     }
 }
 
-/// Print a confirmation prompt to stderr and read a response from stdin.
-/// Returns Ok(()) if the user confirmed, `Err` if they declined.
-fn confirm_headless(command: &str, modules: &[&module::Module], extra: &[String]) -> Result<()> {
-    use std::io::{self, BufRead, Write};
-
-    let cmd = command.to_uppercase();
+/// What a prompt says when there is no plan to show.
+fn unplanned_lines(command: &str, modules: &[&module::Module], why_not: &str) -> String {
     let n = modules.len();
     let noun = if n == 1 { "module" } else { "modules" };
-
-    eprintln!("\nAbout to run {cmd} on {n} {noun}:");
+    let mut text = format!("\nAbout to run {} on {n} {noun}:", command.to_uppercase());
     for m in modules {
-        eprintln!("  • {}", m.display_name);
+        text.push_str(&format!("\n  • {}", m.display_name));
     }
-    // They can change what is being approved: `apply -- -destroy` destroys.
-    if !extra.is_empty() {
-        eprintln!("\nExtra arguments: {}", format_args_line(extra));
-    }
-    eprint!("\nContinue? [y/N] ");
-    io::stderr().flush().ok();
-
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    let answer = line.trim().to_lowercase();
-
-    if answer != "y" && answer != "yes" {
-        anyhow::bail!("aborted by user");
-    }
-
-    Ok(())
+    text.push_str(&format!("\n\nNot planned first: {why_not}."));
+    text
 }
 
-/// Run `command` on every module in `modules`, streaming output to stdout,
-/// via the same `TaskEngine` the TUI uses.
+/// A task as headless mode runs it, without a plan to write or to apply.
+fn task_spec(module: &module::Module, command: &str, args: Vec<String>) -> TaskSpec {
+    TaskSpec {
+        module_path: module.path.clone(),
+        module_name: module.display_name.clone(),
+        command: command.to_string(),
+        args,
+        plan_output: None,
+        targets: Vec::new(),
+        apply_plan: None,
+        origin: Origin::User,
+    }
+}
+
+/// One headless command: the same `TaskEngine` the TUI uses, plus what the
+/// steps of a command share. Most have one step; `plan_first` has two.
 ///
 /// Two consequences of sharing the engine:
 /// - Termination is driven by `engine.has_active_tasks()`, not by the event
 ///   channel closing: the engine holds its own sender for the whole run.
 /// - Output lines stay buffered in `Task.output_lines` after they are printed,
 ///   so a very chatty run costs memory.
-///
-/// When every task has finished — including after a signal — a per-module
-/// summary goes to stderr (`summary_lines`), ahead of the closing `Error:` or
-/// `rug: stopped by` line, so stdout stays a pure `[module] line` stream.
-///
-/// SIGINT, SIGTERM and SIGHUP do not end the run by themselves: the first
-/// one interrupts every task (`TaskEngine::shutdown`) and the loop keeps
-/// streaming until the children have exited; a second one SIGKILLs them.
-/// There is deliberately no timer between the two — whoever sent the signal
-/// (a person, a CI runner with its own kill timeout) owns the decision to
-/// stop waiting for terraform. An interrupted run returns `128 + signal`
-/// whatever the individual tasks did: it did not finish, and a caller needs
-/// to tell that from terraform failing (`1`).
-async fn run_headless(
-    config: &Config,
-    modules: &[&module::Module],
-    command: &str,
-    args: &[String],
-    parallelism: usize,
-) -> Result<ExitCode> {
-    use engine::{EngineUpdate, TaskEngine, TaskSpec};
+struct HeadlessRun {
+    engine: TaskEngine,
+    signals: Signals,
+    /// The first signal that arrived while tasks were running.
+    stopped_by: Option<Signal>,
+    /// Decided once. The child's colour goes to stdout, rug's own text to
+    /// stderr, and either can be a terminal while the other is a file.
+    stream_color: bool,
+    summary_color: bool,
+}
 
-    // Decided once. The child's colour goes to stdout, rug's own summary to
-    // stderr, and either can be a terminal while the other is a file.
-    let no_color = std::env::var_os("NO_COLOR");
-    let stream_color = color_enabled(std::io::stdout().is_terminal(), no_color.as_deref());
-    let summary_color = color_enabled(std::io::stderr().is_terminal(), no_color.as_deref());
-
-    // Before the first spawn, so there is never a child without a handler
-    // looking after it — and after the confirmation prompt, where Ctrl-C
-    // should still just abort.
-    let mut signals = signals::Signals::install().context("installing signal handlers")?;
-    let mut stopped_by = None;
-
-    let mut engine = TaskEngine::new(config.binary.clone(), parallelism);
-
-    let task_ids: Vec<usize> = modules
-        .iter()
-        .map(|module| {
-            engine.push_task(TaskSpec {
-                module_path: module.path.clone(),
-                module_name: module.display_name.clone(),
-                command: command.to_string(),
-                args: args.to_vec(),
-                plan_output: None,
-                targets: Vec::new(),
-                apply_plan: None,
-                origin: Origin::User,
-            })
+impl HeadlessRun {
+    fn new(config: &Config, parallelism: usize) -> Result<Self> {
+        let no_color = std::env::var_os("NO_COLOR");
+        Ok(Self {
+            engine: TaskEngine::new(config.binary.clone(), parallelism),
+            // Before the first spawn, so there is never a child without a
+            // handler looking after it.
+            signals: Signals::install().context("installing signal handlers")?,
+            stopped_by: None,
+            stream_color: color_enabled(std::io::stdout().is_terminal(), no_color.as_deref()),
+            summary_color: color_enabled(std::io::stderr().is_terminal(), no_color.as_deref()),
         })
-        .collect();
+    }
 
-    while engine.has_active_tasks() {
-        tokio::select! {
-            update = engine.next_update() => match update {
-                Some(EngineUpdate::Line { task_id }) => {
-                    if let Some(task) = engine.task(task_id) {
-                        if let Some(line) = task.output_lines.last() {
-                            emit(&stream_line(&task.module_name, line, stream_color));
+    /// Run `specs` to the end, streaming their output to stdout. Returns the
+    /// ids of the tasks, in the same order.
+    ///
+    /// SIGINT, SIGTERM and SIGHUP do not end the run by themselves: the first
+    /// one interrupts every task (`TaskEngine::shutdown`) and the loop keeps
+    /// streaming until the children have exited; a second one SIGKILLs them.
+    /// There is deliberately no timer between the two — whoever sent the signal
+    /// (a person, a CI runner with its own kill timeout) owns the decision to
+    /// stop waiting for terraform.
+    async fn run(&mut self, specs: Vec<TaskSpec>) -> Vec<usize> {
+        let engine = &mut self.engine;
+        let task_ids = specs.into_iter().map(|s| engine.push_task(s)).collect();
+
+        while engine.has_active_tasks() {
+            tokio::select! {
+                update = engine.next_update() => match update {
+                    Some(EngineUpdate::Line { task_id }) => {
+                        if let Some(task) = engine.task(task_id) {
+                            if let Some(line) = task.output_lines.last() {
+                                emit(&stream_line(&task.module_name, line, self.stream_color));
+                            }
                         }
                     }
-                }
-                Some(EngineUpdate::Started) | Some(EngineUpdate::Finished { .. }) => {}
-                // Channel closed unexpectedly (shouldn't happen — the engine
-                // holds its own sender for as long as it's alive).
-                None => break,
-            },
-            sig = signals.recv() => {
-                if stopped_by.is_none() {
-                    stopped_by = Some(sig);
-                    engine.shutdown();
-                    // A terminal echoes Ctrl-C as `^C` with no newline.
-                    if sig == signals::Signal::Interrupt && std::io::stderr().is_terminal() {
-                        warn("");
+                    Some(EngineUpdate::Started) | Some(EngineUpdate::Finished { .. }) => {}
+                    // Channel closed unexpectedly (shouldn't happen — the engine
+                    // holds its own sender for as long as it's alive).
+                    None => break,
+                },
+                sig = self.signals.recv() => {
+                    if self.stopped_by.is_none() {
+                        self.stopped_by = Some(sig);
+                        engine.shutdown();
+                        end_ctrl_c_line(sig);
+                        warn(&format!(
+                            "rug: {} received: interrupting tasks and waiting for them to exit \
+                             (signal again to kill them)",
+                            sig.name()
+                        ));
+                    } else {
+                        engine.force_shutdown();
+                        warn(&format!("rug: {} received again: killing tasks", sig.name()));
                     }
-                    warn(&format!(
-                        "rug: {} received: interrupting tasks and waiting for them to exit \
-                         (signal again to kill them)",
-                        sig.name()
-                    ));
-                } else {
-                    engine.force_shutdown();
-                    warn(&format!("rug: {} received again: killing tasks", sig.name()));
                 }
             }
         }
-    }
-
-    let count = |status: TaskStatus| {
         task_ids
+    }
+
+    /// Report on finished tasks and turn them into an exit status. The
+    /// per-module summary (`summary_lines`) goes to stderr, ahead of the closing
+    /// `Error:` or `rug: stopped by` line, so stdout stays a pure
+    /// `[module] line` stream.
+    ///
+    /// An interrupted run returns `128 + signal` whatever the individual tasks
+    /// did: it did not finish, and a caller needs to tell that from terraform
+    /// failing (`1`).
+    fn finish(&self, task_ids: &[usize]) -> Result<ExitCode> {
+        let finished: Vec<&Task> = task_ids
             .iter()
-            .filter(|&&id| engine.task(id).is_some_and(|t| t.status == status))
-            .count()
-    };
-    let failed = count(TaskStatus::Failed);
+            .filter_map(|&id| self.engine.task(id))
+            .collect();
+        let count = |status: TaskStatus| finished.iter().filter(|t| t.status == status).count();
+        let failed = count(TaskStatus::Failed);
 
-    // Before the closing line below, so that stays the last thing printed.
-    let finished: Vec<&Task> = task_ids.iter().filter_map(|&id| engine.task(id)).collect();
-    for line in summary_lines(&finished, summary_color) {
-        warn(&line);
+        // Before the closing line below, so that stays the last thing printed.
+        for line in summary_lines(&finished, self.summary_color) {
+            warn(&line);
+        }
+
+        if let Some(sig) = self.stopped_by {
+            warn(&format!(
+                "rug: stopped by {}: {} task(s) cancelled, {failed} failed",
+                sig.name(),
+                count(TaskStatus::Cancelled),
+            ));
+            return Ok(ExitCode::from(sig.exit_code()));
+        }
+
+        if failed > 0 {
+            anyhow::bail!("{failed} task(s) failed");
+        }
+        Ok(ExitCode::SUCCESS)
     }
 
-    if let Some(sig) = stopped_by {
-        warn(&format!(
-            "rug: stopped by {}: {} task(s) cancelled, {failed} failed",
-            sig.name(),
-            count(TaskStatus::Cancelled),
-        ));
-        return Ok(ExitCode::from(sig.exit_code()));
+    /// Ask whether to go on, below what the caller has printed about it.
+    /// `Ok(None)` is a yes, `Err` a no, and `Ok(Some(_))` the exit status after
+    /// a signal, which is not left to wait for an answer.
+    async fn confirm(&mut self, extra: &[String]) -> Result<Option<ExitCode>> {
+        use std::io::{BufRead, Write};
+
+        // They can change what is being approved: `apply -- -destroy` destroys.
+        if !extra.is_empty() {
+            warn(&format!("\nExtra arguments: {}", format_args_line(extra)));
+        }
+        // Keys pressed while the plans were running are no answer to a question
+        // that was not on the screen yet.
+        if std::io::stdin().is_terminal() {
+            // SAFETY: a plain libc call; on failure the input just stays.
+            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+        }
+        {
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\nContinue? [y/N] ");
+            let _ = stderr.flush();
+        }
+
+        self.answer(|| {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            Ok(line)
+        })
+        .await
     }
 
-    if failed > 0 {
-        anyhow::bail!("{failed} task(s) failed");
+    /// The result of `confirm`, given how to read the line with the answer.
+    async fn answer(
+        &mut self,
+        read: impl FnOnce() -> std::io::Result<String> + Send + 'static,
+    ) -> Result<Option<ExitCode>> {
+        // A thread of its own, because nothing can interrupt the read. The
+        // process does not wait for it to exit, as it would for a blocking
+        // task of the runtime.
+        let (tx, answer) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || tx.send(read()));
+        let line = tokio::select! {
+            // A signal wins over an answer that is there already.
+            biased;
+            sig = self.signals.recv() => {
+                end_ctrl_c_line(sig);
+                warn(&format!("rug: stopped by {}: nothing was applied", sig.name()));
+                return Ok(Some(ExitCode::from(sig.exit_code())));
+            }
+            line = answer => line.context("reading the answer")??,
+        };
+        match line.trim().to_lowercase().as_str() {
+            "y" | "yes" => Ok(None),
+            _ => anyhow::bail!("aborted by user"),
+        }
     }
-    Ok(ExitCode::SUCCESS)
+
+    /// One that a real signal can't reach: other tests raise some.
+    #[cfg(test)]
+    fn for_test(binary: &str) -> (Self, tokio::sync::mpsc::UnboundedSender<Signal>) {
+        let (tx, signals) = Signals::for_test();
+        let run = Self {
+            engine: TaskEngine::new(binary.to_string(), 2),
+            signals,
+            stopped_by: None,
+            stream_color: false,
+            summary_color: false,
+        };
+        (run, tx)
+    }
+}
+
+/// A terminal echoes Ctrl-C as `^C` with no newline.
+fn end_ctrl_c_line(sig: Signal) {
+    if sig == Signal::Interrupt && std::io::stderr().is_terminal() {
+        warn("");
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +1016,33 @@ mod tests {
         );
         assert_eq!(line(&["-var=a=b c", ""]), r#""-var=a=b c" """#);
         assert_eq!(line(&["-x\x1b[2K\n"]), r#""-x\u{1b}[2K\n""#);
+    }
+
+    /// Only a yes goes on: not an empty line, nor the end of a closed stdin.
+    #[tokio::test]
+    async fn only_a_yes_confirms() {
+        let (mut run, _signals) = HeadlessRun::for_test("true");
+        for yes in ["y\n", "Y", " yes \n"] {
+            assert_eq!(run.answer(|| Ok(yes.to_string())).await.unwrap(), None);
+        }
+        for no in ["", "\n", "n\n", "yy\n"] {
+            let error = run.answer(|| Ok(no.to_string())).await.unwrap_err();
+            assert_eq!(error.to_string(), "aborted by user");
+        }
+    }
+
+    /// Ctrl-C at the prompt ends the run although the read never returns.
+    #[tokio::test]
+    async fn a_signal_does_not_wait_for_an_answer() {
+        let (mut run, signals) = HeadlessRun::for_test("true");
+        signals.send(Signal::Interrupt).unwrap();
+        let answer = run.answer(|| loop {
+            std::thread::park();
+        });
+        let code = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("still waiting after 10s");
+        assert_eq!(code.unwrap(), Some(ExitCode::from(130)));
     }
 
     #[test]

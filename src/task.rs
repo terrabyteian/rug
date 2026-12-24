@@ -104,6 +104,19 @@ impl ResourceCounts {
     }
 }
 
+/// How the summary of what an apply or destroy *did* starts. Its `Plan:` line
+/// comes earlier and only says what it is about to do.
+const APPLIED: [&str; 2] = [
+    "Apply complete! Resources: ",
+    "Destroy complete! Resources: ",
+];
+
+/// Whether this output line is the summary of a finished apply or destroy.
+pub fn is_applied_summary(line: &str) -> bool {
+    let clean = strip_ansi(line);
+    APPLIED.iter().any(|p| clean.starts_with(p))
+}
+
 /// Try to extract resource operation counts from a single output line.
 ///
 /// Handles:
@@ -149,13 +162,7 @@ pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
 
     // "Apply complete! Resources: N added, N changed, N destroyed[, ...]."
     // "Destroy complete! Resources: N destroyed."
-    if let Some(rest) = [
-        "Apply complete! Resources: ",
-        "Destroy complete! Resources: ",
-    ]
-    .iter()
-    .find_map(|prefix| clean.strip_prefix(prefix))
-    {
+    if let Some(rest) = APPLIED.iter().find_map(|p| clean.strip_prefix(p)) {
         let mut counts = parse_segment(rest, "");
         counts.has_summary = true;
         return Some(counts);
