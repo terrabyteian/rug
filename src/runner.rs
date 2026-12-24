@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -60,6 +60,18 @@ const SIGKILL: libc::c_int = libc::SIGKILL;
 const SIGINT: i32 = 2;
 #[cfg(not(unix))]
 const SIGKILL: i32 = 9;
+
+/// Run `spawn`, which starts a child process, while no other child is started.
+///
+/// macOS can't create a pipe that is close-on-exec from the start. A child
+/// forked between the two steps, for another task, keeps the write end of this
+/// one's pipes, and this task would seem to run until that child has exited.
+/// So every child is started through here.
+pub fn spawn_alone<T>(spawn: impl FnOnce() -> T) -> T {
+    static SPAWNING: Mutex<()> = Mutex::new(());
+    let _guard = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
+    spawn()
+}
 
 /// Spawn a task in a background tokio task, emitting events to `tx`.
 ///
@@ -184,7 +196,7 @@ pub fn spawn_task(
             at: Instant::now(),
         });
 
-        let mut child = match cmd.spawn() {
+        let mut child = match spawn_alone(|| cmd.spawn()) {
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(TaskEvent::Line {

@@ -84,7 +84,9 @@ blocking).
 **Runner** — `runner::spawn_task`: forks the binary in the module directory
 and streams stdout/stderr lines back as `TaskEvent`s. The only place a task's
 child process is created. The child leads a session of its own, with
-`/dev/null` for stdin and `TF_INPUT=0`: it never shares rug's terminal.
+`/dev/null` for stdin and `TF_INPUT=0`: it never shares rug's terminal. Every
+child rug starts, `state pull` included, goes through `runner::spawn_alone`, so
+that none inherits the pipes of another.
 
 **Cancel** — two escalation levels on a `CancelHandle`: the first request
 sends one SIGINT to the child's process group (what a terminal Ctrl-C does)
