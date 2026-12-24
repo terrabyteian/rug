@@ -1709,28 +1709,20 @@ impl App {
 
     /// Put a module's output on the screen: the Run board, with the cursor
     /// on its row and the output following the tail. A module that is not on
-    /// the board joins it like a `rug ctl` task's would, showing its newest
-    /// task. The caller checks `view_busy` first.
+    /// the board joins it like a `rug ctl` task's would. A row with nothing to
+    /// show gets its module's last task, from before the session. The caller
+    /// checks `view_busy` first.
     pub fn show_module(&mut self, module_idx: usize) {
         let Some(path) = self.modules.get(module_idx).map(|m| m.path.clone()) else {
             return;
         };
-        let on_board = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.modules.iter().any(|m| m.path == path));
-        if !on_board {
-            let newest = self
-                .engine
-                .tasks
-                .iter()
-                .filter(|t| t.module_path == path)
-                .map(|t| t.id)
-                .max();
-            let guest = self.session.is_some();
-            self.join_session(module_idx, guest);
-            if let (Some(id), Some(session)) = (newest, self.session.as_mut()) {
-                session.first_task.entry(path.clone()).or_insert(id);
+        let guest = self.session.is_some();
+        self.join_session(module_idx, guest);
+        // A row shows nothing if its module last ran before the session began.
+        if self.display_task_for(&path).is_none() {
+            let last = self.engine.module_task(&path, 0).map(|t| t.id);
+            if let (Some(id), Some(session)) = (last, self.session.as_mut()) {
+                session.first_task.insert(path.clone(), id);
             }
         }
         let Some(session) = self.session.as_mut() else {
