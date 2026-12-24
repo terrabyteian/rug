@@ -193,14 +193,16 @@ the exit code tells CI what happened.
 | `apply` | `terraform apply -auto-approve` | prompts for confirmation unless `-y` |
 | `destroy` | `terraform destroy -auto-approve` | prompts for confirmation unless `-y` |
 | `exec <cmd> [-- args...]` | arbitrary subcommand | never prompts for confirmation |
-| `list` | prints the config file in use and discovered modules, then exits | names any skipped git worktrees on stderr |
+| `list` | prints the config file in use and discovered modules, then exits | takes `--filter` and `--exclude`, to preview what they select; names any skipped git worktrees on stderr |
 
 **Common flags** (init/plan/apply/destroy/exec):
 
 | Flag | Description |
 |---|---|
-| `--filter <string>` | Only run on modules whose path, as shown by `rug list`, contains this substring. An empty value is an error, so an unset variable in a script cannot select everything |
+| `--filter <string>` | Only run on modules whose path, as shown by `rug list`, contains this substring. Repeat it to add modules: one that contains any of the values is selected. An empty value is an error, so an unset variable in a script cannot select everything |
+| `--exclude <string>` | Leave out modules whose path contains this substring, whatever `--filter` or `--all` selects. Can be repeated. An empty value is an error, and so is one that matches no module: a typo stops the run instead of running the module you meant to protect |
 | `--all` | Run on all discovered root modules — also what happens when `--filter` is omitted |
+| `--parallelism <N>` | How many modules to run at once, at least 1. Overrides `parallelism` in `rug.toml` for this run |
 | `-y` / `--yes` | Skip confirmation prompt (apply and destroy; not accepted by `exec`) |
 
 **Examples:**
@@ -208,13 +210,14 @@ the exit code tells CI what happened.
 ```sh
 rug --dir infra/ plan --all
 rug --dir infra/ apply --filter vpc -y
+rug --dir infra/ plan --filter network --filter dns --exclude prod
+rug --dir infra/ plan --all --parallelism 8 -- -lock=false -var-file=prod.tfvars
 rug --dir infra/ exec validate --all
-rug --dir infra/ exec plan --filter vpc -- -var-file=prod.tfvars
-rug --dir infra/ list
+rug --dir infra/ list --exclude prod
 ```
 
-Arguments for an `exec` subcommand go after `--`; rug's own flags (`--filter`,
-`--all`) go before it.
+Arguments for terraform go after `--`; rug's own flags (`--filter`, `--all`) go
+before it. See [Extra arguments](#extra-arguments-workspaces-and-ordering).
 
 **Output:** stdout carries only the `[module] …` lines of terraform's own
 output, so it is safe to pipe or parse. rug's own messages go to stderr: when
@@ -245,7 +248,7 @@ the same rule for stderr. The TUI always shows colour.
 | Code | Meaning |
 |---|---|
 | `0` | Every task succeeded |
-| `1` | A task failed, or no modules matched the filter — a failed plan fails the pipeline |
+| `1` | A task failed, no modules were selected, or a `--filter` or `--exclude` value was refused — a failed plan fails the pipeline |
 | `2` | Invalid command line |
 | `130` / `143` / `129` | rug was stopped by SIGINT (`Ctrl-C`) / SIGTERM / SIGHUP: `128` plus the signal number |
 
@@ -417,7 +420,26 @@ TF_CLI_ARGS_plan="-var-file=prod.tfvars" rug
 Each task runs in its module's directory, so a relative path is resolved
 there. Scope the variable to the command: a plain `TF_CLI_ARGS` would also
 reach the apply of a saved plan, and terraform refuses variables there.
-Headless, `rug exec <cmd> -- <args>` passes arguments directly.
+
+Headless, every command that runs terraform also passes on what follows `--`,
+after the arguments rug adds itself:
+
+```sh
+rug plan --all -- -lock=false -var-file=prod.tfvars
+rug init --filter vpc -- -upgrade
+```
+
+The confirmation prompt of `apply` and `destroy` shows these arguments, because
+they can change what you approve: `rug apply -- -destroy` destroys. rug leaves
+them for terraform to judge, but two affect the summary:
+
+- `-json` leaves the resource counts out of it.
+- `rug plan` refuses `-detailed-exitcode`. It makes terraform exit `2` when a
+  plan has changes, which rug would report as a failure.
+
+Before `--`, `--parallelism` and `--exclude` are about modules. After it,
+`-parallelism=N` limits the resources each terraform works on at once, and
+OpenTofu's `-exclude=ADDRESS` leaves out a resource.
 
 **Workspaces.** rug has no workspace picker; set `TF_WORKSPACE` to select one
 for a whole run.

@@ -212,7 +212,8 @@ shell: it needs a terminal.
 
 **If there is nobody to do that**, plan without the app:
 `rug plan --filter platform/networking`. The filter matches any part of a name,
-so check with `rug list` what else it would catch. These plans are not kept, so
+so check what it catches with `rug list --filter platform/networking`, and leave
+out what shouldn't run with `--exclude`. These plans are not kept, so
 they can't be applied with `rug ctl apply`: report them and stop there.
 
 Leave rug open when you are done. Closing it drops the cached plans.

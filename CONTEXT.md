@@ -127,6 +127,13 @@ and `NO_COLOR` is unset, a per-module summary on stderr once every task has
 finished (`main::summary_lines`), exit `1` if any task fails or nothing
 matches, and `128 + signal` if a signal stopped the run.
 
+**Module selection** — which modules a headless command acts on
+(`main::select_modules`): those whose `display_name` contains any `--filter`
+and no `--exclude`. A value that is empty, or an `--exclude` that matches no
+module, is an error and nothing runs. `rug list` applies the same rule to
+everything it lists; the other commands apply it to root modules.
+_Avoid_: selection on its own (that is a drag over the output pane).
+
 ### Agent control
 
 **Control** — the TUI answering `rug ctl` while it runs (`control::Control`).
