@@ -174,7 +174,8 @@ covers — nothing sneaks in.
   that failed on it, so if `U` says it has seen none, run a plan to be sure. A
   lock on local state can't be force-unlocked: `U` shows who holds it, and it goes
   away when that process ends. The same goes for a lock in the `pg` backend, but
-  Postgres doesn't say who holds it.
+  Postgres doesn't say who holds it. `holder unknown` can also show for an `http`
+  backend: terraform doesn't always print who holds the lock.
 - **Copy output anywhere** — drag to select in the output pane (auto-copies on
   release), `y`/`Y` re-copy; OSC 52 means copying works over SSH and inside
   tmux or zellij. See [key bindings](#tui-key-bindings).
