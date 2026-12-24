@@ -296,6 +296,9 @@ rug ctl init --upgrade platform/dns
 - `no_lock` means that rug knows of no lock on the module, not that there is
   none. If there is one, a plan fails on it and shows it, and then you can ask to
   unlock it.
+- `local_lock` means that a process on this machine is using the module's local
+  state. It can't be unlocked. Tell the user who holds it, and try again when that
+  process is done.
 - To take a request back, run `rug ctl cancel r3`.
 
 ## Wait

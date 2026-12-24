@@ -186,9 +186,7 @@ for a changelog reader.
 `fixtures/` is a null-provider module tree, so `rug --dir fixtures` needs no
 credentials. Only the `.terraform.lock.hcl` files are committed; `.terraform/`
 is gitignored, so a fresh clone runs `rug --dir fixtures init --all` once. Local state lands in
-`fixtures/.state/` (gitignored); `apps-api.tfstate.lock.info` there is a
-deliberate fake lock for `U`, and `fixtures/reset.sh` regenerates it after any
-cleanup. `services/big-state` and `remote-state/demo` stay out of any plan
+`fixtures/.state/` (gitignored), and `fixtures/reset.sh` clears it. `services/big-state` and `remote-state/demo` stay out of any plan
 fan-out (`tapes/README.md`). Run `fixtures/reset.sh --keep-init` before
 recording or verifying.
 

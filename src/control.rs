@@ -14,13 +14,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{
     App, ConfirmKind, RefreshError, Request, RequestEnd, RequestState, RequestTarget,
 };
 use crate::control_socket::Server;
+use crate::lock::LockInfo;
 use crate::plan_cache::PlanEntry;
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
 use crate::util::strip_ansi;
@@ -718,6 +719,11 @@ fn add_request(
     let mut targets: Vec<RequestTarget> = Vec::new();
     for &idx in modules {
         refuse_if_queued(app, idx)?;
+        if kind == ConfirmKind::ForceUnlock {
+            if let Some(lock) = app.local_lock(idx) {
+                return Err(local_lock(&app.modules[idx].display_name, &lock));
+            }
+        }
         targets.push(app.request_target(&kind, idx).ok_or_else(|| {
             let name = &app.modules[idx].display_name;
             Refusal::new(
@@ -733,6 +739,25 @@ fn add_request(
     let request = app.request(id).map(request_info);
     let request = request.ok_or_else(|| Refusal::new("internal", "the request went away"))?;
     Ok(RequestedInfo { request })
+}
+
+fn local_lock(module: &str, lock: &LockInfo) -> Refusal {
+    let mut holder = Vec::new();
+    let held = lock.held_for(SystemTime::now());
+    if !held.is_empty() {
+        holder.push(held);
+    }
+    if !lock.who.is_empty() {
+        holder.push(format!("by {}", lock.who));
+    }
+    let holder = holder.join(" ");
+    Refusal::new(
+        "local_lock",
+        format!(
+            "the state of {module} is locked on this machine ({holder}); force-unlock can't \
+             remove a local lock, which goes away when the process that holds it exits"
+        ),
+    )
 }
 
 /// Interrupt the tasks and take back the requests, all of them or none. Each
@@ -1718,12 +1743,6 @@ mod tests {
     async fn approved_requests_run_the_command_they_named() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = sh_app(dir.path(), &["a"], ECHO_SCRIPT);
-        std::fs::write(
-            dir.path().join("a/terraform.tfstate.lock.info"),
-            r#"{"ID":"lock-1","Who":"me","Operation":"apply"}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("a/terraform.tfstate"), "{}").unwrap();
         let modules = || names(&["a"]);
         for (command, shown, line) in [
             (
@@ -1742,6 +1761,15 @@ mod tests {
                 "force-unlock -force lock-1",
             ),
         ] {
+            // After the destroy, which would show the lock to be gone. The id
+            // is out of the way of the engine's own.
+            push(
+                &mut app,
+                "a",
+                TaskStatus::Failed,
+                &["Lock Info:", "ID: lock-1"],
+            );
+            app.engine.tasks.last_mut().unwrap().id += 1000;
             assert_eq!(requested(ask(&mut app, command)).command, shown);
             app.open_oldest_request();
             app.confirm_execute();
@@ -1815,18 +1843,23 @@ mod tests {
         };
         assert_eq!(ask(&mut app, unlock()).unwrap_err().code, "no_lock");
 
-        let lock = |id: &str| {
-            let info = format!(r#"{{"ID":"{id}","Who":"me","Operation":"apply"}}"#);
-            std::fs::write(dir.path().join("a/terraform.tfstate.lock.info"), info).unwrap();
+        let lock = |app: &mut App, id: &str| {
+            let id = format!("ID: {id}");
+            push(app, "a", TaskStatus::Failed, &["Lock Info:", &id]);
         };
-        std::fs::write(dir.path().join("a/terraform.tfstate"), "{}").unwrap();
-        lock("one");
+        lock(&mut app, "one");
         requested(ask(&mut app, unlock()));
-        lock("two");
+        lock(&mut app, "two");
         app.open_oldest_request();
         let ended = RequestState::Ended(RequestEnd::LockChanged("a".to_string()));
         assert_eq!(app.requests[0].state, ended);
-        assert!(app.engine.tasks.is_empty());
+        assert_eq!(app.engine.tasks.len(), 2);
+
+        // One on local state can't be removed at all.
+        let _holder = crate::lock::tests::Holder::lock(&app.modules[0].path);
+        let refusal = ask(&mut app, unlock()).unwrap_err();
+        assert_eq!(refusal.code, "local_lock");
+        assert!(refusal.message.contains("(apply by me@host)"));
     }
 
     /// What can't be asked for is refused at once, and asks for nothing.

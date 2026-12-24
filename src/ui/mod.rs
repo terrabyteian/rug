@@ -38,6 +38,7 @@ use crate::app::{
     RequestEnd, RequestState, Screen, SIGNAL_GRACE,
 };
 use crate::control::{Control, ControlStatus};
+use crate::lock::LockInfo;
 use crate::signals::{Signal, Signals};
 use crate::task::ResourceCounts;
 
@@ -921,6 +922,9 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         Some(Modal::NoLock(modules)) => render_no_lock(f, area, modules),
+        Some(Modal::LocalLock { held, without_lock }) => {
+            render_local_lock(f, area, held, *without_lock);
+        }
         Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
         Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
         Some(Modal::ClearTasks) => {
@@ -1251,7 +1255,7 @@ fn confirm_header(confirm: &PendingConfirm, width: usize) -> ratatui::text::Line
     let label = confirm.kind.label();
     let n = confirm.targets.len();
     let noun = if n == 1 { "module" } else { "modules" };
-    let header = match confirm.without_lock {
+    let header = match confirm.without_lock + confirm.local_locks {
         0 => format!("Run {label} on {n} {noun}:"),
         others => format!("Run {label} on {n} of {} modules:", n + others),
     };
@@ -1378,7 +1382,16 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     }
     if confirm.without_lock > 0 {
         warnings.push(Line::styled(
-            format!("  No lock seen on the other {}", confirm.without_lock),
+            match confirm.local_locks {
+                0 => format!("  No lock seen on the other {}", confirm.without_lock),
+                _ => format!("  No lock seen on {}", confirm.without_lock),
+            },
+            theme::multi_select_marker(),
+        ));
+    }
+    if confirm.local_locks > 0 {
+        warnings.push(Line::styled(
+            format!("  Left out {} with a local lock", confirm.local_locks),
             theme::multi_select_marker(),
         ));
     }
@@ -1510,6 +1523,58 @@ fn render_no_lock(f: &mut ratatui::Frame, area: ratatui::layout::Rect, modules: 
         ]
         .map(|l| Line::styled(l, theme::multi_select_marker()))
         .to_vec(),
+        details: Vec::new(),
+        footer: Line::styled("  [any] Close", theme::dim()),
+    }
+    .render(f, area);
+}
+
+/// Tell the user who holds the local locks `U` found. There is no `y` here:
+/// `force-unlock` refuses a local lock, whoever holds it.
+fn render_local_lock(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    held: &[(String, LockInfo)],
+    without_lock: usize,
+) {
+    use ratatui::text::{Line, Span};
+
+    let holders: Vec<String> = held
+        .iter()
+        .map(|(_, lock)| format!("  {}", lock.held_for(SystemTime::now())))
+        .collect();
+    let width = holders.iter().map(|h| h.chars().count()).max().unwrap_or(0);
+    let name_room = (area.width as usize).saturating_sub(4 + 6 + width).max(8);
+    // Short enough for the narrowest terminal.
+    let mut warnings = vec![
+        "  It ends when that process exits;".to_string(),
+        "  force-unlock can't remove it.".to_string(),
+    ];
+    if without_lock > 0 {
+        warnings.push(format!("  No lock seen on the other {without_lock}"));
+    }
+    ConfirmDialog {
+        title: format!(" {} ", ConfirmKind::ForceUnlock.label()),
+        border: theme::overlay_border_warn(),
+        header: "Local state lock. Nothing was run.".into(),
+        items: held
+            .iter()
+            .zip(holders)
+            .map(|((name, lock), holder)| {
+                let mut line = Line::from(vec![
+                    format!("    • {}", widgets::path_tail(name, name_room)).into(),
+                    Span::styled(holder, theme::title()),
+                ]);
+                if !lock.who.is_empty() {
+                    line.push_span(format!("  by {}", lock.who));
+                }
+                line
+            })
+            .collect(),
+        warnings: warnings
+            .into_iter()
+            .map(|l| Line::styled(l, theme::multi_select_marker()))
+            .collect(),
         details: Vec::new(),
         footer: Line::styled("  [any] Close", theme::dim()),
     }
@@ -4416,6 +4481,7 @@ mod tests {
                 }),
             }],
             without_lock: 0,
+            local_locks: 0,
             plans_changed: false,
             request: None,
         }
@@ -4466,11 +4532,40 @@ mod tests {
         let mut confirm = force_unlock_confirm("1", "me");
         confirm.targets[0].module_name = "a/long/path/to/some/module/of/the/network".to_string();
         confirm.without_lock = 2;
+        let lock = confirm.targets[0].lock.clone().unwrap();
+        let mut mixed = confirm.clone();
+        mixed.local_locks = 1;
         let names = (0..30).map(|i| format!("mod{i}")).collect();
         let dialogs = [
             (
                 Modal::Confirm(confirm),
                 ["1 of 3", "  apply ", "h ago", "seen on the other 2", "[y]"],
+            ),
+            (
+                Modal::Confirm(mixed),
+                [
+                    "1 of 4",
+                    "  apply ",
+                    "seen on 2",
+                    "1 with a local lock",
+                    "[y]",
+                ],
+            ),
+            (
+                Modal::LocalLock {
+                    held: vec![(
+                        "a/long/path/to/some/module/of/the/network".to_string(),
+                        lock,
+                    )],
+                    without_lock: 1,
+                },
+                [
+                    "Local state lock",
+                    "  apply ",
+                    "process exits;",
+                    "the other 1",
+                    "[any]",
+                ],
             ),
             (
                 Modal::NoLock(names),

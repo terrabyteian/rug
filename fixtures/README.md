@@ -8,7 +8,7 @@ Uses the `null` provider — no cloud credentials required.
 ```
 fixtures/
 ├── apps/
-│   ├── api/              root  (fake lock file, for testing force-unlock)
+│   ├── api/              root
 │   └── web/              root
 ├── data/
 │   ├── lake/             root
@@ -135,8 +135,9 @@ docker compose down          # stop containers, keep state volume
 docker compose down -v       # stop containers and delete state volume
 ```
 
-## Locked state fixture
+## Testing locks
 
-`fixtures/reset.sh` creates a fake lock for `apps/api` at
-`fixtures/.state/apps-api.tfstate.lock.info` for testing the `U` (force-unlock) keybinding. The lock ID is
-`deadbeef-1234-5678-abcd-000000000000` held by `ian@devbox`.
+- A lock `U` can remove: `remote-state/demo`, as in
+  [Testing lock cancellation](#testing-lock-cancellation).
+- A local lock, which `U` only shows: run a slow `tofu apply` in another
+  terminal in any module with local state, and press `U` while it runs.

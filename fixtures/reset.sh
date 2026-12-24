@@ -15,20 +15,16 @@
 #      demanding `init -reconfigure` / `-migrate-state` before it will
 #      plan again.
 #
-# On top of that, ad-hoc runs scatter *.tfstate.backup / lock-info files
-# under fixtures/.state/ that need clearing without destroying the one
-# fixture that's supposed to live there permanently: a *fake* lock file
-# (fixtures/.state/apps-api.tfstate.lock.info) used to test the
-# force-unlock keybinding. This script regenerates that file verbatim
-# after any cleanup that would otherwise delete it.
+# On top of that, ad-hoc runs scatter *.tfstate.backup files under
+# fixtures/.state/ that need clearing.
 #
 # Usage:
 #   fixtures/reset.sh [--keep-init] [--dry-run] [--help]
 #
 #   (no flags)     Full reset: restore tracked files, delete all
 #                  ignored/untracked runtime cruft under fixtures/
-#                  (including .terraform/ caches), regenerate the fake
-#                  lock. Modules will need re-init afterwards.
+#                  (including .terraform/ caches). Modules will need
+#                  re-init afterwards.
 #
 #   --keep-init    Restore tracked files and clear fixtures/.state/
 #                  only. .terraform/ directories are left alone, so
@@ -54,8 +50,8 @@ Restore fixtures/ to a pristine state after TUI/CLI testing.
 
   (no flags)     Full reset: restore tracked files to HEAD, delete all
                  ignored/untracked runtime artifacts under fixtures/
-                 (including .terraform/ backend caches), regenerate the
-                 fake force-unlock fixture. Re-init required afterwards.
+                 (including .terraform/ backend caches). Re-init required
+                 afterwards.
 
   --keep-init    Restore tracked files and clear fixtures/.state/ only.
                  .terraform/ directories are preserved, so modules stay
@@ -93,26 +89,6 @@ if [[ ! -d "$FIXTURES" ]]; then
 fi
 
 STATE_DIR="$FIXTURES/.state"
-FAKE_LOCK="$STATE_DIR/apps-api.tfstate.lock.info"
-
-# Exact byte content of the fake lock fixture used to test the force-unlock
-# (U) keybinding. Kept here so it survives any cleanup of fixtures/.state/.
-read -r -d '' FAKE_LOCK_CONTENT <<'EOF' || true
-{
-  "ID": "deadbeef-1234-5678-abcd-000000000000",
-  "Operation": "OperationTypePlan",
-  "Info": "",
-  "Who": "ian@devbox",
-  "Version": "1.6.0",
-  "Created": "2024-03-01T12:00:00.000000Z",
-  "Path": ""
-}
-EOF
-
-regenerate_fake_lock() {
-  mkdir -p "$STATE_DIR"
-  printf '%s\n' "$FAKE_LOCK_CONTENT" > "$FAKE_LOCK"
-}
 
 print_remote_state_note() {
   cat <<EOF
@@ -140,17 +116,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     else
       echo "(fixtures/.state/ does not exist)"
     fi
-    echo
-    echo "=== dry run: fake lock file would be regenerated at ==="
-    echo "$FAKE_LOCK"
     echo "=== dry run: .terraform/ caches would be PRESERVED ==="
   else
     echo
     echo "=== dry run: ignored files that would be deleted (git clean -ndX) ==="
     git -C "$ROOT" clean -ndX -- fixtures/
-    echo
-    echo "=== dry run: fake lock file would be regenerated at ==="
-    echo "$FAKE_LOCK"
   fi
 
   print_remote_state_note
@@ -165,20 +135,19 @@ if [[ "$KEEP_INIT" -eq 1 ]]; then
   if [[ -d "$STATE_DIR" ]]; then
     find "$STATE_DIR" -mindepth 1 -delete
   fi
-  regenerate_fake_lock
+  mkdir -p "$STATE_DIR"
   echo
-  echo "Done (--keep-init): tracked files restored, fixtures/.state/ cleared,"
-  echo "fake lock regenerated. .terraform/ caches were left in place, so"
-  echo "modules remain initialised."
+  echo "Done (--keep-init): tracked files restored, fixtures/.state/ cleared."
+  echo ".terraform/ caches were left in place, so modules remain initialised."
 else
   echo "Removing ignored runtime artifacts under fixtures/ (.terraform/, .state/ contents, backups)..."
   # Capital -X: delete ignored files ONLY. Never lowercase -x or plain -f,
   # which would also sweep up untracked-but-intended new fixtures.
   git -C "$ROOT" clean -fdX -- fixtures/
-  regenerate_fake_lock
+  mkdir -p "$STATE_DIR"
   echo
   echo "Done (full reset): tracked files restored, ignored runtime artifacts"
-  echo "removed (including .terraform/ backend caches), fake lock regenerated."
+  echo "removed (including .terraform/ backend caches)."
   echo
   echo "Modules now need re-initialising before they'll plan:"
   echo "  cargo run -- --dir fixtures/ init --all"
