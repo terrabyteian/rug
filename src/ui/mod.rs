@@ -38,7 +38,7 @@ use crate::app::{
     Request, RequestEnd, RequestState, Screen, SIGNAL_GRACE,
 };
 use crate::control::{Control, ControlStatus};
-use crate::lock::LockInfo;
+use crate::lock::HeldLock;
 use crate::signals::{Signal, Signals};
 use crate::task::ResourceCounts;
 
@@ -932,8 +932,8 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         Some(Modal::NoLock(modules)) => render_no_lock(f, area, modules),
-        Some(Modal::LocalLock { held, without_lock }) => {
-            render_local_lock(f, area, held, *without_lock);
+        Some(Modal::HeldLock { held, without_lock }) => {
+            render_held_lock(f, area, held, *without_lock);
         }
         Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
         Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
@@ -1276,7 +1276,7 @@ fn confirm_header(confirm: &PendingConfirm, width: usize) -> ratatui::text::Line
     let label = confirm.kind.label();
     let n = confirm.targets.len();
     let noun = if n == 1 { "module" } else { "modules" };
-    let header = match confirm.without_lock + confirm.local_locks {
+    let header = match confirm.without_lock + confirm.held_locks {
         0 => format!("Run {label} on {n} {noun}:"),
         others => format!("Run {label} on {n} of {} modules:", n + others),
     };
@@ -1403,16 +1403,16 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     }
     if confirm.without_lock > 0 {
         warnings.push(Line::styled(
-            match confirm.local_locks {
+            match confirm.held_locks {
                 0 => format!("  No lock seen on the other {}", confirm.without_lock),
                 _ => format!("  No lock seen on {}", confirm.without_lock),
             },
             theme::multi_select_marker(),
         ));
     }
-    if confirm.local_locks > 0 {
+    if confirm.held_locks > 0 {
         warnings.push(Line::styled(
-            format!("  Left out {} with a local lock", confirm.local_locks),
+            format!("  Left out {} it can't unlock", confirm.held_locks),
             theme::multi_select_marker(),
         ));
     }
@@ -1550,19 +1550,22 @@ fn render_no_lock(f: &mut ratatui::Frame, area: ratatui::layout::Rect, modules: 
     .render(f, area);
 }
 
-/// Tell the user who holds the local locks `U` found. There is no `y` here:
-/// `force-unlock` refuses a local lock, whoever holds it.
-fn render_local_lock(
+/// Tell the user who holds the locks `U` found, as far as that is known. There
+/// is no `y` here: `force-unlock` can't remove any of these.
+fn render_held_lock(
     f: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
-    held: &[(String, LockInfo)],
+    held: &[(String, HeldLock)],
     without_lock: usize,
 ) {
     use ratatui::text::{Line, Span};
 
     let holders: Vec<String> = held
         .iter()
-        .map(|(_, lock)| format!("  {}", lock.held_for(SystemTime::now())))
+        .map(|(_, lock)| match lock {
+            HeldLock::Local(lock) => format!("  {}", lock.held_for(SystemTime::now())),
+            HeldLock::Postgres => "  Postgres lock".to_string(),
+        })
         .collect();
     let width = holders.iter().map(|h| h.chars().count()).max().unwrap_or(0);
     let name_room = (area.width as usize).saturating_sub(4 + 6 + width).max(8);
@@ -1577,7 +1580,10 @@ fn render_local_lock(
     ConfirmDialog {
         title: format!(" {} ", ConfirmKind::ForceUnlock.label()),
         border: theme::overlay_border_warn(),
-        header: "Local state lock. Nothing was run.".into(),
+        header: match held.iter().all(|(_, l)| matches!(l, HeldLock::Local(_))) {
+            true => "Local state lock. Nothing was run.".into(),
+            false => "Can't be unlocked. Nothing was run.".into(),
+        },
         items: held
             .iter()
             .zip(holders)
@@ -1586,8 +1592,10 @@ fn render_local_lock(
                     format!("    • {}", widgets::path_tail(name, name_room)).into(),
                     Span::styled(holder, theme::title()),
                 ]);
-                if !lock.who.is_empty() {
-                    line.push_span(format!("  by {}", lock.who));
+                match lock {
+                    HeldLock::Local(lock) if lock.who.is_empty() => {}
+                    HeldLock::Local(lock) => line.push_span(format!("  by {}", lock.who)),
+                    HeldLock::Postgres => line.push_span("  holder unknown"),
                 }
                 line
             })
@@ -4653,7 +4661,7 @@ mod tests {
                 }),
             }],
             without_lock: 0,
-            local_locks: 0,
+            held_locks: 0,
             plans_changed: false,
             request: None,
         }
@@ -4706,7 +4714,7 @@ mod tests {
         confirm.without_lock = 2;
         let lock = confirm.targets[0].lock.clone().unwrap();
         let mut mixed = confirm.clone();
-        mixed.local_locks = 1;
+        mixed.held_locks = 1;
         let names = (0..30).map(|i| format!("mod{i}")).collect();
         let dialogs = [
             (
@@ -4719,21 +4727,37 @@ mod tests {
                     "1 of 4",
                     "  apply ",
                     "seen on 2",
-                    "1 with a local lock",
+                    "Left out 1 it can't",
                     "[y]",
                 ],
             ),
             (
-                Modal::LocalLock {
+                Modal::HeldLock {
                     held: vec![(
                         "a/long/path/to/some/module/of/the/network".to_string(),
-                        lock,
+                        HeldLock::Local(lock),
                     )],
                     without_lock: 1,
                 },
                 [
                     "Local state lock",
                     "  apply ",
+                    "process exits;",
+                    "the other 1",
+                    "[any]",
+                ],
+            ),
+            (
+                Modal::HeldLock {
+                    held: vec![(
+                        "a/long/path/to/some/module/of/the/network".to_string(),
+                        HeldLock::Postgres,
+                    )],
+                    without_lock: 1,
+                },
+                [
+                    "Can't be unlocked",
+                    "  Postgres lock",
                     "process exits;",
                     "the other 1",
                     "[any]",

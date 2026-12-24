@@ -21,7 +21,7 @@ use crate::app::{
     App, ConfirmKind, RefreshError, Request, RequestEnd, RequestState, RequestTarget,
 };
 use crate::control_socket::Server;
-use crate::lock::LockInfo;
+use crate::lock::HeldLock;
 use crate::plan_cache::PlanEntry;
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
 use crate::util::strip_ansi;
@@ -730,8 +730,8 @@ fn add_request(
     for &idx in modules {
         refuse_if_queued(app, idx)?;
         if kind == ConfirmKind::ForceUnlock {
-            if let Some(lock) = app.local_lock(idx) {
-                return Err(local_lock(&app.modules[idx].display_name, &lock));
+            if let Some(lock) = app.held_lock(idx) {
+                return Err(held_lock(&app.modules[idx].display_name, &lock));
             }
         }
         targets.push(app.request_target(&kind, idx).ok_or_else(|| {
@@ -751,7 +751,20 @@ fn add_request(
     Ok(RequestedInfo { request })
 }
 
-fn local_lock(module: &str, lock: &LockInfo) -> Refusal {
+fn held_lock(module: &str, lock: &HeldLock) -> Refusal {
+    let lock = match lock {
+        HeldLock::Local(lock) => lock,
+        HeldLock::Postgres => {
+            return Refusal::new(
+                "postgres_lock",
+                format!(
+                    "the state of {module} is locked in Postgres, which doesn't say by whom; \
+                     force-unlock can't remove that lock, which goes away when the process that \
+                     holds it exits"
+                ),
+            )
+        }
+    };
     let mut holder = Vec::new();
     let held = lock.held_for(SystemTime::now());
     if !held.is_empty() {

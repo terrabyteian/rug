@@ -359,6 +359,11 @@ pub(crate) fn has_local_backend(module_path: &Path) -> bool {
     initialized_backend(module_path).is_some_and(|b| !b.is_remote())
 }
 
+/// Whether the module's last `init` recorded the Postgres backend.
+pub(crate) fn has_pg_backend(module_path: &Path) -> bool {
+    initialized_backend(module_path).is_some_and(|b| b.backend_type == "pg")
+}
+
 /// Whether the module's last `init` recorded the backend that refuses
 /// `plan -out`. It is only `remote`, in terraform and OpenTofu alike
 /// (`internal/backend/remote/backend_plan.go`); `cloud` saves plans, in

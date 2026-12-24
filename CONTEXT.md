@@ -144,8 +144,13 @@ same as not locked (`Modal::NoLock`).
 
 **Local lock** — the lock on a local-backend state file, which is the operating
 system's and ends with the process that holds it (`lock::read_local_lock`).
-`force-unlock` can't remove one, so rug says who holds it (`Modal::LocalLock`)
+`force-unlock` can't remove one, so rug says who holds it (`Modal::HeldLock`)
 and never offers to.
+
+**Postgres lock** — the lock of the `pg` backend, an advisory lock of the holder's
+database session. `force-unlock` reports success and removes nothing, so rug never
+offers to, as for a local lock (`lock::HeldLock`). The `Lock Info:` printed for one
+is about the command that was refused; nothing says who holds it.
 
 **Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
 `exec`, `list`) and no TUI (`main::HeadlessRun`). Same engine, output
@@ -279,7 +284,7 @@ only arms a `PendingSel`; a drag materializes it; release copies (native
 clipboard plus OSC 52). A plain click never selects, it only clears.
 
 **Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
-`RequestEnded`, `NoLock`, `LocalLock`, `CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`.
+`RequestEnded`, `NoLock`, `HeldLock`, `CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`.
 Mutually exclusive by construction. Only a plain `y` confirms one, and not before it has been
 drawn and input has paused (`ui::ConfirmGuard`). Destructive commands (`ConfirmKind`: apply, destroy,
 init -upgrade, force-unlock) always pass through `Confirm`, which for an apply

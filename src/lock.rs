@@ -18,6 +18,19 @@ pub struct LockInfo {
     pub created: String,
 }
 
+/// A lock that `force-unlock` can't remove: it goes when the process that holds
+/// it ends, and no sooner.
+#[derive(Debug, Clone)]
+pub enum HeldLock {
+    /// On a local state file, held right now.
+    Local(LockInfo),
+    /// In Postgres, seen by the module's last task. It belongs to the holder's
+    /// database session, so `force-unlock` reports success and changes nothing.
+    /// Who that is can't be known: the `Lock Info:` that terraform prints is
+    /// about the command that was refused.
+    Postgres,
+}
+
 impl LockInfo {
     /// What holds the lock and since when, as far as it says: `apply 2m ago`.
     /// This is what tells a stale lock from one that is in use.
