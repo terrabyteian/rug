@@ -336,9 +336,33 @@ pub enum TaskEvent {
 pub type TaskEventSender = mpsc::UnboundedSender<TaskEvent>;
 pub type TaskEventReceiver = mpsc::UnboundedReceiver<TaskEvent>;
 
+/// The line that says why a command failed: the first one starting `Error:`,
+/// or `error:` where rug couldn't start it.
+pub fn first_error(lines: &[String]) -> Option<String> {
+    let mut lines = lines.iter().map(|line| crate::lock::strip_border(line));
+    lines.find(|line| line.starts_with("Error:") || line.starts_with("error:"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_error_is_the_first_line_of_the_first_diagnostic() {
+        let lines = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let output = lines(&[
+            "Warning: Error: is only a word here",
+            "\x1b[31m\u{2577}\x1b[0m",
+            "\x1b[31m\u{2502}\x1b[0m \x1b[1m\x1b[31mError: \x1b[0mNo such resource instance",
+            "\u{2502} Could not find it.",
+            "\u{2502} Error: another",
+        ]);
+        let first = Some("Error: No such resource instance".to_string());
+        assert_eq!(first_error(&output), first);
+        let spawn = lines(&["error: failed to spawn: not found"]);
+        assert_eq!(first_error(&spawn), Some(spawn[0].clone()));
+        assert_eq!(first_error(&lines(&["killed"])), None);
+    }
 
     #[test]
     fn parses_plan_summary_line() {

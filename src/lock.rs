@@ -146,7 +146,7 @@ pub fn parse_lock_from_output(lines: &[String]) -> Option<LockInfo> {
 
 /// Strip ANSI escape codes and the box-drawing border (`│`, `╷`, `╵`) that
 /// tofu/terraform prints around error messages.
-fn strip_border(s: &str) -> String {
+pub fn strip_border(s: &str) -> String {
     let no_ansi = strip_ansi(s);
     no_ansi
         .trim_start_matches(['\u{2502}', '\u{2577}', '\u{2575}', ' '])
