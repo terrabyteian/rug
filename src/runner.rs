@@ -252,7 +252,7 @@ pub fn spawn_task(
                 signal_group(pid, SIGINT);
                 // Wait for graceful exit OR an explicit force-kill.
                 tokio::select! {
-                    _ = child.wait() => {
+                    status = child.wait() => {
                         // Exited by itself; its output normally ends with it.
                         // A descendant that ignored the interrupt can still
                         // hold the pipes, so a force-kill stops the wait. It
@@ -265,12 +265,14 @@ pub fn spawn_task(
                             } => {},
                             _ = &mut sigkill_rx => {},
                         }
+                        // It can have done its work all the same.
+                        status.map(|s| s.success()).unwrap_or(false)
                     },
                     _ = &mut sigkill_rx => {
                         kill_group(&mut child, pid, out_task, err_task).await;
+                        false
                     },
                 }
-                false
             },
 
             // Direct force-kill (e.g. second cancel before first completes,

@@ -685,6 +685,33 @@ mod tests {
         }
     }
 
+    /// terraform finishes a `state rm` in spite of an interrupt. The task is
+    /// cancelled, and the plan from before is as stale as without one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_task_that_did_its_work_drops_the_plan() {
+        for (exit, kept) in [(0, false), (1, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = format!("trap '' INT; echo ready; sleep 0.2; exit {exit}");
+            std::fs::write(tmp.path().join("state"), script).unwrap();
+            let mut engine = TaskEngine::new("sh".to_string(), 1);
+            let handle = PlanHandle::anonymous().unwrap();
+            let dir = tmp.path().to_path_buf();
+            let cache = &mut engine.plan_cache;
+            cache.register(dir, handle, 99, Vec::new(), Origin::User, None);
+            let id = engine.push_task(TaskSpec {
+                command: "state".to_string(),
+                args: Vec::new(),
+                ..sh_spec(tmp.path(), "")
+            });
+            wait_for_line(&mut engine, id, "ready").await;
+            engine.cancel_task(id);
+            settle(&mut engine).await;
+            assert_eq!(engine.task(id).unwrap().status, TaskStatus::Cancelled);
+            assert_eq!(engine.plan_cache.get(tmp.path()).is_some(), kept, "{exit}");
+        }
+    }
+
     /// A plan that only changes outputs says so in place of numbers. If there
     /// are numbers they stay, whatever follows them. `sh plan` runs the file
     /// `plan` in the module's directory.
