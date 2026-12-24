@@ -21,7 +21,7 @@ mod util;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
@@ -133,7 +133,8 @@ struct ExecArgs {
     /// The terraform subcommand to run.
     subcommand: String,
 
-    /// Extra arguments passed to the subcommand.
+    /// Extra arguments passed to the subcommand. rug's own options go before
+    /// them.
     #[arg(trailing_var_arg = true)]
     extra: Vec<String>,
 
@@ -289,6 +290,8 @@ async fn main() -> Result<ExitCode> {
             .await;
         }
         Some(Commands::Exec(e)) => {
+            let argv: Vec<_> = std::env::args_os().collect();
+            check_exec_args(&argv, &e)?;
             let ra = RunArgs {
                 flags: e.flags,
                 yes: true,
@@ -553,6 +556,34 @@ fn check_plan_args(extra: &[String]) -> Result<()> {
         anyhow::bail!(
             "-detailed-exitcode is not supported: a plan with changes would be reported as \
              failed; leave it out and read the resource counts in the summary"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse one of rug's own flags among the arguments of an `exec`, where it goes
+/// to terraform: `exec state list --filter a` would run in every module. A `--`
+/// before it says that it is meant for terraform. `argv` is the whole command
+/// line, because clap doesn't tell whether there was one. The arguments are the
+/// end of it.
+fn check_exec_args(argv: &[OsString], exec: &ExecArgs) -> Result<()> {
+    let before = &argv[..argv.len().saturating_sub(exec.extra.len())];
+    if before.iter().any(|a| a == "--") {
+        return Ok(());
+    }
+    // From the definition, so that a new flag is included.
+    let flags = <RunFlags as clap::Args>::augment_args(clap::Command::new("exec"));
+    let is_rugs = |arg: &str| {
+        let name = arg.strip_prefix("--").and_then(|a| a.split('=').next());
+        name.is_some_and(|name| flags.get_arguments().any(|f| f.get_long() == Some(name)))
+    };
+    let mut extra = exec.extra.iter().take_while(|a| *a != "--");
+    if let Some(flag) = extra.find(|a| is_rugs(a)) {
+        let flag = flag.split('=').next().unwrap_or(flag);
+        let command = &exec.subcommand;
+        anyhow::bail!(
+            "{flag} is after the arguments for `{command}`, where rug doesn't read it; put it \
+             before `{command}`, or put `--` before `{command}` to pass it to terraform"
         );
     }
     Ok(())
@@ -1094,6 +1125,39 @@ mod tests {
             .await
             .expect("still waiting after 10s");
         assert_eq!(code.unwrap(), Some(ExitCode::from(130)));
+    }
+
+    /// `exec` hands over its arguments as they are. Only a flag that rug would
+    /// have read further left is refused, unless a `--` says whose it is.
+    #[test]
+    fn exec_refuses_rugs_own_flags_among_the_arguments() {
+        let check = |line: &str| {
+            let argv: Vec<OsString> = line.split(' ').map(OsString::from).collect();
+            match Cli::try_parse_from(&argv).unwrap().command {
+                Some(Commands::Exec(e)) => check_exec_args(&argv, &e),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        };
+        for (line, flag) in [
+            ("rug exec state list --filter a", "--filter"),
+            ("rug exec state rm x --exclude=prod", "--exclude"),
+            ("rug exec --filter a state list --all", "--all"),
+            ("rug exec output name --parallelism 2", "--parallelism"),
+        ] {
+            let error = check(line).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("{flag} is after")), "{error}");
+        }
+        for line in [
+            "rug exec --filter a state list",
+            "rug exec state --filter a list",
+            "rug exec validate --all",
+            "rug exec state list -id=x --state=y",
+            "rug exec test -- -filter=a.tftest.hcl --filter=b",
+            "rug exec -- state list --filter a",
+            "rug exec state list -- --filter a",
+        ] {
+            assert!(check(line).is_ok(), "{line}");
+        }
     }
 
     /// Closing the terminal ends the read, and the SIGHUP follows. It decides the
