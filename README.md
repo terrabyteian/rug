@@ -549,6 +549,10 @@ OpenTofu's `-exclude=ADDRESS` leaves out a resource.
 **Workspaces.** rug has no workspace picker; set `TF_WORKSPACE` to select one
 for a whole run.
 
+**Data directory.** If you set `TF_DATA_DIR`, rug looks there instead of in
+`.terraform`, relative to each module as terraform does, and does not list the
+modules that `init` downloaded into it.
+
 **Ordering.** rug does not know how modules depend on each other. It runs what
 you select in parallel, up to `parallelism` at a time. When order matters,
 stage the runs yourself: apply rows one at a time with `A` in the TUI, or

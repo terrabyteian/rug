@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Classification of a terraform module.
@@ -34,6 +35,25 @@ impl Module {
     pub fn is_root(&self) -> bool {
         self.kind == ModuleKind::Root
     }
+}
+
+/// The user's `TF_DATA_DIR`. Tests that don't pass one in never see it, so
+/// they don't depend on the environment they run in.
+pub fn tf_data_dir() -> Option<OsString> {
+    std::env::var_os("TF_DATA_DIR").filter(|_| !cfg!(test))
+}
+
+/// Where terraform keeps what `init` sets up for the module at `path`, the
+/// selected workspace included: `TF_DATA_DIR`, or `.terraform`.
+pub fn data_dir(path: &Path) -> PathBuf {
+    data_dir_in(path, tf_data_dir().as_deref())
+}
+
+/// Testable core of `data_dir`. A relative `TF_DATA_DIR` is relative to the
+/// module, because that is the directory terraform runs in.
+pub fn data_dir_in(path: &Path, tf_data_dir: Option<&OsStr>) -> PathBuf {
+    let dir = tf_data_dir.filter(|dir| !dir.is_empty());
+    path.join(dir.unwrap_or(OsStr::new(".terraform")))
 }
 
 /// How a directory under `root` is shown; see `Module::display_name`.

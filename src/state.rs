@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+use crate::module::data_dir;
+
 /// A single addressable resource instance from terraform state.
 ///
 /// Matches one line of `terraform state list` output, e.g.:
@@ -285,7 +287,7 @@ pub fn is_data_address(addr: &str) -> bool {
 pub enum StateContent {
     /// A background load is in flight; no content to show yet.
     Loading,
-    /// Module has no `.terraform/` dir and no local state file.
+    /// Module has no data directory and no local state file.
     NotInitialized,
     /// Module is initialized but has no resources in state.
     NoState,
@@ -297,21 +299,34 @@ pub enum StateContent {
 
 /// Read the terraform state for a module directory.
 ///
-/// Initialization check: `.terraform/` must exist, OR a local state file must
-/// be present (handles modules whose `.terraform/` was cleaned up).
+/// Initialization check: the data directory (`module::data_dir`) must exist, OR
+/// a local state file must be present (handles modules whose `.terraform/` was
+/// cleaned up).
 ///
 /// For remote backends (S3, GCS, Azure, Terraform Cloud, etc.) runs `<binary>
 /// state pull` to fetch the state, even when a local state file is lying
 /// around: that is what a migration leaves behind, and the explorer's taint,
 /// `state rm` and targeted commands would act on the remote one.
 pub fn read_state(module_path: &Path, binary: &str) -> StateContent {
-    if let Some(path) = resolve_state_path(module_path) {
+    let tf_workspace = std::env::var("TF_WORKSPACE").ok();
+    let data_dir = data_dir(module_path);
+    read_state_in(module_path, &data_dir, tf_workspace.as_deref(), binary)
+}
+
+/// Testable core of `read_state`.
+fn read_state_in(
+    module_path: &Path,
+    data_dir: &Path,
+    tf_workspace: Option<&str>,
+    binary: &str,
+) -> StateContent {
+    if let Some(path) = resolve_state_path_in(module_path, data_dir, tf_workspace) {
         return parse_state_content(&path);
     }
-    if initialized_backend(module_path).is_some_and(|b| b.is_remote()) {
+    if initialized_backend_in(data_dir).is_some_and(|b| b.is_remote()) {
         return pull_remote_state(module_path, binary);
     }
-    if module_path.join(".terraform").exists() {
+    if data_dir.exists() {
         return StateContent::NoState;
     }
     StateContent::NotInitialized
@@ -320,8 +335,12 @@ pub fn read_state(module_path: &Path, binary: &str) -> StateContent {
 /// The backend recorded by the module's last `init`; `None` when it has none
 /// (terraform's implicit local backend) or was never initialized.
 fn initialized_backend(module_path: &Path) -> Option<BackendConfig> {
-    let meta = module_path.join(".terraform").join("terraform.tfstate");
-    let content = std::fs::read_to_string(meta).ok()?;
+    initialized_backend_in(&data_dir(module_path))
+}
+
+/// Testable core of `initialized_backend`.
+fn initialized_backend_in(data_dir: &Path) -> Option<BackendConfig> {
+    let content = std::fs::read_to_string(data_dir.join("terraform.tfstate")).ok()?;
     serde_json::from_str::<BackendMeta>(&content).ok()?.backend
 }
 
@@ -340,13 +359,13 @@ pub(crate) fn refuses_saved_plans(module_path: &Path) -> bool {
     initialized_backend(module_path).is_some_and(|b| b.backend_type == "remote")
 }
 
-/// The workspace terraform would use in `module_path`: `TF_WORKSPACE`, else the
+/// The workspace terraform would use for a module: `TF_WORKSPACE`, else the
 /// one `workspace select` recorded, else `None` for the default. The variable
 /// is passed in so tests need not touch the process environment.
-fn active_workspace(module_path: &Path, tf_workspace: Option<&str>) -> Option<String> {
+fn active_workspace(data_dir: &Path, tf_workspace: Option<&str>) -> Option<String> {
     let selected = match tf_workspace {
         Some(name) if !name.is_empty() => name.to_string(),
-        _ => std::fs::read_to_string(module_path.join(".terraform").join("environment")).ok()?,
+        _ => std::fs::read_to_string(data_dir.join("environment")).ok()?,
     };
     let name = selected.trim();
     (!name.is_empty() && name != "default").then(|| name.to_string())
@@ -392,20 +411,24 @@ fn pull_remote_state(module_path: &Path, binary: &str) -> StateContent {
 /// Always `None` for a remote backend.
 pub(crate) fn resolve_state_path(module_path: &Path) -> Option<PathBuf> {
     let tf_workspace = std::env::var("TF_WORKSPACE").ok();
-    resolve_state_path_in(module_path, tf_workspace.as_deref())
+    resolve_state_path_in(module_path, &data_dir(module_path), tf_workspace.as_deref())
 }
 
 /// Testable core of `resolve_state_path`. Follows the local backend: `path`
 /// (default `terraform.tfstate`) for the default workspace, and
 /// `<workspace_dir>/<name>/terraform.tfstate` for any other.
-fn resolve_state_path_in(module_path: &Path, tf_workspace: Option<&str>) -> Option<PathBuf> {
-    let backend = initialized_backend(module_path);
+fn resolve_state_path_in(
+    module_path: &Path,
+    data_dir: &Path,
+    tf_workspace: Option<&str>,
+) -> Option<PathBuf> {
+    let backend = initialized_backend_in(data_dir);
     if backend.as_ref().is_some_and(|b| b.is_remote()) {
         return None;
     }
     let setting = |key: &str| backend.as_ref()?.config.get(key)?.as_str();
 
-    let relative = match active_workspace(module_path, tf_workspace) {
+    let relative = match active_workspace(data_dir, tf_workspace) {
         Some(name) => Path::new(setting("workspace_dir").unwrap_or("terraform.tfstate.d"))
             .join(name)
             .join("terraform.tfstate"),
@@ -523,7 +546,7 @@ fn build_base_address(r: &TfResource) -> String {
 }
 
 /// Resolve `..` components in a path without requiring it to exist on disk.
-fn normalize_path(path: &Path) -> PathBuf {
+pub fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -756,7 +779,16 @@ mod tests {
 
     /// The state file picked, relative to the module.
     fn picked(module: &tempfile::TempDir, tf_workspace: Option<&str>) -> Option<String> {
-        resolve_state_path_in(module.path(), tf_workspace).map(|p| {
+        picked_in(module, ".terraform", tf_workspace)
+    }
+
+    fn picked_in(
+        module: &tempfile::TempDir,
+        data_dir: &str,
+        tf_workspace: Option<&str>,
+    ) -> Option<String> {
+        let data_dir = module.path().join(data_dir);
+        resolve_state_path_in(module.path(), &data_dir, tf_workspace).map(|p| {
             let rel = p.strip_prefix(module.path()).unwrap();
             rel.to_string_lossy().into_owned()
         })
@@ -780,6 +812,34 @@ mod tests {
             Some("terraform.tfstate".to_string())
         );
         assert_eq!(picked(&m, Some("staging")), None);
+    }
+
+    /// With `TF_DATA_DIR` set, the workspace and the backend are the ones
+    /// recorded there. What an `init` without it left in `.terraform` is not
+    /// what terraform goes by.
+    #[test]
+    fn state_path_follows_a_custom_data_dir() {
+        let meta = r#"{"backend":{"type":"local","config":{"path":"custom.tfstate"}}}"#;
+        let m = module_with(&[
+            ("terraform.tfstate", "{}"),
+            ("custom.tfstate", "{}"),
+            ("terraform.tfstate.d/dev/terraform.tfstate", "{}"),
+            (".terraform/environment", "prod"),
+            ("ws/environment", "dev"),
+            ("local/terraform.tfstate", meta),
+        ]);
+        let dev = Some("terraform.tfstate.d/dev/terraform.tfstate".to_string());
+        assert_eq!(picked_in(&m, "ws", None), dev);
+        let default = Some("terraform.tfstate".to_string());
+        assert_eq!(picked_in(&m, "ws", Some("default")), default);
+        let custom = Some("custom.tfstate".to_string());
+        assert_eq!(picked_in(&m, "local", None), custom);
+
+        // Initialized means that directory is there, not `.terraform`.
+        let m = module_with(&[(".terraform/x", ""), ("data/x", "")]);
+        let read = |dir: &str| read_state_in(m.path(), &m.path().join(dir), None, "false");
+        assert!(matches!(read("data"), StateContent::NoState));
+        assert!(matches!(read("gone"), StateContent::NotInitialized));
     }
 
     /// The local backend's own `path` and `workspace_dir` are honoured, with
@@ -817,7 +877,7 @@ mod tests {
         ]);
         assert_eq!(picked(&m, None), None);
         assert!(matches!(
-            read_state(m.path(), "true"),
+            read_state_in(m.path(), &m.path().join(".terraform"), None, "true"),
             StateContent::NoState
         ));
     }
