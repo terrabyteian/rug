@@ -257,6 +257,8 @@ saves new output values), and read `rug ctl output` to
 name what would be destroyed or replaced. If a plan failed, say why; the others
 in the same command still count, and their plans are kept.
 
+- **If you edit a module's files after planning it, plan again.** An apply runs
+  the plan as it was made, without the edit, and the user is warned about it.
 - `user_plan` means the user made that module's plan. **Ask them before you use
   `--replace`**: they may have reviewed it.
 - `busy` means the module already has a task waiting. Wait, then try again.

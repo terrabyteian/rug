@@ -9,6 +9,7 @@ use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
 use crate::lock::{parse_lock_from_output, read_lock_info};
 use crate::module::Module;
 use crate::plan_cache::PlanHandle;
+use crate::plan_inputs::Hashed;
 use crate::state::StateContent;
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
 use crate::ui::output_layout::OutputLayout;
@@ -138,6 +139,9 @@ pub struct ConfirmTarget {
     pub plan_targets: Vec<String>,
     /// For Apply: what the cached plan would change, if it said.
     pub plan_changes: Option<ResourceCounts>,
+    /// For Apply: the module's files are not those the cached plan was made
+    /// from. Only a warning; the plan still applies.
+    pub files_changed: bool,
     /// Lock ID (for ForceUnlock confirmations).
     pub lock_id: Option<String>,
     /// Lock holder (for ForceUnlock confirmations).
@@ -1835,6 +1839,7 @@ impl App {
                     plan_task: entry.map(|e| e.task_id),
                     plan_targets: entry.map(|e| e.targets.clone()).unwrap_or_default(),
                     plan_changes: entry.and_then(|e| e.changes.clone()),
+                    files_changed: false,
                     lock_id: None,
                     lock_who: None,
                 })
@@ -1846,6 +1851,7 @@ impl App {
                 plan_task: None,
                 plan_targets: Vec::new(),
                 plan_changes: None,
+                files_changed: false,
                 lock_id: None,
                 lock_who: None,
             }),
@@ -1858,6 +1864,7 @@ impl App {
                     plan_task: None,
                     plan_targets: Vec::new(),
                     plan_changes: None,
+                    files_changed: false,
                     lock_id: Some(lock.id),
                     lock_who: Some(lock.who),
                 })
@@ -1873,7 +1880,7 @@ impl App {
             return;
         }
 
-        let confirm_targets: Vec<ConfirmTarget> = targets
+        let mut confirm_targets: Vec<ConfirmTarget> = targets
             .iter()
             .filter_map(|&i| self.modules.get(i).map(|m| (i, m)))
             .filter_map(|(i, m)| self.annotate_confirm_target(&kind, i, m))
@@ -1882,6 +1889,7 @@ impl App {
         if confirm_targets.is_empty() {
             return;
         }
+        self.mark_changed_files(&mut confirm_targets);
 
         self.modal = Some(Modal::Confirm(PendingConfirm {
             kind,
@@ -1889,6 +1897,22 @@ impl App {
             plans_changed: false,
             request: None,
         }));
+    }
+
+    /// Set `files_changed` where the files of a cached plan have changed since
+    /// it was made. Returns whether that is news to a dialog showing `targets`.
+    fn mark_changed_files(&self, targets: &mut [ConfirmTarget]) -> bool {
+        let mut hashed = Hashed::new();
+        let mut news = false;
+        for target in targets.iter_mut().filter(|t| !t.files_changed) {
+            let plan = target.plan_task.and_then(|_| {
+                let module = self.modules.get(target.module_idx)?;
+                self.engine.plan_cache.get(&module.path)
+            });
+            target.files_changed = plan.is_some_and(|p| p.files_changed(&mut hashed));
+            news |= target.files_changed;
+        }
+        news
     }
 
     /// True if a module's cached plan is not the one `confirm` shows for it:
@@ -1908,7 +1932,8 @@ impl App {
     ///
     /// An apply runs exactly the plans the dialog showed: if any of them has
     /// changed since, nothing runs and the dialog goes up again with what is
-    /// cached now. A `rug ctl` request ends instead (`approve_request`).
+    /// cached now. A `rug ctl` request ends instead (`approve_request`). Files
+    /// that changed while the dialog was up bring it back once, with a warning.
     pub fn confirm_execute(&mut self) {
         match self.modal.take() {
             Some(Modal::Confirm(confirm)) if confirm.request.is_some() => {
@@ -1921,7 +1946,11 @@ impl App {
                     restaged.plans_changed = true;
                 }
             }
-            Some(Modal::Confirm(confirm)) => {
+            Some(Modal::Confirm(mut confirm)) => {
+                if self.mark_changed_files(&mut confirm.targets) {
+                    self.modal = Some(Modal::Confirm(confirm));
+                    return;
+                }
                 let ids = self.run_confirmed(confirm, Origin::User);
                 self.record_session_tasks(&ids);
             }
@@ -2081,7 +2110,7 @@ impl App {
     }
 
     /// `y` on a request's dialog: start it if it still stands.
-    fn approve_request(&mut self, confirm: PendingConfirm) {
+    fn approve_request(&mut self, mut confirm: PendingConfirm) {
         let request = confirm.request.and_then(|id| self.request(id));
         let Some(request) = request.filter(|r| r.state == RequestState::Open) else {
             return;
@@ -2089,6 +2118,10 @@ impl App {
         let id = request.id;
         if let Err(end) = self.request_indices(request) {
             self.end_seen_request(id, end);
+            return;
+        }
+        if self.mark_changed_files(&mut confirm.targets) {
+            self.modal = Some(Modal::Confirm(confirm));
             return;
         }
         let ids = self.run_confirmed(confirm, Origin::Ctl);
@@ -3997,6 +4030,81 @@ mod tests {
         };
         assert!(c.plans_changed && c.targets[0].plan_task.is_none());
         assert_eq!(app.engine.tasks.len(), 1);
+    }
+
+    /// An app whose binary is `sh`: `plan` and `apply` run the files of those
+    /// names in the module's directory.
+    #[cfg(unix)]
+    fn script_app(dir: &Path, plan: &str) -> App {
+        std::fs::write(dir.join("plan"), plan).unwrap();
+        std::fs::write(dir.join("apply"), "echo applied").unwrap();
+        std::fs::write(dir.join("main.tf"), "planned").unwrap();
+        let mut app = echo_app_at(dir.to_path_buf());
+        app.engine = TaskEngine::new("sh".to_string(), 1);
+        app
+    }
+
+    #[cfg(unix)]
+    fn confirm_dialog(app: &App) -> &PendingConfirm {
+        match &app.modal {
+            Some(Modal::Confirm(confirm)) => confirm,
+            _ => panic!("no confirm dialog"),
+        }
+    }
+
+    /// A plan has read the files as they are when it starts: an edit while it
+    /// waits its turn is in it, one while it runs may not be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_are_compared_with_those_the_plan_started_from() {
+        for (plan, changed) in [("true", false), ("echo edited > main.tf", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = script_app(dir.path(), plan);
+            app.enqueue_command("-c", vec!["true".to_string()], &[0], Origin::User);
+            app.enqueue_plan(&[0], Origin::User);
+            std::fs::write(dir.path().join("main.tf"), "while queued").unwrap();
+            drain_engine(&mut app).await;
+            app.request_apply_confirm(&[0]);
+            assert_eq!(confirm_dialog(&app).targets[0].files_changed, changed);
+        }
+    }
+
+    /// An edit while the dialog is up brings it back with the warning, once.
+    /// The plan stays, and applies whatever happens to the files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edit_warns_and_never_blocks_an_apply() {
+        for from_ctl in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = script_app(dir.path(), "true");
+            app.enqueue_plan(&[0], Origin::User);
+            drain_engine(&mut app).await;
+            if from_ctl {
+                let target = app.request_target(&ConfirmKind::Apply, 0).unwrap();
+                app.add_request(ConfirmKind::Apply, vec![target]);
+                app.open_oldest_request();
+            } else {
+                app.request_apply_confirm(&[0]);
+            }
+            assert!(!confirm_dialog(&app).targets[0].files_changed);
+
+            let config = dir.path().join("main.tf");
+            std::fs::write(&config, "edited").unwrap();
+            app.confirm_execute();
+            let confirm = confirm_dialog(&app);
+            assert!(confirm.targets[0].files_changed && !confirm.plans_changed);
+            assert_eq!(confirm.request.is_some(), from_ctl);
+            assert_eq!(app.engine.tasks.len(), 1, "applied without the warning");
+
+            std::fs::remove_file(&config).unwrap();
+            app.confirm_execute();
+            assert!(app.modal.is_none());
+            drain_engine(&mut app).await;
+            let apply = app.engine.tasks.last().unwrap();
+            assert_eq!(apply.output_lines, ["applied"]);
+            let approved = |r: &Request| matches!(r.state, RequestState::Approved(_));
+            assert!(app.requests.iter().all(approved));
+        }
     }
 
     /// `C` escalates to a kill only when nothing else in scope is left to
