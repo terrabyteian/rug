@@ -3,8 +3,8 @@
 rug is a terraform/tofu multiplexer: single-crate Rust binary (`rug`), TUI +
 headless CLI. Default branch is **master** (not main).
 
-- `CONTEXT.md` (repo root) holds the project's vocabulary, its architectural
-  commitments, and its deliberate non-goals. Read it before proposing a
+- `CONTEXT.md` (repo root) holds the project's vocabulary and its architectural
+  commitments. Read it before proposing a
   design; update it when a term or constraint actually changes. It is not a
   work log — what shipped when lives in git history.
 - `docs/agents/standards.md` documents this repo's coding standards — test
