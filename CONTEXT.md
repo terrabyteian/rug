@@ -294,8 +294,9 @@ begun — the list of tasks rug is waiting on.
 **State explorer** — the full-window browser of one module's terraform state
 (`app::StateExplorer`, content from `state::read_state`, loaded in the
 background). It reads the state terraform's own commands would act on: the
-active workspace's file for a local backend, `state pull` for a remote one,
-never a leftover local file. Rows are grouped by module prefix (`app::ExplorerRow`): a
+active workspace's file for a local backend, `state pull` for a remote one or a
+file that doesn't list its resources (OpenTofu encrypts state), never a leftover
+local file. Rows are grouped by module prefix (`app::ExplorerRow`): a
 selectable *module header* above its indented member resources.
 
 **Resource detail** — the drill-down from an explorer row

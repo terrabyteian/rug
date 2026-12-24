@@ -151,7 +151,8 @@ Press `s` on any module to open the state explorer: resources grouped by child
 module, tainted resources flagged, `/` filtering by address, and `Enter` to
 inspect any resource's attributes as highlighted JSON. Values the state marks
 sensitive show as `(sensitive)` until you press `v`. The explorer follows the
-active workspace, and reads a remote backend with `state pull`.
+active workspace, and reads a remote backend or a state that OpenTofu encrypted
+with `state pull`.
 
 ![Browsing 48 state resources grouped by module, filtering, and inspecting one](docs/demo-explorer.gif)
 
