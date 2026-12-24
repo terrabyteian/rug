@@ -521,11 +521,7 @@ fn expand_resource(mut r: TfResource) -> Vec<StateResource> {
         .map(|inst| {
             let suffix = match inst.get("index_key") {
                 Some(serde_json::Value::Number(n)) => format!("[{}]", n),
-                // Quoted the way `terraform state list` prints it, so a key
-                // holding `"` or `\` still round-trips through `-target=`.
-                Some(serde_json::Value::String(s)) => {
-                    format!("[\"{}\"]", s.replace('\\', "\\\\").replace('"', "\\\""))
-                }
+                Some(serde_json::Value::String(s)) => format!("[{}]", quote_key(s)),
                 Some(v) if !v.is_null() => format!("[{}]", v),
                 _ => String::new(),
             };
@@ -535,6 +531,41 @@ fn expand_resource(mut r: TfResource) -> Vec<StateResource> {
             }
         })
         .collect()
+}
+
+/// Quote a `for_each` key the way `terraform state list` prints it, which is
+/// also how `-target=` needs it: an HCL string, where a bare `${` or `%{` starts
+/// a template and a line break is an error.
+fn quote_key(key: &str) -> String {
+    let mut out = String::from("\"");
+    let mut chars = key.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '"' | '\\' => out.extend(['\\', c]),
+            '$' | '%' if chars.peek() == Some(&'{') => out.extend([c, c]),
+            _ if is_printable(c) => out.push(c),
+            _ if c <= '\u{ffff}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Whether `c` shows: not a control character, a space other than the usual
+/// one, or one of the invisible characters that join, hide or reorder text. An
+/// escape means the same to terraform, so one missing here only looks different.
+/// Not `escape_debug`: what that escapes depends on the Rust version.
+fn is_printable(c: char) -> bool {
+    let invisible = matches!(
+        c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+    );
+    c == ' ' || !(c.is_control() || c.is_whitespace() || invisible)
 }
 
 /// Build the base address for a resource block (without instance index suffix).
@@ -669,17 +700,40 @@ mod tests {
         assert_eq!(addrs, vec!["null_resource.zone[\"us-east-1\"]"]);
     }
 
+    /// Each pair is a key and what `tofu state list` (1.13) printed for it.
     #[test]
-    fn string_key_quotes_and_backslashes_are_escaped() {
-        let r = TfResource {
-            mode: "managed".to_string(),
-            resource_type: "null_resource".to_string(),
-            name: "zone".to_string(),
-            module: None,
-            instances: vec![json!({"index_key": "a\"b\\c"})],
-        };
-        let addrs: Vec<String> = expand_resource(r).into_iter().map(|s| s.address).collect();
-        assert_eq!(addrs, vec![r#"null_resource.zone["a\"b\\c"]"#]);
+    fn string_keys_are_quoted_as_state_list_prints_them() {
+        for (key, printed) in [
+            ("", r#"[""]"#),
+            ("a\"b\\c", r#"["a\"b\\c"]"#),
+            ("a${b}", r#"["a$${b}"]"#),
+            ("a%{b}", r#"["a%%{b}"]"#),
+            ("$$${z}", r#"["$$$${z}"]"#),
+            // Only a `{` right after makes it a template.
+            ("$", r#"["$"]"#),
+            ("$x%", r#"["$x%"]"#),
+            ("x\ny", r#"["x\ny"]"#),
+            ("t\tr\r", r#"["t\tr\r"]"#),
+            ("e\u{1b}c", r#"["e\u001bc"]"#),
+            ("del\u{7f}", r#"["del\u007f"]"#),
+            ("nb\u{a0}sp", r#"["nb\u00a0sp"]"#),
+            ("bidi\u{202e}x", r#"["bidi\u202ex"]"#),
+            ("tag\u{e0001}", r#"["tag\U000e0001"]"#),
+            ("it's", r#"["it's"]"#),
+            ("é", r#"["é"]"#),
+            ("emoji😀", r#"["emoji😀"]"#),
+            ("q\u{302}", "[\"q\u{302}\"]"),
+        ] {
+            let r = TfResource {
+                mode: "managed".to_string(),
+                resource_type: "null_resource".to_string(),
+                name: "zone".to_string(),
+                module: None,
+                instances: vec![json!({ "index_key": key })],
+            };
+            let address = expand_resource(r).remove(0).address;
+            assert_eq!(address, format!("null_resource.zone{printed}"));
+        }
     }
 
     #[test]
