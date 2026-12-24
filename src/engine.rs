@@ -12,9 +12,7 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::plan_cache::{PlanCache, PlanHandle};
 use crate::runner::spawn_task;
-use crate::task::{
-    is_applied_summary, Origin, Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus,
-};
+use crate::task::{Origin, Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus};
 
 /// Parameters for a task that is queued behind a running task on the same module.
 struct QueuedTask {
@@ -224,14 +222,7 @@ impl TaskEngine {
             }
             TaskEvent::Line { task_id, line } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    if matches!(task.command.as_str(), "plan" | "apply" | "destroy") {
-                        if let Some(counts) = crate::task::parse_counts_from_line(&line) {
-                            // Numbers say more than "outputs only".
-                            if !counts.outputs_only || task.resource_counts.is_none() {
-                                task.resource_counts = Some(counts);
-                            }
-                        }
-                    }
+                    task.read_counts(&line);
                     task.output_lines.push(line);
                 }
                 Some(EngineUpdate::Line { task_id })
@@ -303,7 +294,7 @@ impl TaskEngine {
                     // Next to `failed` they would read as what it did.
                     if task.status != TaskStatus::Success
                         && matches!(task.command.as_str(), "apply" | "destroy")
-                        && !task.output_lines.iter().any(|l| is_applied_summary(l))
+                        && !task.resource_counts.as_ref().is_some_and(|c| c.applied)
                     {
                         task.resource_counts = None;
                     }
@@ -712,34 +703,55 @@ mod tests {
         }
     }
 
-    /// A plan that only changes outputs says so in place of numbers. If there
-    /// are numbers they stay, whatever follows them. `sh plan` runs the file
-    /// `plan` in the module's directory.
+    /// Only the command's own summary counts, not one quoted in a value or a
+    /// warning below it. The outputs are as tofu prints them. `sh plan`
+    /// runs the file `plan` in the module's directory.
     #[cfg(unix)]
     #[tokio::test]
-    async fn outputs_only_never_replaces_numbers() {
-        let outputs = "You can apply this plan to save these new output values to the OpenTofu";
-        let plan = "Plan: 0 to add, 0 to change, 2 to destroy.";
-        for (first, expected) in [("Changes to Outputs:", (0, true)), (plan, (2, false))] {
+    async fn only_the_commands_own_summary_counts() {
+        let plan = "\x1b[1mPlan:\x1b[0m 0 to add, 0 to change, 2 to destroy.\n\x1b[0m\n";
+        let done =
+            "\x1b[0m\x1b[1m\x1b[32m\nApply complete! Resources: 1 added, 0 changed, 2 destroyed.\n";
+        let none = "\x1b[0m\x1b[1m\x1b[32mNo changes.\x1b[0m\x1b[1m Your infrastructure matches.\n";
+        let outputs = "Changes to Outputs:\n  + a = <<-EOT\n        No changes.\n    EOT\n\n\
+                       You can apply this plan to save these new output values to the OpenTofu\n";
+        // Below a plan without colour, or among the values after an apply.
+        let quoted = "Warning: Check block assertion failed\n\nNo changes. All is well.\n\
+                      Plan: 9 to add, 9 to change, 9 to destroy.\n\
+                      Apply complete! Resources: 9 added, 9 changed, 9 destroyed.\n\
+                      You can apply this plan to save these new output values\n";
+        for (command, own, expected) in [
+            ("plan", plan.to_string(), "+0 -2"),
+            ("plan", none.to_string(), "no changes"),
+            ("plan", outputs.to_string(), "outputs only"),
+            ("apply", format!("{plan}{done}"), "+1 -2"),
+            (
+                "apply",
+                format!("{plan}No changes. A warning.\n{done}"),
+                "+1 -2",
+            ),
+            // A saved plan is not shown again.
+            ("apply", done.to_string(), "+1 -2"),
+            ("destroy", format!("{plan}{done}"), "+1 -2"),
+            ("validate", String::new(), "none"),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
-            let script = format!("echo '{first}'; echo '{outputs}'");
-            std::fs::write(tmp.path().join("plan"), script).unwrap();
+            std::fs::write(tmp.path().join("out"), format!("{own}{quoted}")).unwrap();
+            std::fs::write(tmp.path().join(command), "cat out").unwrap();
             let mut engine = TaskEngine::new("sh".to_string(), 1);
             let id = engine.push_task(TaskSpec {
-                command: "plan".to_string(),
+                command: command.to_string(),
                 args: Vec::new(),
                 ..sh_spec(tmp.path(), "")
             });
-            let drain = async {
-                while engine.has_active_tasks() {
-                    engine.next_update().await;
-                }
+            settle(&mut engine).await;
+            let got = match &engine.task(id).unwrap().resource_counts {
+                None => "none".to_string(),
+                Some(c) if c.no_changes => "no changes".to_string(),
+                Some(c) if c.outputs_only => "outputs only".to_string(),
+                Some(c) => format!("+{} -{}", c.add, c.destroy),
             };
-            tokio::time::timeout(Duration::from_secs(10), drain)
-                .await
-                .expect("engine did not settle within 10s");
-            let counts = engine.task(id).unwrap().resource_counts.clone().unwrap();
-            assert_eq!((counts.destroy, counts.outputs_only), expected);
+            assert_eq!(got, expected, "{command}: {own:?}");
         }
     }
 

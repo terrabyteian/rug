@@ -3341,6 +3341,7 @@ mod tests {
             no_changes: false,
             outputs_only: false,
             has_summary: true,
+            applied: false,
         };
         let statuses = [
             (TaskStatus::Success, Some(counts)),
