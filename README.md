@@ -437,7 +437,8 @@ repository root (the directory holding `.git`) or your home directory — so one
 project's config further up is never picked up. If none is found there, rug
 looks the same way from the current directory. `rug list` prints which file
 was used; a `rug.toml` that exists but can't be parsed is an error rather than
-being ignored.
+being ignored. So is a key rug doesn't know: a misspelt `parallelism` stops rug
+instead of leaving you with the default.
 
 Because `binary` names a program to run, rug refuses a `rug.toml` owned by
 another user. It accepts your own, root's, and one owned by whoever owns the
