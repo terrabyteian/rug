@@ -31,7 +31,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::app::{
     App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Request,
@@ -920,6 +920,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
                 render_request_ended(f, area, request);
             }
         }
+        Some(Modal::NoLock(modules)) => render_no_lock(f, area, modules),
         Some(Modal::CancelTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, false),
         Some(Modal::KillTasks(ids)) => render_cancel_task_confirm(f, area, app, ids, true),
         Some(Modal::ClearTasks) => {
@@ -1250,7 +1251,10 @@ fn confirm_header(confirm: &PendingConfirm, width: usize) -> ratatui::text::Line
     let label = confirm.kind.label();
     let n = confirm.targets.len();
     let noun = if n == 1 { "module" } else { "modules" };
-    let header = format!("Run {label} on {n} {noun}:");
+    let header = match confirm.without_lock {
+        0 => format!("Run {label} on {n} {noun}:"),
+        others => format!("Run {label} on {n} of {} modules:", n + others),
+    };
     let changes = || {
         confirm
             .targets
@@ -1287,12 +1291,20 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     let label = confirm.kind.label();
     let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     // The plan may have run a while ago, or for an agent while nobody watched,
-    // so what it would change is part of what is approved. The name gives way
-    // to it, down to what it takes to tell modules apart.
+    // so what it would change is part of what is approved. So is what holds a
+    // lock, and since when. The name gives way to it, down to what it takes to
+    // tell modules apart.
     let changes: Vec<Line> = confirm
         .targets
         .iter()
         .map(|t| {
+            if let Some(lock) = &t.lock {
+                let held = lock.held_for(SystemTime::now());
+                return match held.as_str() {
+                    "" => Line::default(),
+                    held => Line::styled(format!("  {held}"), theme::title()),
+                };
+            }
             let Some(id) = t.plan_task else {
                 return Line::default();
             };
@@ -1332,13 +1344,15 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
                     None => ("  no prior plan".to_string(), Color::Yellow),
                 },
                 ConfirmKind::ForceUnlock => {
-                    let id = target.lock_id.as_deref().map(short_lock_id);
-                    let who = target.lock_who.as_deref().unwrap_or("?");
-                    (
-                        id.map(|id| format!("  lock {id}  by {who}"))
-                            .unwrap_or_default(),
-                        Color::Yellow,
-                    )
+                    let note = target.lock.as_ref().map(|lock| {
+                        let who = Some(lock.who.as_str()).filter(|w| !w.is_empty());
+                        format!(
+                            "  by {}  lock {}",
+                            who.unwrap_or("?"),
+                            short_lock_id(&lock.id)
+                        )
+                    });
+                    (note.unwrap_or_default(), Color::Yellow)
                 }
                 ConfirmKind::Destroy | ConfirmKind::InitUpgrade => (String::new(), Color::Reset),
             };
@@ -1360,6 +1374,12 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
         warnings.push(Line::styled(
             "  \u{26a0} Force-removes the state lock",
             Style::default().fg(Color::Red),
+        ));
+    }
+    if confirm.without_lock > 0 {
+        warnings.push(Line::styled(
+            format!("  No lock seen on the other {}", confirm.without_lock),
+            theme::multi_select_marker(),
         ));
     }
     if confirm.plans_changed {
@@ -1463,6 +1483,33 @@ fn render_request_ended(f: &mut ratatui::Frame, area: ratatui::layout::Rect, req
             format!("  {why}"),
             theme::multi_select_marker(),
         )],
+        details: Vec::new(),
+        footer: Line::styled("  [any] Close", theme::dim()),
+    }
+    .render(f, area);
+}
+
+/// Tell the user that `U` found nothing to unlock. rug learns of a remote lock
+/// only from a task that failed on it, so this must not read as "not locked".
+fn render_no_lock(f: &mut ratatui::Frame, area: ratatui::layout::Rect, modules: &[String]) {
+    use ratatui::text::Line;
+
+    let name_room = (area.width as usize).saturating_sub(4 + 6);
+    ConfirmDialog {
+        title: format!(" {} ", ConfirmKind::ForceUnlock.label()),
+        border: theme::overlay_border_warn(),
+        header: "No lock seen. Nothing was run.".into(),
+        items: modules
+            .iter()
+            .map(|name| Line::from(format!("    • {}", widgets::path_tail(name, name_room))))
+            .collect(),
+        // Short enough for the narrowest terminal.
+        warnings: [
+            "  rug may not know of a lock yet:",
+            "  a plan that fails on it shows it.",
+        ]
+        .map(|l| Line::styled(l, theme::multi_select_marker()))
+        .to_vec(),
         details: Vec::new(),
         footer: Line::styled("  [any] Close", theme::dim()),
     }
@@ -4361,9 +4408,14 @@ mod tests {
                 plan_targets: Vec::new(),
                 plan_changes: None,
                 files_changed: false,
-                lock_id: Some(id.to_string()),
-                lock_who: Some(who.to_string()),
+                lock: Some(crate::lock::LockInfo {
+                    id: id.to_string(),
+                    who: who.to_string(),
+                    operation: "OperationTypeApply".to_string(),
+                    created: "2026-01-01T00:00:00Z".to_string(),
+                }),
             }],
+            without_lock: 0,
             plans_changed: false,
             request: None,
         }
@@ -4378,7 +4430,43 @@ mod tests {
         assert_eq!(short_lock_id(""), "");
         let mut app = demo_app(1);
         app.modal = Some(Modal::Confirm(force_unlock_confirm("1234567é-lock", "me")));
-        assert!(render_to_string(&mut app, 80, 24).contains("lock 1234567é…  by me"));
+        assert!(render_to_string(&mut app, 80, 24).contains("by me  lock 1234567é…"));
+    }
+
+    /// What holds a lock and since when decides whether to remove it, so a long
+    /// module name doesn't push it out, and the modules left out are counted.
+    #[test]
+    fn unlock_dialogs_say_what_they_know_at_all_sizes() {
+        let mut app = demo_app(1);
+        let mut confirm = force_unlock_confirm("1", "me");
+        confirm.targets[0].module_name = "a/long/path/to/some/module/of/the/network".to_string();
+        confirm.without_lock = 2;
+        let names = (0..30).map(|i| format!("mod{i}")).collect();
+        let dialogs = [
+            (
+                Modal::Confirm(confirm),
+                ["1 of 3", "  apply ", "h ago", "seen on the other 2", "[y]"],
+            ),
+            (
+                Modal::NoLock(names),
+                [
+                    "No lock seen",
+                    "more",
+                    "not know of",
+                    "fails on it shows it.",
+                    "[any]",
+                ],
+            ),
+        ];
+        for (modal, needles) in dialogs {
+            app.modal = Some(modal);
+            for &(w, h) in SIZES {
+                let s = render_to_string(&mut app, w, h);
+                for needle in needles {
+                    assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+                }
+            }
+        }
     }
 
     /// Put up the apply dialog for modules whose plans change this.

@@ -291,6 +291,9 @@ rug ctl init --upgrade platform/dns
   plan, and ask again.
 - Unlock only a lock that the user knows is stale. Its holder may still be
   running.
+- `no_lock` means that rug knows of no lock on the module, not that there is
+  none. If there is one, a plan fails on it and shows it, and then you can ask to
+  unlock it.
 - To take a request back, run `rug ctl cancel r3`.
 
 ## Wait

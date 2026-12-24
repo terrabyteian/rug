@@ -126,9 +126,11 @@ plan's child starts and kept with the plan handle. Compared when an apply's
 `Confirm` opens and when it is confirmed, never while drawing. A difference only
 warns: the plan stays cached and still applies.
 
-**Lock** — a terraform state lock as `lock::LockInfo` (`id`, `who`), read from
-the `.lock.info` beside a local-backend state file or parsed from the
-`Lock Info:` block in task output. `U` force-unlocks after confirmation.
+**Lock** — a terraform state lock as `lock::LockInfo` (`id`, `who`, `operation`,
+`created`), read from the `.lock.info` beside a local-backend state file or
+parsed from the `Lock Info:` block in task output. `U` force-unlocks after
+confirmation. rug never asks a backend, so knowing of no lock is not the same as
+not locked (`Modal::NoLock`).
 
 **Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
 `exec`, `list`) and no TUI (`main::run_headless`). Same engine, output
@@ -245,7 +247,7 @@ only arms a `PendingSel`; a drag materializes it; release copies (native
 clipboard plus OSC 52). A plain click never selects, it only clears.
 
 **Modal** — the single active overlay (`app::Modal`): `Help`, `Confirm`,
-`RequestEnded`, `CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`.
+`RequestEnded`, `NoLock`, `CancelTasks`, `KillTasks`, `ClearTasks`, `Reset`, `Quit`.
 Mutually exclusive by construction. Only a plain `y` confirms one, and not before it has been
 drawn and input has paused (`ui::ConfirmGuard`). Destructive commands (`ConfirmKind`: apply, destroy,
 init -upgrade, force-unlock) always pass through `Confirm`, which for an apply

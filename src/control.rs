@@ -720,7 +720,13 @@ fn add_request(
         refuse_if_queued(app, idx)?;
         targets.push(app.request_target(&kind, idx).ok_or_else(|| {
             let name = &app.modules[idx].display_name;
-            Refusal::new("no_lock", format!("rug sees no state lock on {name}"))
+            Refusal::new(
+                "no_lock",
+                format!(
+                    "rug knows of no state lock on {name}; if there is one, \
+                     a plan that fails on it shows it"
+                ),
+            )
         })?);
     }
     let id = app.add_request(kind, targets);

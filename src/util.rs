@@ -1,3 +1,14 @@
+/// How long ago something happened, given its age in seconds: `42s ago`.
+pub fn ago(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
+    }
+}
+
 /// One displayable piece of a line of task output, as `pieces` yields it.
 pub enum Piece<'a> {
     /// A character to show. The only control character among them is a tab.

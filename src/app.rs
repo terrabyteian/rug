@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::control::ControlStatus;
 use crate::discovery;
 use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
-use crate::lock::{parse_lock_from_output, read_lock_info};
+use crate::lock::{parse_lock_from_output, read_lock_info, LockInfo};
 use crate::module::Module;
 use crate::output_search::{OutputPin, OutputSearch};
 use crate::plan_cache::PlanHandle;
@@ -150,10 +150,8 @@ pub struct ConfirmTarget {
     /// For Apply: the module's files are not those the cached plan was made
     /// from. Only a warning; the plan still applies.
     pub files_changed: bool,
-    /// Lock ID (for ForceUnlock confirmations).
-    pub lock_id: Option<String>,
-    /// Lock holder (for ForceUnlock confirmations).
-    pub lock_who: Option<String>,
+    /// For ForceUnlock: the lock to remove.
+    pub lock: Option<LockInfo>,
 }
 
 /// Which destructive operation is waiting for confirmation.
@@ -181,6 +179,9 @@ impl ConfirmKind {
 pub struct PendingConfirm {
     pub kind: ConfirmKind,
     pub targets: Vec<ConfirmTarget>,
+    /// For ForceUnlock: how many of the modules asked for are not in
+    /// `targets`, because rug knows of no lock on them.
+    pub without_lock: usize,
     /// This dialog replaced one whose cached plans changed while it was up.
     pub plans_changed: bool,
     /// The `rug ctl` request this dialog answers; `None` if a key staged it.
@@ -265,6 +266,9 @@ pub enum Modal {
     /// This request ended just as the user turned to it. Says so, because
     /// otherwise their `o` or `y` would seem to have done nothing.
     RequestEnded(usize),
+    /// `U` on these modules, by display name, and rug knows of no lock on any.
+    /// Says so, because otherwise the key would seem to have done nothing.
+    NoLock(Vec<String>),
     /// Task IDs staged to be interrupted. Always non-empty.
     CancelTasks(Vec<usize>),
     /// Task IDs that ignored their interrupt so far, staged for SIGKILL.
@@ -1914,8 +1918,7 @@ impl App {
                     plan_targets: entry.map(|e| e.targets.clone()).unwrap_or_default(),
                     plan_changes: entry.and_then(|e| e.changes.clone()),
                     files_changed: false,
-                    lock_id: None,
-                    lock_who: None,
+                    lock: None,
                 })
             }
             ConfirmKind::Destroy | ConfirmKind::InitUpgrade => Some(ConfirmTarget {
@@ -1926,8 +1929,7 @@ impl App {
                 plan_targets: Vec::new(),
                 plan_changes: None,
                 files_changed: false,
-                lock_id: None,
-                lock_who: None,
+                lock: None,
             }),
             ConfirmKind::ForceUnlock => {
                 let lock = read_lock_info(&m.path).or_else(|| self.detect_lock_from_tasks(idx))?;
@@ -1939,8 +1941,7 @@ impl App {
                     plan_targets: Vec::new(),
                     plan_changes: None,
                     files_changed: false,
-                    lock_id: Some(lock.id),
-                    lock_who: Some(lock.who),
+                    lock: Some(lock),
                 })
             }
         }
@@ -1967,6 +1968,7 @@ impl App {
 
         self.modal = Some(Modal::Confirm(PendingConfirm {
             kind,
+            without_lock: targets.len() - confirm_targets.len(),
             targets: confirm_targets,
             plans_changed: false,
             request: None,
@@ -2047,8 +2049,8 @@ impl App {
             ConfirmKind::ForceUnlock => {
                 let mut ids = Vec::new();
                 for target in &confirm.targets {
-                    if let Some(lock) = &target.lock_id {
-                        let args = args(&["-force", lock]);
+                    if let Some(lock) = &target.lock {
+                        let args = args(&["-force", &lock.id]);
                         let idx = [target.module_idx];
                         ids.extend(self.enqueue_command("force-unlock", args, &idx, origin));
                     }
@@ -2072,7 +2074,7 @@ impl App {
     /// Used as a fallback for remote/S3 backends that don't write a local
     /// `.lock.info` file but do print the lock details to stdout/stderr when
     /// lock acquisition fails.
-    fn detect_lock_from_tasks(&self, module_idx: usize) -> Option<crate::lock::LockInfo> {
+    fn detect_lock_from_tasks(&self, module_idx: usize) -> Option<LockInfo> {
         let module_path = &self.modules[module_idx].path;
         self.engine
             .tasks
@@ -2096,9 +2098,15 @@ impl App {
     /// Detects lock info from a local `.lock.info` file first; if not found,
     /// falls back to parsing the "Lock Info:" block from recent task output
     /// (works for any backend — S3, remote, etc.).
-    /// If no lock is detected for any target, returns silently.
+    /// If no lock is detected for any target, says that instead.
     pub fn request_force_unlock_confirm(&mut self, targets: &[usize]) {
         self.stage_module_confirm(ConfirmKind::ForceUnlock, targets);
+        if self.modal.is_none() && !targets.is_empty() {
+            let modules = targets.iter().filter_map(|&i| self.modules.get(i));
+            self.modal = Some(Modal::NoLock(
+                modules.map(|m| m.display_name.clone()).collect(),
+            ));
+        }
     }
 
     // ── Requests from `rug ctl` ──────────────────────────────────────────────
@@ -2123,7 +2131,7 @@ impl App {
             path: module.path.clone(),
             name: module.display_name.clone(),
             plan_task: target.plan_task,
-            lock_id: target.lock_id,
+            lock_id: target.lock.map(|l| l.id),
         })
     }
 
@@ -4433,5 +4441,26 @@ mod tests {
         let two = Some("two".to_string());
         assert_eq!(finish(&mut app, "plan", Failed, Some("two")), two);
         assert_eq!(finish(&mut app, "apply", Success, None), None);
+    }
+
+    /// `U` always answers: with the locks it knows of and how many modules
+    /// have none, or by saying that it knows of none.
+    #[test]
+    fn unlock_says_which_modules_have_no_known_lock() {
+        let mut app = multi_module_app(2);
+        app.request_force_unlock_confirm(&[0, 1]);
+        assert!(matches!(&app.modal, Some(Modal::NoLock(shown)) if *shown == ["m0", "m1"]));
+
+        app.modal = None;
+        push_plan_task(&mut app, 0);
+        let task = app.engine.tasks.last_mut().unwrap();
+        task.status = TaskStatus::Failed;
+        task.output_lines = vec!["Lock Info:".to_string(), "  ID: one".to_string()];
+        app.request_force_unlock_confirm(&[0, 1]);
+        let Some(Modal::Confirm(confirm)) = &app.modal else {
+            panic!("no unlock dialog");
+        };
+        assert_eq!((confirm.targets.len(), confirm.without_lock), (1, 1));
+        assert_eq!(confirm.targets[0].lock.as_ref().unwrap().id, "one");
     }
 }
