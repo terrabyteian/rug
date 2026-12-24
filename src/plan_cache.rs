@@ -114,14 +114,7 @@ impl PlanEntry {
     }
 
     pub fn age_str(&self) -> String {
-        let secs = self.created_at.elapsed().as_secs();
-        if secs < 60 {
-            format!("{secs}s ago")
-        } else if secs < 3600 {
-            format!("{}m ago", secs / 60)
-        } else {
-            format!("{}h ago", secs / 3600)
-        }
+        crate::util::ago(self.created_at.elapsed().as_secs())
     }
 }
 

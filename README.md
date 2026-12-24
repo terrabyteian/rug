@@ -152,8 +152,9 @@ covers — nothing sneaks in.
 
 ### Also in the box
 
-- **Force-unlock** — `U` reads the lock's holder and id from the module's state
-  lock and clears it after a confirm.
+- **Force-unlock** — `U` shows who holds the state lock, for which operation and
+  since when, and clears it after a confirm. rug learns of a lock from a task
+  that failed on it, so if `U` says it has seen none, run a plan to be sure.
 - **Copy output anywhere** — drag to select in the output pane (auto-copies on
   release), `y`/`Y` re-copy; OSC 52 means copying works over SSH and inside
   tmux or zellij. See [key bindings](#tui-key-bindings).
