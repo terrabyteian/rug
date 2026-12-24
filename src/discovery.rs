@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::module::{display_name, Module, ModuleKind};
+use crate::module::{display_name, tf_data_dir, Module, ModuleKind};
+use crate::state::normalize_path;
 
 /// What a walk of the tree found.
 #[derive(Debug)]
@@ -27,11 +28,26 @@ pub struct Discovery {
 /// branch's copy of the same modules, usually with the same remote state, so
 /// `apply --all` would apply that branch over this one.
 ///
+/// A `TF_DATA_DIR` that terraform has downloaded modules into is not entered
+/// either. `.terraform`, its usual place, is in `ignore_dirs`.
+///
 /// Directories that can't be read are passed over, except the root: without it
 /// a project that is gone would look like one with no modules.
 pub fn discover(root: &Path, config: &Config) -> Result<Discovery> {
+    discover_in(root, config, tf_data_dir().as_deref())
+}
+
+/// Testable core of `discover`.
+fn discover_in(root: &Path, config: &Config, tf_data_dir: Option<&OsStr>) -> Result<Discovery> {
     std::fs::read_dir(root).with_context(|| format!("reading {}", root.display()))?;
     let ignore: HashSet<&str> = config.ignore_dirs.iter().map(|s| s.as_str()).collect();
+    // An absolute one is compared with paths under the canonical root. What is
+    // left of a relative one is the end of every path it can stand for.
+    let data_dir = tf_data_dir.map(|dir| {
+        let dir = Path::new(dir);
+        let real = dir.is_absolute().then(|| dir.canonicalize().ok());
+        normalize_path(&real.flatten().unwrap_or_else(|| dir.to_path_buf()))
+    });
     let mut modules = Vec::new();
     let mut skipped_worktrees = Vec::new();
 
@@ -42,7 +58,7 @@ pub fn discover(root: &Path, config: &Config) -> Result<Discovery> {
             // Skip these directories, but never the root: it was asked for.
             if e.depth() > 0 && e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
-                if ignore.contains(name.as_ref()) {
+                if ignore.contains(name.as_ref()) || is_data_dir(e.path(), data_dir.as_deref()) {
                     return false;
                 }
                 if is_linked_worktree(e.path()) {
@@ -71,6 +87,14 @@ pub fn discover(root: &Path, config: &Config) -> Result<Discovery> {
         modules,
         skipped_worktrees,
     })
+}
+
+/// Whether `dir` is where `TF_DATA_DIR`, normalized, puts some module's
+/// downloads. The name alone is not enough, as it could be one the project uses
+/// for something else, such as `build`. `init` writes the manifest.
+fn is_data_dir(dir: &Path, tf_data_dir: Option<&Path>) -> bool {
+    tf_data_dir.is_some_and(|d| d != Path::new("") && dir.ends_with(d))
+        && dir.join("modules/modules.json").is_file()
 }
 
 /// Whether `dir` is the top of a linked git worktree (`git worktree add`).
@@ -554,6 +578,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(names(&discover(&root, &config).unwrap()), ["app"]);
+    }
+
+    /// Modules that `init` downloaded into a `TF_DATA_DIR` are not the
+    /// project's, however the variable is spelled. A directory that only has
+    /// its name can hold modules that are.
+    #[test]
+    fn modules_downloaded_into_a_custom_data_dir_are_not_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let module = |dir: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("main.tf"), "").unwrap();
+            std::fs::write(root.join(dir).join(".terraform.lock.hcl"), "").unwrap();
+        };
+        for dir in ["app", "app/tf/data/modules/dl", "tf/data"] {
+            module(dir);
+        }
+        std::fs::write(root.join("app/tf/data/modules/modules.json"), "{}").unwrap();
+
+        let absolute = root.join("app/tf/data");
+        for data_dir in ["tf/data", "./tf/x/../data/", "../app/tf/data"]
+            .map(OsStr::new)
+            .into_iter()
+            .chain([absolute.as_os_str()])
+        {
+            let found = discover_in(&root, &Config::default(), Some(data_dir)).unwrap();
+            assert_eq!(names(&found), ["app", "tf/data"], "{data_dir:?}");
+        }
+        for data_dir in ["", ".", "data/modules"].map(OsStr::new) {
+            let found = discover_in(&root, &Config::default(), Some(data_dir)).unwrap();
+            assert_eq!(found.modules.len(), 3, "{data_dir:?}");
+        }
     }
 
     fn names(found: &Discovery) -> Vec<&str> {

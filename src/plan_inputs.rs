@@ -10,9 +10,11 @@ use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::discovery::is_config_file_name;
+use crate::module::data_dir;
+use crate::state::normalize_path;
 
 /// How much of one directory's files is read. What is over it is compared by
 /// size and modification time, so that no file can hold up the event loop.
@@ -33,8 +35,13 @@ pub type Hashed = HashMap<(PathBuf, bool), u64>;
 
 impl PlanInputs {
     pub fn read(module: &Path) -> Self {
+        Self::read_in(module, &data_dir(module))
+    }
+
+    /// Testable core of `read`.
+    fn read_in(module: &Path, data_dir: &Path) -> Self {
         let mut dirs = vec![(module.to_path_buf(), hash_dir(module, true))];
-        for dir in local_modules(module) {
+        for dir in local_modules(module, data_dir) {
             let hash = hash_dir(&dir, false);
             dirs.push((dir, hash));
         }
@@ -57,7 +64,7 @@ impl PlanInputs {
 /// The directories of the local modules that `module` calls, directly or not,
 /// as the last `init` recorded them. What it downloaded is left out: only
 /// another `init` changes that.
-fn local_modules(module: &Path) -> BTreeSet<PathBuf> {
+fn local_modules(module: &Path, data_dir: &Path) -> BTreeSet<PathBuf> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         #[serde(rename = "Modules")]
@@ -69,14 +76,15 @@ fn local_modules(module: &Path) -> BTreeSet<PathBuf> {
         dir: PathBuf,
     }
 
-    let manifest = read_file(&module.join(".terraform/modules/modules.json"), READ_LIMIT);
+    let manifest = read_file(&data_dir.join("modules/modules.json"), READ_LIMIT);
     let Some(manifest) = manifest.and_then(|m| serde_json::from_slice::<Manifest>(&m).ok()) else {
         return BTreeSet::new();
     };
-    let downloaded = Component::Normal(".terraform".as_ref());
+    let downloaded = normalize_path(&data_dir.join("modules"));
     let dirs = manifest.modules.into_iter().map(|m| m.dir);
-    dirs.filter(|dir| dir != Path::new(".") && !dir.components().any(|c| c == downloaded))
+    dirs.filter(|dir| dir != Path::new("."))
         .map(|dir| module.join(dir))
+        .filter(|dir| !normalize_path(dir).starts_with(&downloaded))
         .collect()
 }
 
@@ -158,6 +166,10 @@ mod tests {
         tmp
     }
 
+    fn read(module: &Path) -> PlanInputs {
+        PlanInputs::read_in(module, &module.join(".terraform"))
+    }
+
     fn changed(inputs: &PlanInputs) -> bool {
         inputs.changed(&mut Hashed::new())
     }
@@ -168,7 +180,7 @@ mod tests {
     fn notices_edited_added_and_removed_files() {
         let tmp = tree();
         let path = |file: &str| tmp.path().join(file);
-        let inputs = PlanInputs::read(&path("app"));
+        let inputs = read(&path("app"));
         assert!(!changed(&inputs));
         for file in ["app/main.tf", "app/extra.tofu", "lib/main.tf"] {
             fs::write(path(file), "b").unwrap();
@@ -196,13 +208,35 @@ mod tests {
         assert!(!changed(&inputs));
     }
 
+    /// With `TF_DATA_DIR` set, the modules a plan calls are listed there, and
+    /// the downloaded ones are the ones in it.
+    #[test]
+    fn follows_a_custom_data_dir() {
+        let tmp = tree();
+        let path = |file: &str| tmp.path().join(file);
+        fs::create_dir_all(path("data/modules/dl")).unwrap();
+        fs::write(path("data/modules/dl/main.tf"), "a").unwrap();
+        fs::write(
+            path("data/modules/modules.json"),
+            r#"{"Modules":[{"Key":"l","Source":"../lib","Dir":"../lib"},
+                {"Key":"dl","Source":"x/y/z","Dir":"../data/modules/dl"}]}"#,
+        )
+        .unwrap();
+        fs::remove_dir_all(path("app/.terraform")).unwrap();
+        let inputs = PlanInputs::read_in(&path("app"), &path("app/../data"));
+        fs::write(path("data/modules/dl/main.tf"), "b").unwrap();
+        assert!(!changed(&inputs));
+        fs::write(path("lib/main.tf"), "b").unwrap();
+        assert!(changed(&inputs));
+    }
+
     /// No warning about what a plan does not read, nor about files whose
     /// contents are the same.
     #[test]
     fn ignores_what_does_not_change_the_plan() {
         let tmp = tree();
         let path = |file: &str| tmp.path().join(file);
-        let inputs = PlanInputs::read(&path("app"));
+        let inputs = read(&path("app"));
         for file in [
             "app/README.md",
             "app/prod.tfvars",
@@ -231,8 +265,8 @@ mod tests {
     #[test]
     fn a_check_hashes_a_shared_directory_once() {
         let tmp = tree();
-        let app = PlanInputs::read(&tmp.path().join("app"));
-        let lib = PlanInputs::read(&tmp.path().join("lib"));
+        let app = read(&tmp.path().join("app"));
+        let lib = read(&tmp.path().join("lib"));
         let mut hashed = Hashed::new();
         assert!(!app.changed(&mut hashed) && !app.changed(&mut hashed));
         assert_eq!(hashed.len(), 2);
@@ -259,13 +293,13 @@ mod tests {
         // SAFETY: a plain syscall on a path that lives through it.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
 
-        let inputs = PlanInputs::read(&app);
+        let inputs = read(&app);
         assert!(!changed(&inputs));
         resize(READ_LIMIT + 2);
         assert!(changed(&inputs));
 
         fs::remove_dir_all(&app).unwrap();
         assert!(changed(&inputs));
-        assert!(!changed(&PlanInputs::read(&app)));
+        assert!(!changed(&read(&app)));
     }
 }

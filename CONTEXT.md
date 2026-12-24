@@ -39,6 +39,10 @@ library modules are listed only under `--show-library` /
 `show_library_modules`, and counted when there is no root module, to say why
 (`discovery::library_hint`).
 
+**Data directory** — where terraform keeps what `init` sets up for a module: the
+backend, the selected workspace, downloaded modules. `TF_DATA_DIR`, relative to
+the module, or `.terraform`. Always found through `module::data_dir`.
+
 **Discovery** — the `WalkDir` pass from the root that classifies every
 directory, skipping `ignore_dirs` and every *linked worktree* below the root
 (`discovery::discover`). A linked worktree is another branch's copy of the same
