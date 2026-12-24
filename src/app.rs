@@ -55,7 +55,7 @@ pub struct RunSession {
     /// Display rows scrolled up from the tail; 0 = tail-follow.
     pub output_scroll: usize,
     /// Content the pane stays on while output arrives; `output_scroll` then
-    /// follows from it (`App::place_output`).
+    /// follows from it (`App::place_output`). `None` while following the tail.
     pub output_pin: Option<OutputPin>,
     /// Soft-wrap long output lines.
     pub output_wrap: bool,
@@ -1153,8 +1153,11 @@ impl App {
             if s.pending_sel.is_some_and(|p| p.task != task_id) {
                 s.pending_sel = None;
             }
-            // A new task's output is followed, not held at the old one's place.
-            if s.output_pin.is_some_and(|p| p.task != task_id) {
+            // A new task's output is followed, not held at the old one's place,
+            // and so is any output once the selection that held it is gone.
+            let selecting = s.selection.is_some() || s.pending_sel.is_some();
+            let stale = |p: OutputPin| p.task != task_id || (p.selecting && !selecting);
+            if s.output_pin.is_some_and(stale) {
                 s.output_pin = None;
                 s.output_scroll = 0;
             }
@@ -1355,7 +1358,7 @@ impl App {
             s.output_scroll = s.output_scroll.saturating_add(delta as usize).min(max);
         }
         let moved = s.output_scroll != before;
-        self.repin_output(delta < 0);
+        self.pin_output(delta < 0);
         moved
     }
 
@@ -1369,7 +1372,7 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.output_scroll = max;
         }
-        self.repin_output(false);
+        self.pin_output(false);
     }
 
     /// Scroll the Run output pane back to the tail (0 = follow tail).
@@ -1448,6 +1451,10 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.selection = None;
             s.pending_sel = Some(PendingSel { task, pos });
+            // Hold the text still under the mouse, if nothing does already.
+            if s.output_pin.is_none() {
+                self.pin_output(false);
+            }
         }
     }
 

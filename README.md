@@ -566,7 +566,7 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 |---|---|
 | `j` / `k` / `↑` / `↓` | Move board cursor |
 | `g` / `G` | Jump to first / last |
-| `PgUp` / `PgDn` | Scroll output pane |
+| `PgUp` / `PgDn` | Scroll output pane; it stays there while a task prints, and follows again once you scroll to the end |
 | `Space` | Toggle row in the board subset |
 | `Ctrl+Space` | Range-select rows |
 | `*` / `c` | Select all rows / clear subset |
@@ -596,7 +596,8 @@ Selected text is copied two ways at once: to the system clipboard, and as an
 OSC 52 escape so the copy also works over SSH and inside tmux
 (`set -g set-clipboard on`) or zellij, provided your terminal supports OSC 52.
 To use the terminal emulator's native selection instead, hold `Shift` while
-dragging. Output wrap (`w`) breaks lines at character boundaries. A plain
+dragging. While text is selected the pane holds still; `Esc` or a click lets it
+follow the output again. Output wrap (`w`) breaks lines at character boundaries. A plain
 click (no drag) never starts a selection — it only clears the current one.
 
 Search ignores case and works in the output pane and in fullscreen. The count
