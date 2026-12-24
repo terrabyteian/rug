@@ -223,7 +223,8 @@ before it. See [Extra arguments](#extra-arguments-workspaces-and-ordering).
 output, so it is safe to pipe or parse. rug's own messages go to stderr: when
 every task has finished it prints a summary, one row per module in the order
 they were listed — status, duration and, for `plan`, `apply` and `destroy`,
-the resource counts — and a one-line total:
+the resource counts (`outputs only` for a plan that only saves new output
+values) — and a one-line total:
 
 ```
 rug: summary

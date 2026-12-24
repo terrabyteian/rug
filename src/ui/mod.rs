@@ -2961,6 +2961,7 @@ mod tests {
             import: 1,
             forget: 1, // COUNT_FORGET is DarkGray — invisible on the bar before the fix
             no_changes: false,
+            outputs_only: false,
             has_summary: true,
         };
         let statuses = [

@@ -15,6 +15,7 @@ use crate::ui::theme;
 ///
 /// Returns empty vec if there is nothing meaningful to show yet.
 /// Shows `=` (dimmed) when a summary line confirmed no resource changes.
+/// Shows `outputs only` for a plan that only saves new output values.
 /// Shows coloured non-zero counts only:
 ///   +N  green   — add
 ///   ~N  yellow  — change
@@ -28,10 +29,17 @@ pub fn count_spans(counts: &ResourceCounts) -> Vec<Span<'static>> {
     }
 
     // "No changes." or a real summary with everything at zero.
-    if counts.no_changes || counts.all_zero() {
+    if counts.no_changes || (counts.all_zero() && !counts.outputs_only) {
         return vec![Span::styled(
             "  =".to_string(),
             Style::default().fg(theme::COUNT_NONE),
+        )];
+    }
+
+    if counts.outputs_only {
+        return vec![Span::styled(
+            "  outputs only",
+            Style::default().fg(theme::COUNT_CHANGE),
         )];
     }
 

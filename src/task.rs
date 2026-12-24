@@ -60,6 +60,10 @@ pub struct ResourceCounts {
     pub forget: u32,
     /// A "No changes." line was seen.
     pub no_changes: bool,
+    /// The plan only saves new output values to the state. terraform prints no
+    /// `Plan:` line for one.
+    #[serde(default)]
+    pub outputs_only: bool,
     /// A terminal summary line was parsed (Plan:, Apply complete!, Destroy complete!).
     /// Not sent to `rug ctl`, which only ever gets counts that have one.
     #[serde(skip_serializing, default = "summary_seen")]
@@ -78,12 +82,33 @@ impl ResourceCounts {
             && self.import == 0
             && self.forget == 0
     }
+
+    /// The sum of those that have a summary; `None` if none of them has.
+    pub fn total<'a>(counts: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let counts: Vec<&Self> = counts.filter(|c| c.has_summary).collect();
+        if counts.is_empty() {
+            return None;
+        }
+        let sum = |f: fn(&Self) -> u32| counts.iter().map(|c| f(c)).sum();
+        let no_changes = counts.iter().all(|c| c.no_changes);
+        Some(Self {
+            add: sum(|c| c.add),
+            change: sum(|c| c.change),
+            destroy: sum(|c| c.destroy),
+            import: sum(|c| c.import),
+            forget: sum(|c| c.forget),
+            no_changes,
+            outputs_only: !no_changes && counts.iter().all(|c| c.no_changes || c.outputs_only),
+            has_summary: true,
+        })
+    }
 }
 
 /// Try to extract resource operation counts from a single output line.
 ///
 /// Handles:
 ///   "No changes. ..."
+///   "You can apply this plan to save these new output values to the ..."
 ///   "Plan: N to add, N to change, N to destroy[, N to move][, N to import][, N to forget]."
 ///     optionally followed by " Actions: N to invoke." on the same line (terraform 1.14+)
 ///   "Apply complete! Resources: N added, N changed, N destroyed[, ...]."
@@ -92,11 +117,24 @@ impl ResourceCounts {
 /// Returns `None` if the line is not a recognised summary line.
 /// Later lines overwrite earlier ones so the last summary in the output wins.
 pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
-    let clean = strip_ansi(line).trim().to_string();
+    // terraform starts every summary in the first column. An indented one is
+    // the text of some resource or output value in the plan.
+    let clean = strip_ansi(line).trim_end().to_string();
 
     if clean.starts_with("No changes.") {
         return Some(ResourceCounts {
             no_changes: true,
+            has_summary: true,
+            ..Default::default()
+        });
+    }
+
+    // Printed only when outputs are all that changes, unlike the
+    // "Changes to Outputs:" above it. The rest of the sentence names the
+    // binary and is wrapped.
+    if clean.starts_with("You can apply this plan to save these new output values") {
+        return Some(ResourceCounts {
+            outputs_only: true,
             has_summary: true,
             ..Default::default()
         });
@@ -315,6 +353,39 @@ mod tests {
         assert!(counts.all_zero());
     }
 
+    /// As both binaries print it: wrapped, the name of the binary apart. The
+    /// heading above it is no evidence: a plan with counts has it as well.
+    #[test]
+    fn parses_an_outputs_only_plan() {
+        for binary in ["Terraform", "OpenTofu"] {
+            let counts = parse_counts_from_line(&format!(
+                "You can apply this plan to save these new output values to the {binary}"
+            ))
+            .unwrap();
+            assert!(counts.outputs_only && counts.has_summary && counts.all_zero());
+        }
+        assert!(parse_counts_from_line("Changes to Outputs:").is_none());
+    }
+
+    /// Real numbers win over the two words for a plan without any.
+    #[test]
+    fn total_keeps_the_words_only_while_there_are_no_numbers() {
+        let parse = |line| parse_counts_from_line(line).unwrap();
+        let none = parse("No changes.");
+        let outputs = parse("You can apply this plan to save these new output values");
+        let two = parse("Plan: 2 to add, 0 to change, 1 to destroy.");
+        let total = |counts: &[&ResourceCounts]| ResourceCounts::total(counts.iter().copied());
+
+        assert!(total(&[]).is_none());
+        assert!(total(&[&ResourceCounts::default()]).is_none());
+        assert!(total(&[&none, &none]).unwrap().no_changes);
+        let t = total(&[&none, &outputs]).unwrap();
+        assert!(t.outputs_only && !t.no_changes);
+        let t = total(&[&none, &outputs, &two, &two]).unwrap();
+        assert_eq!((t.add, t.destroy), (4, 2));
+        assert!(!t.outputs_only && !t.no_changes);
+    }
+
     #[test]
     fn parses_ansi_wrapped_summary_line() {
         let counts =
@@ -329,6 +400,14 @@ mod tests {
         assert!(parse_counts_from_line("Terraform will perform the following actions:").is_none());
         // Provisioner output that happens to use the word.
         assert!(parse_counts_from_line("x (local-exec): Resources: 9 added").is_none());
+    }
+
+    /// A multi-line output value is printed under the real summary, and must
+    /// not replace what it says is destroyed.
+    #[test]
+    fn a_summary_quoted_in_a_value_is_not_one() {
+        assert!(parse_counts_from_line("        Plan: 1 to add, 0 to change.").is_none());
+        assert!(parse_counts_from_line("        No changes.").is_none());
     }
 
     /// Terraform 1.14 adds its actions to the summary line. They are not
