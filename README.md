@@ -465,7 +465,7 @@ asking for the same thing again returns the open request. Resetting the session
 - **Your session.** Tasks started through `rug ctl` appear on the Run board,
   tagged `·ctl`. With no session yet, their modules become one. Otherwise a
   module your session lacks joins as a *guest row*, marked `+`: the `Shift`
-  keys work on it, but lowercase keys skip it unless you mark it, and it
+  keys and `C` work on it, but lowercase keys skip it unless you mark it, and it
   doesn't stop `Enter` from resuming your session.
 
 **Which rug:** the one started in the current directory (or `--dir`, which goes
@@ -702,7 +702,9 @@ you move to another module, so you can look for the same resource in each; press
 `n` to go to its first match there. In a terminal too short for the output pane
 (under 15 rows), searching opens fullscreen output.
 
-`C` interrupts the tasks in scope that have not been interrupted yet. When all
+`C` acts on the marked rows, or on all if none is marked. With the cursor on a `+`
+[guest row](#agent-control) and nothing marked, it acts on that row alone. It
+interrupts the tasks in scope that have not been interrupted yet. When all
 of them have been, it offers to kill them instead, which can leave a state lock
 behind.
 

@@ -212,7 +212,8 @@ replace a `user` plan only with `--replace`.
 
 **Guest row** — a session module that `rug ctl` added to a session the user
 already had (`SessionModule::guest`), marked `+` on the board. The `Shift` keys
-reach it; lowercase keys only once it is marked; and it does not count when
+reach it, and so does `C` with the cursor on it; lowercase keys only once it is
+marked; and it does not count when
 `Enter` decides whether to resume. With no session, `ctl` modules become one
 with normal rows instead.
 
