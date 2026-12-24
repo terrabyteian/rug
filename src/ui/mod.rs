@@ -932,7 +932,10 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
                 render_request_ended(f, area, request);
             }
         }
-        Some(Modal::NoLock(modules)) => render_no_lock(f, area, modules),
+        Some(Modal::NoLock {
+            modules,
+            local_gone,
+        }) => render_no_lock(f, area, modules, *local_gone),
         Some(Modal::HeldLock { held, without_lock }) => {
             render_held_lock(f, area, held, *without_lock);
         }
@@ -1525,25 +1528,46 @@ fn render_request_ended(f: &mut ratatui::Frame, area: ratatui::layout::Rect, req
 
 /// Tell the user that `U` found nothing to unlock. rug learns of a remote lock
 /// only from a task that failed on it, so this must not read as "not locked".
-fn render_no_lock(f: &mut ratatui::Frame, area: ratatui::layout::Rect, modules: &[String]) {
+/// But a local lock that is gone (`local_gone`) is known to be: try again.
+fn render_no_lock(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    modules: &[String],
+    local_gone: bool,
+) {
     use ratatui::text::Line;
+
+    // Short enough for the narrowest terminal.
+    let (header, advice) = if local_gone {
+        (
+            "No lock to clear. Nothing was run.",
+            [
+                "  A local lock ends with its holder.",
+                "  Run the command again.",
+            ],
+        )
+    } else {
+        (
+            "No lock seen. Nothing was run.",
+            [
+                "  rug may not know of a lock yet:",
+                "  a plan that fails on it shows it.",
+            ],
+        )
+    };
 
     let name_room = (area.width as usize).saturating_sub(4 + 6);
     ConfirmDialog {
         title: format!(" {} ", ConfirmKind::ForceUnlock.label()),
         border: theme::overlay_border_warn(),
-        header: "No lock seen. Nothing was run.".into(),
+        header: header.into(),
         items: modules
             .iter()
             .map(|name| Line::from(format!("    • {}", widgets::path_tail(name, name_room))))
             .collect(),
-        // Short enough for the narrowest terminal.
-        warnings: [
-            "  rug may not know of a lock yet:",
-            "  a plan that fails on it shows it.",
-        ]
-        .map(|l| Line::styled(l, theme::multi_select_marker()))
-        .to_vec(),
+        warnings: advice
+            .map(|l| Line::styled(l, theme::multi_select_marker()))
+            .to_vec(),
         details: Vec::new(),
         footer: Line::styled("  [any] Close", theme::dim()),
     }
@@ -4718,7 +4742,7 @@ mod tests {
         let lock = confirm.targets[0].lock.clone().unwrap();
         let mut mixed = confirm.clone();
         mixed.held_locks = 1;
-        let names = (0..30).map(|i| format!("mod{i}")).collect();
+        let names: Vec<String> = (0..30).map(|i| format!("mod{i}")).collect();
         let dialogs = [
             (
                 Modal::Confirm(confirm),
@@ -4767,7 +4791,23 @@ mod tests {
                 ],
             ),
             (
-                Modal::NoLock(names),
+                Modal::NoLock {
+                    modules: names.clone(),
+                    local_gone: true,
+                },
+                [
+                    "No lock to clear. Nothing was run.",
+                    "more",
+                    "ends with its holder.",
+                    "Run the command again.",
+                    "[any]",
+                ],
+            ),
+            (
+                Modal::NoLock {
+                    modules: names,
+                    local_gone: false,
+                },
                 [
                     "No lock seen",
                     "more",
