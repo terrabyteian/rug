@@ -274,7 +274,8 @@ pub enum RefreshError {
 
 /// A single overlay modal. At most one is active at a time.
 pub enum Modal {
-    Help,
+    /// The first row shown, when they don't all fit.
+    Help(usize),
     Confirm(PendingConfirm),
     /// This request ended just as the user turned to it. Says so, because
     /// otherwise their `o` or `y` would seem to have done nothing.
@@ -505,6 +506,10 @@ pub struct ViewportHeights {
     pub explorer: u16,
     /// Run board list height (for page navigation).
     pub board: u16,
+    /// Rows of the help overlay (for page navigation).
+    pub help: usize,
+    /// How far the help overlay can scroll: 0 when all of it is on screen.
+    pub help_max: usize,
     /// Select list area top row (mouse hit-testing).
     pub list_top: u16,
     /// Select list scroll offset from the last render (mouse hit-testing).
@@ -1426,6 +1431,19 @@ impl App {
             return;
         };
         self.modal = Some(modal);
+    }
+
+    /// Scroll the help overlay by `delta` rows. Does nothing, and returns false,
+    /// when all of it is on screen.
+    pub fn scroll_help(&mut self, delta: isize) -> bool {
+        let max = self.viewport.help_max;
+        match &mut self.modal {
+            Some(Modal::Help(scroll)) if max > 0 => {
+                *scroll = (*scroll).min(max).saturating_add_signed(delta).min(max);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Scroll the Run output pane by `delta` DISPLAY rows (positive = scroll
@@ -2673,7 +2691,7 @@ impl App {
     pub fn awaiting_confirm(&self) -> bool {
         self.modal
             .as_ref()
-            .is_some_and(|m| !matches!(m, Modal::Help))
+            .is_some_and(|m| !matches!(m, Modal::Help(_)))
             || self
                 .state_explorer
                 .as_ref()

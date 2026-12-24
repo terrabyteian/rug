@@ -14,7 +14,7 @@ use ratatui::{
 use crate::app::App;
 use crate::output_search::OutputSearch;
 use crate::task::{Origin, Task, TaskStatus};
-use crate::ui::keybar::render_keybar;
+use crate::ui::keybar::{first_fit, render_keybar, FIELD_HINTS, FIELD_HINT_MIN};
 use crate::ui::layout::{Breakpoints, HeightTier, WidthTier};
 use crate::ui::output_layout;
 use crate::ui::theme;
@@ -74,7 +74,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let output_area = chunks[3];
     let keybar_area = chunks[4];
 
-    render_header(f, header_area, app);
+    let back_shown = render_header(f, header_area, app);
 
     // Split the board section into optional column header + list.
     let (col_area, list_area) = if show_col_header {
@@ -96,7 +96,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
     render_separator(f, sep_area, app);
     render_output(f, output_area, app);
-    render_run_keybar(f, keybar_area, app);
+    render_run_keybar(f, keybar_area, app, back_shown);
 
     // Record viewport heights + regions for page scrolling and mouse hit-testing.
     app.viewport.output = output_area.height;
@@ -121,7 +121,7 @@ fn render_collapsed(f: &mut Frame, area: Rect, app: &mut App, bp: Breakpoints) {
         ])
         .split(area);
 
-    render_header(f, chunks[0], app);
+    let back_shown = render_header(f, chunks[0], app);
     // `render_collapsed` is only reached once the caller has confirmed a
     // session exists; the `unwrap_or_default` is just a defensive fallback.
     let layout = app
@@ -152,7 +152,7 @@ fn render_collapsed(f: &mut Frame, area: Rect, app: &mut App, bp: Breakpoints) {
         Span::styled("⏎ output", theme::dim()),
     ]);
     f.render_widget(Paragraph::new(tail), chunks[2]);
-    render_run_keybar(f, chunks[3], app);
+    render_run_keybar(f, chunks[3], app, back_shown);
 
     app.viewport.board = chunks[1].height;
     app.viewport.output = 1;
@@ -164,9 +164,10 @@ fn render_collapsed(f: &mut Frame, area: Rect, app: &mut App, bp: Breakpoints) {
     app.viewport.output_width = 0;
 }
 
-fn render_header(f: &mut Frame, area: Rect, app: &App) {
+/// Returns whether there was room to say how to leave.
+fn render_header(f: &mut Frame, area: Rect, app: &App) -> bool {
     let Some(session) = app.session.as_ref() else {
-        return;
+        return false;
     };
     let n = session.modules.len();
 
@@ -234,11 +235,13 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
             theme::bar_detail(),
         ));
     }
-    if free >= 10 {
+    let back_shown = free >= 10;
+    if back_shown {
         right.extend(theme::key_hint("esc", "back"));
     }
     f.render_widget(header, area);
     f.render_widget(Line::from(right).right_aligned(), area);
+    back_shown
 }
 
 /// Fixed width of the padded TIME/elapsed column (rows and header agree).
@@ -592,8 +595,12 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
         ));
     }
     if let Some(label) = failed_output_hint(app) {
-        title.push(Span::raw(" "));
-        title.extend(theme::key_hint("e", &format!("{label} ")));
+        let mut hint = vec![Span::raw(" ")];
+        hint.extend(theme::key_hint("e", &format!("{label} ")));
+        let width = title.iter().chain(&hint).map(Span::width).sum::<usize>();
+        if width <= area.width as usize {
+            title.extend(hint);
+        }
     }
     f.render_widget(
         Block::default()
@@ -702,9 +709,6 @@ fn search_line(search: &OutputSearch, width: u16) -> Line<'static> {
     ])
 }
 
-/// What the field's own keys do, shown after it while it is open.
-const FIELD_HINT: &str = "  enter keep · esc clear";
-
 /// The current selection, validated for `visible_lines`: `None` unless it's
 /// non-empty and still anchored to the module's current display task.
 fn run_selection_arg(app: &App) -> Option<(crate::app::SelPos, crate::app::SelPos)> {
@@ -720,6 +724,8 @@ fn run_selection_arg(app: &App) -> Option<(crate::app::SelPos, crate::app::SelPo
 /// as `render_output`; geometry is measured against the bordered block's
 /// inner rect.
 pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
+    let block = crate::ui::widgets::panel(theme::overlay_border_accent());
+    let inner = block.inner(area);
     let title = app
         .run_cursor_path()
         .and_then(|p| {
@@ -732,13 +738,12 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
             let hint = failed_output_hint(app).map(|h| format!("· e {h} "));
             name.map(|n| {
                 let cmd = cmd.unwrap_or_else(|| "—".to_string());
-                format!(" {n} · {cmd} {}", hint.unwrap_or_default())
+                let title = format!(" {n} · {cmd} ");
+                let hint = hint.filter(|h| title.width() + h.width() <= inner.width as usize);
+                title + &hint.unwrap_or_default()
             })
         })
         .unwrap_or_else(|| " output ".to_string());
-
-    let block = crate::ui::widgets::panel(theme::overlay_border_accent());
-    let inner = block.inner(area);
 
     let first_row = app.place_output(inner.width, inner.height);
     let rows = output_rows(app, first_row, inner.height);
@@ -748,13 +753,16 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
     let mut block = block.title(format!("{title}{scroll_tag}"));
     // There is no keybar here, so the search goes in the bottom border.
     if let Some(search) = run_search(app) {
-        let mut line = search_line(search, inner.width.saturating_sub(2));
-        line.spans.insert(0, Span::raw(" "));
-        line.push_span(if search.typing {
-            Span::raw(format!("{FIELD_HINT} "))
+        let width = inner.width.saturating_sub(2);
+        let mut line = search_line(search, width.saturating_sub(FIELD_HINT_MIN));
+        let hints = if search.typing {
+            FIELD_HINTS
         } else {
-            Span::raw("  n/N next/prev · esc clear ")
-        });
+            &["  n/N next/prev · esc clear", "  esc clear"]
+        };
+        let hint = first_fit(hints, line.width(), width as usize);
+        line.spans.insert(0, Span::raw(" "));
+        line.push_span(Span::raw(format!("{hint} ")));
         block = block.title_bottom(line);
     }
     f.render_widget(Paragraph::new(rows).block(block), area);
@@ -766,42 +774,45 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// The Run keybar. An open search field replaces it, and a kept search sits in
-/// front of the hints.
-fn render_run_keybar(f: &mut Frame, area: Rect, app: &App) {
+/// front of the hints. `back_shown`: the header says already how to leave.
+fn render_run_keybar(f: &mut Frame, area: Rect, app: &App, back_shown: bool) {
     let mut hints = Vec::new();
     let mut hint_area = area;
     if let Some(search) = run_search(app) {
         f.buffer_mut().set_style(area, theme::bar());
         if search.typing {
-            let mut line = search_line(search, area.width);
-            line.push_span(Span::styled(FIELD_HINT, theme::bar_detail()));
+            let mut line = search_line(search, area.width.saturating_sub(FIELD_HINT_MIN));
+            let hint = first_fit(FIELD_HINTS, line.width(), area.width as usize);
+            line.push_span(Span::styled(hint, theme::bar_detail()));
             f.render_widget(line, area);
             return;
         }
-        // 8 = a gap and the help hint.
-        let line = search_line(search, area.width.saturating_sub(8));
+        // 19 = `esc clear` and the help hint, each after a gap.
+        let line = search_line(search, area.width.saturating_sub(19));
         hint_area.x += line.width() as u16 + 2;
         hint_area.width = hint_area.width.saturating_sub(line.width() as u16 + 2);
         f.render_widget(line, area);
-        hints.extend([("n/N", "next/prev"), ("esc", "clear")]);
+        hints.extend([(1, "n/N", "next/prev"), (0, "esc", "clear")]);
+    } else if !back_shown {
+        hints.push((0, "esc", "back"));
     }
     hints.extend([
-        ("p", "plan"),
-        ("a", "apply"),
-        ("i", "init"),
-        ("d", "destroy"),
+        (2, "p", "plan"),
+        (3, "a", "apply"),
+        (7, "i", "init"),
+        (8, "d", "destroy"),
     ]);
     if !app.run_failed_rows().is_empty() {
-        hints.push(("f/F", "failed"));
+        hints.push((6, "f/F", "failed"));
     }
     hints.extend([
-        ("space", "subset"),
-        ("C", "cancel"),
-        ("enter", "output"),
-        ("/", "search"),
-        ("P/A", "one"),
-        ("y/Y", "copy"),
-        ("s", "state"),
+        (9, "space", "subset"),
+        (5, "C", "cancel"),
+        (4, "enter", "output"),
+        (10, "/", "search"),
+        (11, "P/A", "one"),
+        (12, "y/Y", "copy"),
+        (13, "s", "state"),
     ]);
     render_keybar(f, hint_area, &hints);
 }
@@ -865,7 +876,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
 
     match key.code {
         KeyCode::Char('q') => return ScreenAction::Quit,
-        KeyCode::Char('?') => app.modal = Some(crate::app::Modal::Help),
+        KeyCode::Char('?') => app.modal = Some(crate::app::Modal::Help(0)),
         KeyCode::Esc => {
             if app.session.as_ref().is_some_and(|s| s.selection.is_some()) {
                 app.run_clear_selection();
