@@ -91,7 +91,7 @@ No `thiserror`. Three shapes, don't mix them:
   (`"no matching root modules found"`, `"{failed} task(s) failed"`), `.context`
   to name the phase or file; a present-but-malformed `rug.toml` is an error
   that names its path (`Config::from_file`). Headless exits `1` via `main`'s
-  `Result`, never `process::exit` (`main::run_headless`); a run stopped by a
+  `Result`, never `process::exit` (`main::HeadlessRun::finish`); a run stopped by a
   signal returns `ExitCode` `128 + signal` through the same path, so the
   terminal is restored and children reaped before the process ends.
 - **Failure is data inside the TUI.** There is no statusline or message
@@ -107,7 +107,7 @@ No `thiserror`. Three shapes, don't mix them:
   an error.
 
 Don't `println!`/`eprintln!` from the TUI — the terminal is in raw mode. The
-only prints are headless (`main.rs`); the confirmation prompt goes to stderr so
+only prints are headless (`main.rs`, `plan_first.rs`); the confirmation prompt goes to stderr so
 stdout stays a clean per-module stream. Anything printed while tasks may be
 running goes through `main::emit` / `main::warn`, which ignore a failed
 write: `println!` panics when the terminal is gone, and a panic there
@@ -120,6 +120,7 @@ the headless driver; `app.rs` is the UI-agnostic state machine (`App`,
 `RunSession`, `StateExplorer`, `Modal`); `engine.rs` / `runner.rs` /
 `task.rs` / `plan_cache.rs` are the execution layer both front ends share;
 `output_search.rs` is the `App` side of searching the output pane;
+`plan_first.rs` is the plan, review and apply of headless `apply` and `destroy`;
 `signals.rs` turns SIGINT/SIGTERM/SIGHUP into values both front ends poll;
 `control.rs` answers `rug ctl` from the event loop, `control_socket.rs` is the
 socket under it (both ends) and `ctl.rs` the client command;
@@ -167,7 +168,7 @@ The tree has a strong habit of recording *why a thing is the way it is*: the
 anonymous-fd design (`PlanHandle`), the fork/CLOEXEC dance
 (`runner::spawn_task`), the config-walk ceiling (`find_config_file_in`), the
 cursor-row lift (`lift_color`), the accepted trade-offs of moving
-headless onto the engine (`run_headless`). Tests carry a `///` naming the
+headless onto the engine (`HeadlessRun`). Tests carry a `///` naming the
 invariant they encode (the `plan_cache.rs` and `engine.rs` tests). A
 comment that would be obvious from the code is noise; a comment recording a
 constraint someone would otherwise undo is the point.

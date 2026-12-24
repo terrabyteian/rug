@@ -3,7 +3,8 @@
 A terraform/tofu multiplexer: discovers the root modules under a directory
 tree and runs one command across many of them in parallel, as a ratatui TUI or
 a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
-(clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
+(clap + headless driver), `src/plan_first.rs` (headless apply and destroy
+without `-y`), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
 `runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/output_search.rs`
 (search in the output pane), `src/signals.rs`
 (termination signals), `src/control.rs` / `control_socket.rs` / `ctl.rs`
@@ -105,7 +106,9 @@ ignored.
 
 **Resource counts** — the add/change/destroy/import/forget numbers parsed from
 a task's `Plan:` / `Apply complete!` / `Destroy complete!` / `No changes.`
-summary line (`task::ResourceCounts`). The last summary line seen wins. A plan
+summary line (`task::ResourceCounts`). The last summary line seen wins. An
+apply or destroy that ends without its own summary line loses the counts of its
+`Plan:` line: they are not what it did. A plan
 that only changes outputs has no such line and reads *outputs only*, unless
 there were numbers too.
 
@@ -138,11 +141,19 @@ system's and ends with the process that holds it (`lock::read_local_lock`).
 and never offers to.
 
 **Headless** — running with a subcommand (`init`, `plan`, `apply`, `destroy`,
-`exec`, `list`) and no TUI (`main::run_headless`). Same engine, output
+`exec`, `list`) and no TUI (`main::HeadlessRun`). Same engine, output
 prefixed `[module]` on stdout with ANSI stripped unless stdout is a terminal
 and `NO_COLOR` is unset, a per-module summary on stderr once every task has
 finished (`main::summary_lines`), exit `1` if any task fails or nothing
 matches, and `128 + signal` if a signal stopped the run.
+
+**Review** — what headless `apply` and `destroy` do without `-y`
+(`plan_first::run`): plan every module into the plan cache, print what each plan
+changes, ask once, and apply those plans. Nothing is applied if a plan failed or
+a signal came. A module is skipped only if its plan printed "No changes.". The
+user's arguments are divided between the two steps (`plan_first::Steps`); one
+that rug does not know, an unsuitable `TF_CLI_ARGS*`, or a module on the `remote`
+backend means no plan first for the whole run, and a prompt that says so.
 
 **Module selection** — which modules a headless command acts on
 (`main::select_modules`): those whose `display_name` contains any `--filter`

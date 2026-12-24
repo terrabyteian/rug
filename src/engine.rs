@@ -12,7 +12,9 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::plan_cache::{PlanCache, PlanHandle};
 use crate::runner::spawn_task;
-use crate::task::{Origin, Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus};
+use crate::task::{
+    is_applied_summary, Origin, Task, TaskEvent, TaskEventReceiver, TaskEventSender, TaskStatus,
+};
 
 /// Parameters for a task that is queued behind a running task on the same module.
 struct QueuedTask {
@@ -297,6 +299,15 @@ impl TaskEngine {
                         TaskStatus::Failed
                     };
                     task.finished_at = Some(at);
+                    // An apply that did not get to its own summary still has
+                    // the counts of its `Plan:` line: what it meant to do.
+                    // Next to `failed` they would read as what it did.
+                    if task.status != TaskStatus::Success
+                        && matches!(task.command.as_str(), "apply" | "destroy")
+                        && !task.output_lines.iter().any(|l| is_applied_summary(l))
+                    {
+                        task.resource_counts = None;
+                    }
                 }
 
                 // Register the plan now that the mutable borrow is released.
@@ -605,6 +616,43 @@ mod tests {
                 engine.plan_cache.entry_count(),
                 usize::from(binary == "echo")
             );
+        }
+    }
+
+    /// What an apply planned is not what it did: unless it printed its own
+    /// summary, one that failed has no counts. A failed plan keeps them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_apply_does_not_show_its_plan_as_done() {
+        let plan = "Plan: 0 to add, 0 to change, 2 to destroy.";
+        let done = "Destroy complete! Resources: 1 destroyed.";
+        for (command, second, expected) in [
+            ("apply", "Error: no", None),
+            ("destroy", "Error: no", None),
+            ("destroy", done, Some(1)),
+            ("plan", "Error: no", Some(2)),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = format!("echo '{plan}'; echo '{second}'; exit 1");
+            std::fs::write(tmp.path().join(command), script).unwrap();
+            let mut engine = TaskEngine::new("sh".to_string(), 1);
+            let id = engine.push_task(TaskSpec {
+                command: command.to_string(),
+                args: Vec::new(),
+                ..sh_spec(tmp.path(), "")
+            });
+            let drain = async {
+                while engine.has_active_tasks() {
+                    engine.next_update().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), drain)
+                .await
+                .expect("engine did not settle within 10s");
+            let task = engine.task(id).unwrap();
+            assert_eq!(task.status, TaskStatus::Failed);
+            let destroyed = task.resource_counts.as_ref().map(|c| c.destroy);
+            assert_eq!(destroyed, expected, "{command}: {second}");
         }
     }
 

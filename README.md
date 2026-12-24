@@ -127,6 +127,10 @@ plan in memory (Linux) or in an unlinked anonymous file (macOS) and hands it to
 terraform via `/dev/fd`, so it has no filesystem path and vanishes when rug
 exits, even on a crash.
 
+`rug apply` and `rug destroy` on the command line work the same way: they plan,
+show what would change, and apply those plans if you agree. See
+[Reviewing before an apply](#reviewing-before-an-apply).
+
 ![Planning a module, then applying the cached plan it produced](docs/demo-cached-plan.gif)
 
 ### Browse state without leaving the terminal
@@ -208,8 +212,8 @@ the exit code tells CI what happened.
 |---|---|---|
 | `init` | `terraform init` | |
 | `plan` | `terraform plan` | |
-| `apply` | `terraform apply -auto-approve` | prompts for confirmation unless `-y` |
-| `destroy` | `terraform destroy -auto-approve` | prompts for confirmation unless `-y` |
+| `apply` | `terraform plan`, then `terraform apply` of that plan | [shows what the plans change and asks](#reviewing-before-an-apply) in between. With `-y`: `terraform apply -auto-approve` |
+| `destroy` | `terraform plan -destroy`, then `terraform apply` of that plan | the same. With `-y`: `terraform destroy -auto-approve` |
 | `exec <cmd> [-- args...]` | arbitrary subcommand | never prompts for confirmation |
 | `list` | prints the config file in use and discovered modules, then exits | takes `--filter` and `--exclude`, to preview what they select; names any skipped git worktrees on stderr |
 
@@ -221,13 +225,14 @@ the exit code tells CI what happened.
 | `--exclude <string>` | Leave out modules whose path contains this substring, whatever `--filter` or `--all` selects. Can be repeated. An empty value is an error, and so is one that matches no module: a typo stops the run instead of running the module you meant to protect |
 | `--all` | Run on all discovered root modules — also what happens when `--filter` is omitted |
 | `--parallelism <N>` | How many modules to run at once, at least 1. Overrides `parallelism` in `rug.toml` for this run |
-| `-y` / `--yes` | Skip confirmation prompt (apply and destroy; not accepted by `exec`) |
+| `-y` / `--yes` | Don't plan first and don't ask (apply and destroy; not accepted by `exec`) |
 
 **Examples:**
 
 ```sh
 rug --dir infra/ plan --all
-rug --dir infra/ apply --filter vpc -y
+rug --dir infra/ apply --filter vpc        # plan, review, then apply that plan
+rug --dir infra/ apply --filter vpc -y     # for CI: apply without asking
 rug --dir infra/ plan --filter network --filter dns --exclude prod
 rug --dir infra/ plan --all --parallelism 8 -- -lock=false -var-file=prod.tfvars
 rug --dir infra/ exec validate --all
@@ -236,6 +241,43 @@ rug --dir infra/ list --exclude prod
 
 Arguments for terraform go after `--`; rug's own flags (`--filter`, `--all`) go
 before it. See [Extra arguments](#extra-arguments-workspaces-and-ordering).
+
+### Reviewing before an apply
+
+Without `-y`, `apply` and `destroy` plan every selected module first, list what
+the plans change, and ask once:
+
+```
+About to run APPLY on 2 of 3 modules:
+  • platform/dns                 +1 ~0 -2
+  • platform/networking          no changes, skipped
+  • platform/networking/subnets  outputs only
+
+Total: +1 ~0 -2
+
+Continue? [y/N]
+```
+
+`y` applies exactly those plans, whatever you edit in the meantime. Any other
+answer, or a closed stdin, applies nothing and exits `1`.
+
+- If any plan fails, rug applies nothing and exits `1` without asking.
+- If no module has changes, it says so and exits `0` without asking.
+- `changes unknown` means that rug found no counts in the output, as with
+  `-json`. The plan is applied if you say `y`.
+- A plan that became stale, because something else changed the state before you
+  answered, fails with terraform's own message.
+
+Sometimes rug can't plan first. It then says why, asks with only the module
+names, and runs `apply -auto-approve` or `destroy -auto-approve` on all of them.
+This happens if:
+
+- a selected module uses the `remote` backend, which can't save a plan that runs
+  remotely. A `cloud` block can, with OpenTofu or with Terraform 1.6 or later;
+- an argument can't be combined with a saved plan. See
+  [Extra arguments](#extra-arguments-workspaces-and-ordering).
+
+### Output and exit codes
 
 **Output:** stdout carries only the `[module] …` lines of terraform's own
 output, so it is safe to pipe or parse. rug's own messages go to stderr: when
@@ -252,6 +294,10 @@ rug: summary
 rug: 3 modules: 2 succeeded, 1 failed in 0.3s, +2 ~0 -0
 ```
 
+After a review the summary is about the apply, and leaves out the modules that
+were skipped. An `apply` or `destroy` that fails has no counts, because
+terraform doesn't say how far it got.
+
 A run of a single module gets that total as one line
 (`rug: platform/dns: success in 0.2s, +1 ~0 -0`). The summary is also printed
 when a signal stops the run, and `rug list` prints none.
@@ -266,8 +312,8 @@ the same rule for stderr. The TUI always shows colour.
 
 | Code | Meaning |
 |---|---|
-| `0` | Every task succeeded |
-| `1` | A task failed, no modules were selected, or a `--filter` or `--exclude` value was refused — a failed plan fails the pipeline |
+| `0` | Every task succeeded, or there was nothing to apply |
+| `1` | A task failed, you declined, no modules were selected, or a `--filter` or `--exclude` value was refused — a failed plan fails the pipeline |
 | `2` | Invalid command line |
 | `130` / `143` / `129` | rug was stopped by SIGINT (`Ctrl-C`) / SIGTERM / SIGHUP: `128` plus the signal number |
 
@@ -279,6 +325,10 @@ interrupt — what one `Ctrl-C` does to terraform run by hand — so it stops
 gracefully and releases its state lock. rug keeps streaming output until every
 task has exited, prints how many were cancelled, and exits with the signal's
 code from the table above. Tasks that had not started yet never start.
+
+The same goes for the plans that `apply` and `destroy` make first: after a
+signal nothing is applied. At the confirmation prompt a signal ends rug at once,
+with the same exit code.
 
 Send the signal a second time to kill whatever is still running. That is a
 hard kill: terraform gets no chance to clean up and can leave a state lock
@@ -450,8 +500,31 @@ rug init --filter vpc -- -upgrade
 ```
 
 The confirmation prompt of `apply` and `destroy` shows these arguments, because
-they can change what you approve: `rug apply -- -destroy` destroys. rug leaves
-them for terraform to judge, but two affect the summary:
+they can change what you approve: `rug apply -- -destroy` destroys.
+
+Without `-y`, these two commands [plan first](#reviewing-before-an-apply), and
+rug passes each argument to the step it is for:
+
+| Arguments | Go to |
+|---|---|
+| `-var`, `-var-file`, `-target`, `-target-file`, `-exclude`, `-exclude-file`, `-replace`, `-refresh`, `-refresh-only`, `-destroy` | the plan |
+| `-lock`, `-lock-timeout`, `-parallelism`, `-input`, `-json`, `-no-color`, `-compact-warnings`, `-concise`, `-show-sensitive`, `-deprecation`, `-consolidate-warnings`, `-consolidate-errors` | the plan and the apply |
+| `-auto-approve`, `-suppress-forget-errors` | the apply |
+| anything else, such as a saved plan (`rug apply -- tfplan`) | no plan first: rug asks without showing changes |
+
+The two steps read `TF_CLI_ARGS_plan` and `TF_CLI_ARGS_apply`, for a destroy as
+well. With `-y` there is one step, which reads `TF_CLI_ARGS_apply` for `apply`
+and `TF_CLI_ARGS_destroy` for `destroy`. So that none of your arguments gets
+lost, rug doesn't plan first either if:
+
+- `TF_CLI_ARGS_apply` or `TF_CLI_ARGS` has an argument that is not for the apply
+  of a saved plan, such as `-var-file` or `-target`; put it in
+  `TF_CLI_ARGS_plan` instead.
+- `TF_CLI_ARGS_destroy` is set and you run `rug destroy`.
+
+An ephemeral variable is needed in both steps: set it with `TF_VAR_<name>`.
+
+rug leaves the arguments for terraform to judge, but two affect the summary:
 
 - `-json` leaves the resource counts out of it.
 - `rug plan` refuses `-detailed-exitcode`. It makes terraform exit `2` when a
@@ -669,7 +742,7 @@ quitting is as careful as `C`:
 A `kill` (SIGTERM) or a lost terminal (SIGHUP: a dropped ssh connection, a
 closed multiplexer pane) goes straight to step 2 — tasks are interrupted, the
 terminal is restored, and rug exits with the signal's
-[exit code](#headless-subcommands). Nobody may be there to press `q` again, so
+[exit code](#output-and-exit-codes). Nobody may be there to press `q` again, so
 tasks still running 30 seconds later are killed.
 
 ## Supported platforms

@@ -331,6 +331,15 @@ pub(crate) fn has_local_backend(module_path: &Path) -> bool {
     initialized_backend(module_path).is_some_and(|b| !b.is_remote())
 }
 
+/// Whether the module's last `init` recorded the backend that refuses
+/// `plan -out`. It is only `remote`, in terraform and OpenTofu alike
+/// (`internal/backend/remote/backend_plan.go`); `cloud` saves plans, in
+/// terraform since 1.6. A `remote` workspace set to local execution would save
+/// them too, but only its server knows that setting.
+pub(crate) fn refuses_saved_plans(module_path: &Path) -> bool {
+    initialized_backend(module_path).is_some_and(|b| b.backend_type == "remote")
+}
+
 /// The workspace terraform would use in `module_path`: `TF_WORKSPACE`, else the
 /// one `workspace select` recorded, else `None` for the default. The variable
 /// is passed in so tests need not touch the process environment.
