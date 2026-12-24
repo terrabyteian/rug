@@ -12,7 +12,7 @@ use crate::output_search::{OutputPin, OutputSearch};
 use crate::plan_cache::PlanHandle;
 use crate::plan_inputs::Hashed;
 use crate::state::{has_local_backend, StateContent};
-use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
+use crate::task::{first_error, Origin, ResourceCounts, Task, TaskStatus};
 use crate::ui::output_layout::OutputLayout;
 
 /// The two top-level screens: the module picker and the run board.
@@ -449,14 +449,23 @@ pub struct PendingOp {
     pub queue: Vec<String>,
     /// Currently-running: (task_id, address).
     pub running: Option<(usize, String)>,
-    /// Completed entries: (address, success).
-    pub done: Vec<(String, bool)>,
+    /// Finished addresses, in the order they ran.
+    pub done: Vec<(String, OpOutcome)>,
+}
+
+/// How an explorer operation went for one address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpOutcome {
+    Done,
+    /// With the error, if the command printed one. Kept here because the Run
+    /// board shows one earlier failure of a module at most.
+    Failed(Option<String>),
 }
 
 /// Result of a completed explorer operation, shown until dismissed.
 pub struct OpResult {
     pub kind: ExplorerOpKind,
-    pub entries: Vec<(String, bool)>,
+    pub entries: Vec<(String, OpOutcome)>,
 }
 
 /// Heights of each scrollable region, updated every draw pass.
@@ -2903,6 +2912,12 @@ impl App {
             },
         }
 
+        let outcome = if success {
+            OpOutcome::Done
+        } else {
+            let task = self.engine.task(task_id);
+            OpOutcome::Failed(task.and_then(|t| first_error(&t.output_lines)))
+        };
         let next_action: Option<NextAction> = (|| {
             let explorer = self.state_explorer.as_mut()?;
             let module_idx = explorer.module_idx;
@@ -2913,7 +2928,7 @@ impl App {
                 pt.running = Some((rid, addr));
                 return None;
             }
-            pt.done.push((addr, success));
+            pt.done.push((addr, outcome));
             let kind = pt.kind;
             if pt.queue.is_empty() {
                 Some(NextAction::Finished { kind })
@@ -3643,6 +3658,60 @@ mod tests {
         assert_eq!(
             confirm.targets[0].plan_targets,
             vec!["module.net".to_string(), "null_resource.a".to_string()]
+        );
+    }
+
+    // ── Explorer operations ──────────────────────────────────────────────────
+
+    /// An app with the explorer open on `addrs`, whose binary is `sh`: `taint`
+    /// runs the script `taint` in the module's directory.
+    #[cfg(unix)]
+    fn taint_app(dir: &Path, taint: &str, addrs: &[&str]) -> App {
+        std::fs::write(dir.join("taint"), taint).unwrap();
+        let mut app = echo_app_at(dir.to_path_buf());
+        app.engine = TaskEngine::new("sh".to_string(), 1);
+        app.state_explorer = Some(explorer_with(addrs));
+        app.state_explorer.as_mut().unwrap().multi_select = (0..addrs.len()).collect();
+        app.request_op_confirm(ExplorerOpKind::Taint);
+        app.start_op();
+        app
+    }
+
+    /// Run the event loop's part until the operation is over.
+    async fn op_entries(app: &mut App) -> Vec<(String, OpOutcome)> {
+        let done = async {
+            loop {
+                app.drain_events();
+                let explorer = app.state_explorer.as_mut().unwrap();
+                if let Some(result) = explorer.op_result.take() {
+                    return result.entries;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("the operation did not end within 10s")
+    }
+
+    /// Each address runs as a task of its own and the board shows one earlier
+    /// failure at most, so the explorer has to keep the reason of each.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_op_keeps_the_reason_of_every_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let taint = "case $1 in r.a) echo '│ Error: no a' >&2; exit 1;; r.b) exit 1;; esac";
+        let mut app = taint_app(tmp.path(), taint, &["r.a", "r.b", "r.c"]);
+        assert_eq!(
+            op_entries(&mut app).await,
+            vec![
+                (
+                    "r.a".to_string(),
+                    OpOutcome::Failed(Some("Error: no a".to_string()))
+                ),
+                ("r.b".to_string(), OpOutcome::Failed(None)),
+                ("r.c".to_string(), OpOutcome::Done),
+            ]
         );
     }
 

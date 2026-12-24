@@ -34,8 +34,8 @@ use std::io;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::app::{
-    App, ConfirmKind, ExplorerOpKind, Modal, OpResult, PendingConfirm, PendingOp, Request,
-    RequestEnd, RequestState, Screen, SIGNAL_GRACE,
+    App, ConfirmKind, ExplorerOpKind, Modal, OpOutcome, OpResult, PendingConfirm, PendingOp,
+    Request, RequestEnd, RequestState, Screen, SIGNAL_GRACE,
 };
 use crate::control::{Control, ControlStatus};
 use crate::lock::LockInfo;
@@ -1134,22 +1134,31 @@ impl ConfirmDialog {
     /// Most `details` rows shown, however much room there is.
     const MAX_DETAILS: usize = 5;
 
+    /// Rows inside the largest popup: the area less its margin and border.
+    fn max_rows(area: ratatui::layout::Rect) -> usize {
+        area.height.saturating_sub(4) as usize
+    }
+
+    /// Rows left for the two lists, with this many warnings.
+    fn room(area: ratatui::layout::Rect, warnings: usize) -> usize {
+        let max_rows = Self::max_rows(area);
+        let spacers = match (max_rows >= 12, warnings) {
+            (false, _) => 0,
+            (true, 0) => 2,
+            (true, _) => 3,
+        };
+        // 2 = header + footer.
+        max_rows.saturating_sub(2 + warnings + spacers)
+    }
+
     fn render(self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         use ratatui::{
             text::Line,
             widgets::{Clear, Paragraph},
         };
 
-        // Rows inside the largest popup: the area less its margin and border.
-        let max_rows = area.height.saturating_sub(4) as usize;
-        let spacer = (max_rows >= 12).then(|| Line::from(""));
-        let spacers = match (&spacer, self.warnings.is_empty()) {
-            (None, _) => 0,
-            (Some(_), true) => 2,
-            (Some(_), false) => 3,
-        };
-        // 2 = header + footer.
-        let room = max_rows.saturating_sub(2 + self.warnings.len() + spacers);
+        let spacer = (Self::max_rows(area) >= 12).then(|| Line::from(""));
+        let room = Self::room(area, self.warnings.len());
         let details_room = self.details.len().min(Self::MAX_DETAILS).min(room / 2);
 
         let mut header = self.header.style(theme::title());
@@ -1166,15 +1175,16 @@ impl ConfirmDialog {
         lines.push(self.footer);
 
         // Fit the longest row, plus the borders and a column of breathing room.
+        let title = Line::from(self.title);
         let width = lines.iter().map(Line::width).max().unwrap_or(0) + 3;
         let popup = layout::popup_rect(
-            width.min(area.width as usize) as u16,
+            width.max(title.width() + 2).min(area.width as usize) as u16,
             lines.len() as u16 + 2,
             area,
         );
         f.render_widget(Clear, popup);
         f.render_widget(
-            Paragraph::new(lines).block(widgets::panel(self.border).title(self.title)),
+            Paragraph::new(lines).block(widgets::panel(self.border).title(title)),
             popup,
         );
     }
@@ -2456,8 +2466,8 @@ fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &
     let content_w = (4 + addr_width).max(20);
 
     let mut lines: Vec<Line> = vec![Line::from(""), Line::from("")];
-    for (addr, success) in &pt.done {
-        let (icon, color) = if *success {
+    for (addr, outcome) in &pt.done {
+        let (icon, color) = if *outcome == OpOutcome::Done {
             ("✓", Color::Green)
         } else {
             ("✗", Color::Red)
@@ -2500,62 +2510,124 @@ fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &
 }
 
 fn render_op_result(f: &mut ratatui::Frame, area: ratatui::layout::Rect, result: &OpResult) {
+    use ratatui::text::Line;
+
+    let count = |failed: bool| {
+        let entries = result.entries.iter();
+        entries
+            .filter(|(_, o)| matches!(o, OpOutcome::Failed(_)) == failed)
+            .count()
+    };
+    let failed = count(true);
+    let header = if result.entries.len() == 1 {
+        String::new()
+    } else if failed == 0 {
+        format!("{} done", count(false))
+    } else {
+        format!("{failed} failed, {} done", count(false))
+    };
+
+    // What failed goes first: the box may not have room for everything.
+    let mut entries: Vec<_> = result.entries.iter().collect();
+    entries.sort_by_key(|(_, outcome)| *outcome == OpOutcome::Done);
+    let rows = entries
+        .into_iter()
+        .map(|(addr, outcome)| op_row(addr, outcome, area))
+        .collect();
+
+    ConfirmDialog {
+        title: result.kind.result_title(failed == 0).to_string(),
+        border: if failed == 0 {
+            theme::overlay_border_success()
+        } else {
+            theme::overlay_border_danger()
+        },
+        header: header.into(),
+        items: cap_op_rows(rows, area),
+        warnings: Vec::new(),
+        details: Vec::new(),
+        footer: Line::styled("  [any key] Dismiss", theme::dim()),
+    }
+    .render(f, area);
+}
+
+/// How an operation went for one address, with the reason if it failed.
+fn op_row(
+    addr: &str,
+    outcome: &OpOutcome,
+    area: ratatui::layout::Rect,
+) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Clear, Paragraph},
     };
 
-    let all_ok = result.entries.iter().all(|(_, ok)| *ok);
-    let border_style = if all_ok {
-        theme::overlay_border_success()
-    } else {
-        theme::overlay_border_danger()
+    let (icon, color, reason) = match outcome {
+        OpOutcome::Done => ("✓", Color::Green, None),
+        OpOutcome::Failed(reason) => ("✗", Color::Red, reason.as_deref()),
     };
+    let icon_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("{icon} "), icon_style),
+        Span::raw(addr.to_string()),
+    ])];
+    // The popup's margin and borders, the indent, and a column to spare.
+    let width = area.width.saturating_sub(4 + 4 + 1) as usize;
+    let reason = reason.map(|r| wrap_cells(r, width)).unwrap_or_default();
+    // Enough for what a backend answers, and one error can't fill the box.
+    let reason = reason.into_iter().take(3);
+    lines.extend(reason.map(|row| Line::styled(format!("    {row}"), Style::default().fg(color))));
+    lines
+}
 
-    // Dynamic width: fit the longest address; 20 = "  [any key] Dismiss".
-    let addr_width = result
-        .entries
-        .iter()
-        .map(|(a, _)| a.len())
-        .max()
-        .unwrap_or(0);
-    let content_w = (4 + addr_width).max(20);
-
-    let mut lines: Vec<Line> = vec![Line::from("")];
-    for (addr, success) in &result.entries {
-        let (icon, color) = if *success {
-            ("✓", Color::Green)
-        } else {
-            ("✗", Color::Red)
-        };
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                format!("{} ", icon),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(addr.clone()),
-        ]));
+/// As many of `rows` as a `ConfirmDialog` with no warnings has room for, and
+/// how many are missing: `cap_lines` for addresses that take several lines.
+fn cap_op_rows(
+    rows: Vec<Vec<ratatui::text::Line<'static>>>,
+    area: ratatui::layout::Rect,
+) -> Vec<ratatui::text::Line<'static>> {
+    let room = ConfirmDialog::room(area, 0);
+    if rows.iter().map(Vec::len).sum::<usize>() <= room {
+        return rows.concat();
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [any key] Dismiss",
-        theme::dim(),
-    )));
+    let total = rows.len();
+    let mut lines = Vec::new();
+    let mut shown = 0;
+    for mut row in rows {
+        // The last line is for the count.
+        let left = room.saturating_sub(1 + lines.len());
+        if shown == 0 {
+            row.truncate(left);
+        } else if row.len() > left {
+            break;
+        }
+        lines.extend(row);
+        shown += 1;
+    }
+    lines.push(ratatui::text::Line::styled(
+        format!("    … and {} more", total - shown),
+        theme::multi_select_marker(),
+    ));
+    lines
+}
 
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
-
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(widgets::panel(border_style).title(result.kind.result_title(all_ok)))
-            .alignment(Alignment::Left),
-        popup,
-    );
+/// Break `text` into rows of at most `width` cells.
+fn wrap_cells(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let cells = output::cell_width(ch, used);
+        if used + cells > width && used > 0 {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(ch);
+        used += cells;
+    }
+    rows.push(row);
+    rows
 }
 
 /// Render an address line with the filter match portion highlighted in bold yellow.
@@ -4829,6 +4901,45 @@ mod tests {
         assert!(s.contains("DESTROY (targeted) 2 resources:"), "{s}");
         assert!(
             s.contains("• module.net (whole module, 2 resources)"),
+            "{s}"
+        );
+    }
+
+    /// The box after an operation names what failed and why, however little
+    /// room there is and however much went well.
+    #[test]
+    fn op_result_says_why_an_address_failed() {
+        let mut app = demo_explorer_app();
+        let explorer = app.state_explorer.as_mut().unwrap();
+        let mut entries: Vec<_> = (0..50)
+            .map(|i| (format!("a.b[{i}]"), OpOutcome::Done))
+            .collect();
+        let reason = format!("Error: No such {}instance", "very long ".repeat(9));
+        entries[30].1 = OpOutcome::Failed(Some(reason));
+        entries[31].1 = OpOutcome::Failed(None);
+        explorer.op_result = Some(OpResult {
+            kind: ExplorerOpKind::Taint,
+            entries,
+        });
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in [
+                "Some Failed",
+                "2 failed, 48 done",
+                "✗ a.b[30]",
+                "Error: No such",
+                "more",
+                "[any key] Dismiss",
+            ] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+        // 80×24: 16 rows, of which 3 for the first address, 1 for the second
+        // and the last for the count.
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("instance") && s.contains("✗ a.b[31]"), "{s}");
+        assert!(
+            s.contains("✓ a.b[10]") && s.contains("… and 37 more"),
             "{s}"
         );
     }
