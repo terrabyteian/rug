@@ -307,6 +307,10 @@ pub enum StateContent {
 /// state pull` to fetch the state, even when a local state file is lying
 /// around: that is what a migration leaves behind, and the explorer's taint,
 /// `state rm` and targeted commands would act on the remote one.
+///
+/// A local file that doesn't list its resources goes the same way. OpenTofu
+/// encrypts state, which only the binary can undo, and for a format rug doesn't
+/// know the binary either converts it or says what is wrong.
 pub fn read_state(module_path: &Path, binary: &str) -> StateContent {
     let tf_workspace = std::env::var("TF_WORKSPACE").ok();
     let data_dir = data_dir(module_path);
@@ -321,10 +325,15 @@ fn read_state_in(
     binary: &str,
 ) -> StateContent {
     if let Some(path) = resolve_state_path_in(module_path, data_dir, tf_workspace) {
-        return parse_state_content(&path);
+        return match std::fs::read_to_string(path) {
+            Ok(content) => {
+                parse_state_from_str(&content).unwrap_or_else(|| pull_state(module_path, binary))
+            }
+            Err(e) => StateContent::Error(format!("failed to read state file: {e}")),
+        };
     }
     if initialized_backend_in(data_dir).is_some_and(|b| b.is_remote()) {
-        return pull_remote_state(module_path, binary);
+        return pull_state(module_path, binary);
     }
     if data_dir.exists() {
         return StateContent::NoState;
@@ -371,14 +380,14 @@ fn active_workspace(data_dir: &Path, tf_workspace: Option<&str>) -> Option<Strin
     (!name.is_empty() && name != "default").then(|| name.to_string())
 }
 
-/// Fetch state from a remote backend by running `<binary> state pull`.
+/// Get the module's state, decrypted, by running `<binary> state pull`.
 ///
 /// Like a task's child, this one must not reach the terminal the TUI is
 /// drawing on: stdin is null and the binary is told not to prompt, so a
 /// backend that wants input fails with its error instead of waiting on
 /// keystrokes meant for rug. Unlike a task it is short, read-only and takes
 /// no state lock, so it stays in rug's process group and gets no cancel path.
-fn pull_remote_state(module_path: &Path, binary: &str) -> StateContent {
+fn pull_state(module_path: &Path, binary: &str) -> StateContent {
     let mut cmd = std::process::Command::new(binary);
     cmd.args(["state", "pull"])
         .current_dir(module_path)
@@ -393,7 +402,9 @@ fn pull_remote_state(module_path: &Path, binary: &str) -> StateContent {
     match output {
         Ok(out) if out.status.success() => {
             let json = String::from_utf8_lossy(&out.stdout);
-            parse_state_from_str(&json)
+            parse_state_from_str(&json).unwrap_or_else(|| {
+                StateContent::Error("`state pull` printed no list of resources".to_string())
+            })
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -438,14 +449,6 @@ fn resolve_state_path_in(
     path.exists().then_some(path)
 }
 
-/// Parse a state file and return one `StateResource` per instance.
-fn parse_state_content(path: &Path) -> StateContent {
-    match std::fs::read_to_string(path) {
-        Ok(content) => parse_state_from_str(&content),
-        Err(e) => StateContent::Error(format!("failed to read state file: {e}")),
-    }
-}
-
 /// Parse terraform state JSON (from a file or `state pull` stdout).
 ///
 /// count/for_each resources with N instances produce N addresses, matching
@@ -453,27 +456,29 @@ fn parse_state_content(path: &Path) -> StateContent {
 ///
 /// Empty content is an empty state, as it is to terraform: `state pull` prints
 /// nothing for a workspace that was never applied.
-fn parse_state_from_str(content: &str) -> StateContent {
+///
+/// `None` for a state without a list of resources. That is not one without
+/// resources: terraform writes the list even when it is empty.
+fn parse_state_from_str(content: &str) -> Option<StateContent> {
     if content.trim().is_empty() {
-        return StateContent::NoState;
+        return Some(StateContent::NoState);
     }
     let state = match serde_json::from_str::<TfState>(content) {
         Ok(s) => s,
-        Err(e) => return StateContent::Error(format!("failed to parse state: {e}")),
+        Err(e) => return Some(StateContent::Error(format!("failed to parse state: {e}"))),
     };
 
     let resources: Vec<StateResource> = state
-        .resources
-        .unwrap_or_default()
+        .resources?
         .into_iter()
         .flat_map(expand_resource)
         .collect();
 
-    if resources.is_empty() {
+    Some(if resources.is_empty() {
         StateContent::NoState
     } else {
         StateContent::Resources(resources)
-    }
+    })
 }
 
 /// Expand a resource block into one `StateResource` per instance.
@@ -612,7 +617,7 @@ mod tests {
 
     #[test]
     fn corrupt_json_is_error_not_no_state() {
-        let content = parse_state_from_str("{ not valid json");
+        let content = parse_state_from_str("{ not valid json").unwrap();
         match content {
             StateContent::Error(_) => {}
             other => panic!("expected Error, got {other:?}"),
@@ -621,7 +626,7 @@ mod tests {
 
     #[test]
     fn empty_resources_is_no_state() {
-        let content = parse_state_from_str(r#"{"resources": []}"#);
+        let content = parse_state_from_str(r#"{"resources": []}"#).unwrap();
         assert!(matches!(content, StateContent::NoState));
     }
 
@@ -760,7 +765,7 @@ mod tests {
                 }
             ]
         }"#;
-        let addrs = addresses(parse_state_from_str(json_str));
+        let addrs = addresses(parse_state_from_str(json_str).unwrap());
         assert_eq!(addrs, vec!["aws_vpc.main"]);
     }
 
@@ -880,6 +885,30 @@ mod tests {
             read_state_in(m.path(), &m.path().join(".terraform"), None, "true"),
             StateContent::NoState
         ));
+    }
+
+    /// A state file that lists no resources, such as one OpenTofu encrypted, is
+    /// not an empty state. The binary reads it instead, or says why it can't.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_rug_cannot_read_is_left_to_the_binary() {
+        let list = r#"{"resources":[{"mode":"managed","type":"t","name":"n","instances":[{}]}]}"#;
+        // The binary is `sh`, so `state pull` runs the script `state`.
+        let read = |script: &str| {
+            let m = module_with(&[
+                (
+                    "terraform.tfstate",
+                    r#"{"serial":1,"encrypted_data":"eA=="}"#,
+                ),
+                ("state", script),
+            ]);
+            read_state_in(m.path(), &m.path().join(".terraform"), None, "sh")
+        };
+        let decrypts = format!("[ $1 = pull ] && echo '{list}'");
+        assert_eq!(addresses(read(&decrypts)), vec!["t.n"]);
+        let fails = read("echo 'no passphrase' >&2; exit 1");
+        assert!(matches!(fails, StateContent::Error(e) if e == "no passphrase"));
+        assert!(matches!(read("echo '{}'"), StateContent::Error(_)));
     }
 
     // ── Sensitive masking ───────────────────────────────────────────────────
