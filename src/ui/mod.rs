@@ -1370,12 +1370,11 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
                 },
                 ConfirmKind::ForceUnlock => {
                     let note = target.lock.as_ref().map(|lock| {
-                        let who = Some(lock.who.as_str()).filter(|w| !w.is_empty());
-                        format!(
-                            "  by {}  lock {}",
-                            who.unwrap_or("?"),
-                            short_lock_id(&lock.id)
-                        )
+                        let holder = match lock.who.as_str() {
+                            "" => "holder unknown".to_string(),
+                            who => format!("by {who}"),
+                        };
+                        format!("  {holder}  lock {}", short_lock_id(&lock.id))
                     });
                     (note.unwrap_or_default(), Color::Yellow)
                 }
@@ -4677,6 +4676,8 @@ mod tests {
         let mut app = demo_app(1);
         app.modal = Some(Modal::Confirm(force_unlock_confirm("1234567é-lock", "me")));
         assert!(render_to_string(&mut app, 80, 24).contains("by me  lock 1234567é…"));
+        app.modal = Some(Modal::Confirm(force_unlock_confirm("1", "")));
+        assert!(render_to_string(&mut app, 80, 24).contains("holder unknown  lock 1"));
     }
 
     /// A list that a refresh left empty says why, if the modules are there but

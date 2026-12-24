@@ -122,6 +122,9 @@ fn whole_file_lock() -> libc::flock {
 /// block to stdout/stderr containing the ID, Who, Operation and Created fields.
 /// Scans from the end so it picks up the most recent lock error if there are
 /// multiple in the same output buffer.
+///
+/// `who`, `operation` and `created` are empty if the block is not about the
+/// holder (`http_holder`).
 pub fn parse_lock_from_output(lines: &[String]) -> Option<LockInfo> {
     // Scan from the end to find the last "Lock Info:" marker.
     let lock_pos = lines
@@ -149,12 +152,51 @@ pub fn parse_lock_from_output(lines: &[String]) -> Option<LockInfo> {
         }
     }
 
-    Some(LockInfo {
+    let block = LockInfo {
         id: id?,
         who,
         operation,
         created,
+    };
+    Some(match http_holder(&lines[..lock_pos], &block.id) {
+        HttpHolder::InBlock => block,
+        HttpHolder::Unknown(id) => LockInfo {
+            id: id.unwrap_or(block.id),
+            who: String::new(),
+            operation: String::new(),
+            created: String::new(),
+        },
     })
+}
+
+/// Whether a `Lock Info:` block is about the lock's holder.
+enum HttpHolder {
+    InBlock,
+    /// It is about the command that was refused: naming that as the holder
+    /// would make a lock in use look like one the user left behind. With the
+    /// holder's lock ID, if the message has it.
+    Unknown(Option<String>),
+}
+
+/// What the message above a `Lock Info:` block says about it. With the `http`
+/// backend, terraform 1.5 puts only the ID of the real lock in the message.
+/// If the server didn't send the lock, as it doesn't have to, terraform 1.5 and
+/// OpenTofu say so there and print a lock of their own.
+fn http_holder(above: &[String], block_id: &str) -> HttpHolder {
+    let above: Vec<String> = above.iter().map(|l| strip_border(l)).collect();
+    let start = above.iter().rposition(|l| l.starts_with("Error message:"));
+    // Joined, because terraform wraps it.
+    let message = above[start.unwrap_or(above.len())..].join(" ");
+    if !message.contains("HTTP remote state already locked") {
+        return HttpHolder::InBlock;
+    }
+    match message
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ID="))
+    {
+        Some(id) if id == block_id => HttpHolder::InBlock,
+        id => HttpHolder::Unknown(id.map(str::to_string)),
+    }
 }
 
 /// Strip ANSI escape codes and the box-drawing border (`│`, `╷`, `╵`) that
@@ -324,5 +366,37 @@ pub(crate) mod tests {
         let info = parse_lock_from_output(&out).unwrap();
         assert_eq!(info.id, "second-id");
         assert_eq!(info.who, "second@host");
+    }
+
+    /// What terraform 1.5.7, 1.17.3 and tofu 1.13.11 print for a lock that an
+    /// apply holds, and for one the server says nothing about.
+    #[test]
+    fn a_refused_plan_is_not_taken_for_the_holder_of_an_http_lock() {
+        let parse = |message: &[&str]| {
+            let mut out = vec!["│ Error: Error acquiring the state lock", "│"];
+            out.extend(message);
+            out.extend([
+                "│ Lock Info:",
+                "│   ID:        block-id",
+                "│   Operation: OperationTypePlan",
+                "│   Who:       me@host",
+                "│   Created:   2026-12-24 06:11:05.619548 +0000 UTC",
+                "│   Info:      ",
+            ]);
+            let lock = parse_lock_from_output(&lines(&out)).unwrap();
+            let known = [&lock.who, &lock.operation, &lock.created].map(|s| !s.is_empty());
+            (lock.id, known)
+        };
+        let locked = "│ Error message: HTTP remote state already locked:";
+        let (id, known) = parse(&[locked, "│ ID=block-id"]);
+        assert_eq!((id.as_str(), known), ("block-id", [true; 3]));
+        let (id, known) = parse(&[locked, "│ ID=holder-id"]);
+        assert_eq!((id.as_str(), known), ("holder-id", [false; 3]));
+        let (id, known) =
+            parse(&["│ Error message: HTTP remote state already locked, failed to unmarshal body"]);
+        assert_eq!((id.as_str(), known), ("block-id", [false; 3]));
+        // Another backend's message can have anything in it.
+        let (id, known) = parse(&["│ Error message: operation error S3: PutObject, ID=x"]);
+        assert_eq!((id.as_str(), known), ("block-id", [true; 3]));
     }
 }
