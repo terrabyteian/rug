@@ -280,18 +280,19 @@ pub struct Task {
 }
 
 impl Task {
-    /// Whether this task, having succeeded, is certain to have changed the
-    /// state, which makes every plan from before it stale. An apply or destroy
-    /// that changed no resource may not have, nor a `taint` of something already
-    /// tainted. The only `state` command run beside cached plans is `state rm`,
-    /// which fails if it removes nothing.
+    /// Whether this task, having succeeded, changed the state, which makes every
+    /// plan from before it stale. An apply or destroy that changed no resource
+    /// may not have. Nor may a `taint` of something already tainted, but making
+    /// a plan again costs less than being offered one that is refused. The only
+    /// `state` command run beside cached plans is `state rm`, which fails if it
+    /// removes nothing.
     pub fn changed_state(&self) -> bool {
         match self.command.as_str() {
             "apply" | "destroy" => {
                 let counts = self.resource_counts.as_ref();
                 counts.is_some_and(|c| c.has_summary && !c.all_zero())
             }
-            "state" => true,
+            "state" | "taint" => true,
             _ => false,
         }
     }

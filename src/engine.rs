@@ -653,7 +653,7 @@ mod tests {
             (
                 "taint",
                 "echo 'Resource instance a has been marked as tainted.'",
-                true,
+                false,
             ),
             ("init", "echo ok", true),
         ] {

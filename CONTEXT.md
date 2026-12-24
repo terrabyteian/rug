@@ -121,9 +121,8 @@ there were numbers too.
 **Plan cache** — the per-module-path, in-session store of successful plans
 (`plan_cache::PlanCache`). A plan is registered when its task succeeds and
 `take`n by the next apply, which then runs `apply /dev/fd/N` instead of
-`-auto-approve`. Badged `P:{age}` in the UI. `R` clears it, and a task that is
-certain to have changed the module's state drops the entry
-(`Task::changed_state`).
+`-auto-approve`. Badged `P:{age}` in the UI. `R` clears it, and a task that
+changed the module's state drops the entry (`Task::changed_state`).
 
 **Plan handle** — `plan_cache::PlanHandle`: the nameless fd holding one plan's
 bytes (a Linux `memfd`, elsewhere an unlinked temp file). Clones share one
