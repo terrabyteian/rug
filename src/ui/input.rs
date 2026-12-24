@@ -60,20 +60,25 @@ pub fn spawn(tick: Duration) -> InputReader {
     std::thread::spawn(move || {
         let tty = tty::Input::open();
         while !thread_stop.load(Ordering::Relaxed) {
-            match tty.wait_readable(tick) {
-                Readiness::Idle => continue,
+            let wait = match tty.wait_readable(tick) {
+                // Collect a resize now. crossterm learns of one by a signal,
+                // and if that is still pending when a key arrives it reports
+                // the resize and leaves the key unread until the next one.
+                // (A key within a `tick` of the resize can still run into that.)
+                Readiness::Idle => Duration::ZERO,
                 Readiness::Closed => {
                     let _ = tx.send(Input::Closed);
                     return;
                 }
-                Readiness::Ready => {}
-            }
-            // The tty has bytes, so this returns at once — nearly always.
-            // crossterm's poller is edge-triggered and can report nothing
-            // for bytes it has already been told about; waiting a `tick` in
-            // here (rather than zero) keeps that case from turning into a
-            // busy loop against the level-triggered check above.
-            match read_available(tick, &tx) {
+                // The tty has bytes, so reading returns at once — nearly
+                // always. crossterm's poller is edge-triggered and can report
+                // nothing for bytes it has already been told about; waiting a
+                // `tick` in there (rather than zero) keeps that case from
+                // turning into a busy loop against the level-triggered check
+                // above.
+                Readiness::Ready => tick,
+            };
+            match read_available(wait, &tx) {
                 Ok(true) => {}
                 // The event loop is gone, or the terminal failed under
                 // crossterm; the send is moot in the first case.
@@ -89,10 +94,9 @@ pub fn spawn(tick: Duration) -> InputReader {
     InputReader { events, stop }
 }
 
-/// Forward every event crossterm has ready within `tick`. `Ok(false)` once
+/// Forward every event crossterm has ready within `wait`. `Ok(false)` once
 /// the receiver is gone.
-fn read_available(tick: Duration, tx: &mpsc::Sender<Input>) -> std::io::Result<bool> {
-    let mut wait = tick;
+fn read_available(mut wait: Duration, tx: &mpsc::Sender<Input>) -> std::io::Result<bool> {
     while event::poll(wait)? {
         if tx.send(Input::Event(event::read()?)).is_err() {
             return Ok(false);
