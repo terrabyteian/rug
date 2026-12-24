@@ -109,9 +109,18 @@ terraform shuts down gracefully and releases its state lock.
 ### Apply the exact plan you reviewed
 
 A successful plan is saved per module and badged `P:{age}`. Apply consumes that
-saved plan instead of re-planning, and the confirm dialog shows which plan
-it will use and how old it is. If a new plan lands while the dialog is open,
-rug shows it and asks again. No drift between what you reviewed and what ships.
+saved plan instead of re-planning, and the confirm dialog shows what each plan
+changes (`+1 ~0 -2`, destroys in red), how old it is, and the total for several
+modules. If a new plan lands while the dialog is open, rug shows it and asks
+again. No drift between what you reviewed and what ships.
+
+The dialog also warns, and marks the module `⚠`, when files have changed since
+the plan started: your edit is not in that plan, or may not be if you made it
+while the plan ran. You can still apply it. rug compares the contents of what
+terraform reads by itself: the configuration of the module and of the local
+modules it calls, `terraform.tfvars`, `*.auto.tfvars` and
+`.terraform.lock.hcl`. It does not notice changes to a file passed with
+`-var-file` or read by a function such as `file()`.
 
 Saved plans never touch disk — plan output can contain secrets. rug holds each
 plan in memory (Linux) or in an unlinked anonymous file (macOS) and hands it to
@@ -352,7 +361,8 @@ Each makes a request with an id such as `r3`, and rug's header shows
 `1 request · o to review`. Nothing pops up over your work.
 
 1. On Select or Run, `o` opens the oldest request in the usual confirm dialog.
-   For an apply it shows each plan's id and what the plan would change.
+   For an apply it shows each plan's id and what the plan would change, and
+   warns if files have changed since.
 2. `y` runs it, `n` declines it, and any other key closes the dialog and leaves
    the request open.
 

@@ -8,6 +8,7 @@ mod engine;
 mod lock;
 mod module;
 mod plan_cache;
+mod plan_inputs;
 mod runner;
 mod signals;
 mod skill;

@@ -39,6 +39,7 @@ use crate::app::{
 };
 use crate::control::{Control, ControlStatus};
 use crate::signals::{Signal, Signals};
+use crate::task::ResourceCounts;
 
 /// How long one event-loop pass waits for input before draining task events
 /// and signals again.
@@ -1099,7 +1100,7 @@ fn render_help(
 struct ConfirmDialog {
     title: String,
     border: ratatui::style::Style,
-    header: String,
+    header: ratatui::text::Line<'static>,
     /// What the command acts on, one row each. Shortened to fit.
     items: Vec<ratatui::text::Line<'static>>,
     warnings: Vec<ratatui::text::Line<'static>>,
@@ -1114,7 +1115,6 @@ impl ConfirmDialog {
 
     fn render(self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         use ratatui::{
-            style::{Modifier, Style},
             text::Line,
             widgets::{Clear, Paragraph},
         };
@@ -1131,8 +1131,9 @@ impl ConfirmDialog {
         let room = max_rows.saturating_sub(2 + self.warnings.len() + spacers);
         let details_room = self.details.len().min(Self::MAX_DETAILS).min(room / 2);
 
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let mut lines = vec![Line::styled(format!("  {}", self.header), bold)];
+        let mut header = self.header.style(theme::title());
+        header.spans.insert(0, "  ".into());
+        let mut lines = vec![header];
         lines.extend(spacer.clone());
         lines.extend(cap_lines(self.items, room - details_room, "    "));
         if !self.warnings.is_empty() {
@@ -1206,6 +1207,63 @@ fn short_lock_id(id: &str) -> String {
     }
 }
 
+/// What a plan changes, in the words of `format_counts`. The one number that
+/// can't be taken back stands out.
+fn change_spans(counts: Option<&ResourceCounts>) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::text::Span;
+
+    let text = crate::format_counts(counts);
+    if text.is_empty() {
+        return vec![Span::styled("changes unknown", theme::title())];
+    }
+    let destroy = counts.map(|c| c.destroy).filter(|&n| n > 0);
+    let destroy = destroy.map(|n| format!("-{n}")).unwrap_or_default();
+    match text.split_once(&destroy) {
+        Some((before, after)) if !destroy.is_empty() => vec![
+            Span::styled(before.to_string(), theme::title()),
+            Span::styled(destroy.clone(), theme::title().fg(theme::COUNT_DESTROY)),
+            Span::styled(after.to_string(), theme::title()),
+        ],
+        _ => vec![Span::styled(text, theme::title())],
+    }
+}
+
+/// `Run APPLY on 3 modules: +2 ~0 -1`, the counts being what their plans add
+/// up to. The list below can be cut short, and this can't.
+fn confirm_header(confirm: &PendingConfirm, width: usize) -> ratatui::text::Line<'static> {
+    use ratatui::text::Line;
+
+    let label = confirm.kind.label();
+    let n = confirm.targets.len();
+    let noun = if n == 1 { "module" } else { "modules" };
+    let header = format!("Run {label} on {n} {noun}:");
+    let changes = || {
+        confirm
+            .targets
+            .iter()
+            .filter_map(|t| t.plan_changes.as_ref())
+    };
+    let total = ResourceCounts::total(changes()).filter(|_| n > 1);
+    let Some(total) = total else {
+        return header.into();
+    };
+
+    let mut counts = vec![" ".into()];
+    counts.extend(change_spans(Some(&total)));
+    let unknown = n - changes().count();
+    if unknown > 0 {
+        counts.push(format!(", {unknown} unknown").into());
+    }
+    let mut line = Line::from(header);
+    line.spans.extend(counts.clone());
+    if line.width() > width {
+        // The title names the command too.
+        line = Line::from(format!("{n} {noun}:"));
+        line.spans.extend(counts);
+    }
+    line
+}
+
 fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: &PendingConfirm) {
     use ratatui::{
         style::{Color, Modifier, Style},
@@ -1213,30 +1271,30 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     };
 
     let label = confirm.kind.label();
-    let n = confirm.targets.len();
-    let noun = if n == 1 { "module" } else { "modules" };
     let warn = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
-    // An agent's plan may have run while nobody watched, so what it would
-    // change is part of what is approved. The name gives way to it.
-    let changes: Vec<String> = confirm
+    // The plan may have run a while ago, or for an agent while nobody watched,
+    // so what it would change is part of what is approved. The name gives way
+    // to it, down to what it takes to tell modules apart.
+    let changes: Vec<Line> = confirm
         .targets
         .iter()
-        .map(|t| match (confirm.request, t.plan_task) {
-            (Some(_), Some(id)) => {
-                let counts = crate::format_counts(t.plan_changes.as_ref());
-                let counts = if counts.is_empty() {
-                    "changes unknown".to_string()
-                } else {
-                    counts
-                };
-                format!("  plan {id}  {counts}")
-            }
-            _ => String::new(),
+        .map(|t| {
+            let Some(id) = t.plan_task else {
+                return Line::default();
+            };
+            let plan = match confirm.request {
+                Some(_) => format!("  plan {id}  "),
+                None => "  ".to_string(),
+            };
+            let mut line = Line::from(Span::styled(plan, theme::title()));
+            line.spans.extend(change_spans(t.plan_changes.as_ref()));
+            line
         })
         .collect();
-    let changes_width = changes.iter().map(|c| c.chars().count()).max().unwrap_or(0);
+    let changes_width = changes.iter().map(Line::width).max().unwrap_or(0);
     // The widest popup's inside, less the bullet.
-    let name_room = (area.width as usize).saturating_sub(4 + 6 + changes_width);
+    let inside = (area.width as usize).saturating_sub(4);
+    let name_room = inside.saturating_sub(6 + changes_width).max(8);
     let names: Vec<String> = confirm
         .targets
         .iter()
@@ -1252,14 +1310,11 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
             let (note, color) = match &confirm.kind {
                 ConfirmKind::Apply => match &target.plan_age {
                     Some(age) if !target.plan_targets.is_empty() => (
-                        format!(
-                            "  plan from {age} · TARGETED ({})",
-                            target.plan_targets.len()
-                        ),
+                        format!(" · TARGETED ({}) · {age}", target.plan_targets.len()),
                         Color::Yellow,
                     ),
                     Some(age) if confirm.request.is_some() => (format!(" · {age}"), Color::Green),
-                    Some(age) => (format!("  plan from {age}"), Color::Green),
+                    Some(age) => (format!(" · plan {age}"), Color::Green),
                     None => ("  no prior plan".to_string(), Color::Yellow),
                 },
                 ConfirmKind::ForceUnlock => {
@@ -1273,11 +1328,16 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
                 }
                 ConfirmKind::Destroy | ConfirmKind::InitUpgrade => (String::new(), Color::Reset),
             };
-            Line::from(vec![
-                Span::raw(format!("    • {name:<name_width$}")),
-                Span::styled(changes, Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(note, Style::default().fg(color)),
-            ])
+            let bullet = if target.files_changed {
+                Span::styled("    \u{26a0} ", warn)
+            } else {
+                Span::raw("    • ")
+            };
+            let mut line = Line::from(vec![bullet, format!("{name:<name_width$}").into()]);
+            line.spans.extend(changes.spans);
+            line.spans
+                .push(Span::styled(note, Style::default().fg(color)));
+            line
         })
         .collect();
 
@@ -1293,6 +1353,19 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
             "  \u{26a0} Plans changed — review again",
             warn,
         ));
+    }
+    let edited = confirm.targets.iter().filter(|t| t.files_changed).count();
+    if edited > 0 {
+        let mut text = match (confirm.targets.len(), edited) {
+            (1, _) => "  \u{26a0} Files changed since this plan".to_string(),
+            (_, 1) => "  \u{26a0} Files changed since 1 plan".to_string(),
+            _ => format!("  \u{26a0} Files changed since {edited} plans"),
+        };
+        let consequence = " — not part of this apply";
+        if text.chars().count() + consequence.chars().count() <= inside {
+            text.push_str(consequence);
+        }
+        warnings.push(Line::styled(text, warn));
     }
     // Union of `-target=` addresses across all Apply targets whose cached plan
     // is targeted (deduped, order-preserving): the apply will only touch those.
@@ -1331,7 +1404,7 @@ fn render_confirm(f: &mut ratatui::Frame, area: ratatui::layout::Rect, confirm: 
     ConfirmDialog {
         title,
         border: theme::overlay_border_danger(),
-        header: format!("Run {label} on {n} {noun}:"),
+        header: confirm_header(confirm, inside.saturating_sub(2)),
         items,
         warnings,
         details: targeted
@@ -1367,7 +1440,7 @@ fn render_request_ended(f: &mut ratatui::Frame, area: ratatui::layout::Rect, req
     ConfirmDialog {
         title: format!(" {} · r{} from rug ctl ", request.kind.label(), request.id),
         border: theme::overlay_border_warn(),
-        header: "Request ended. Nothing was run.".to_string(),
+        header: "Request ended. Nothing was run.".into(),
         items: modules
             .into_iter()
             .map(|name| Line::from(format!("    • {}", widgets::path_tail(name, name_room))))
@@ -1419,7 +1492,7 @@ fn render_cancel_task_confirm(
         ConfirmDialog {
             title: format!(" Kill {n} Task(s) "),
             border: theme::overlay_border_danger(),
-            header: format!("Still shutting down {n} {noun}:"),
+            header: format!("Still shutting down {n} {noun}:").into(),
             items,
             warnings: vec![
                 Line::styled("  \u{26a0} Kills now, without cleanup.", warn),
@@ -1432,7 +1505,7 @@ fn render_cancel_task_confirm(
         ConfirmDialog {
             title: format!(" Cancel {n} Task(s) "),
             border: theme::overlay_border_warn(),
-            header: format!("Cancel {n} {noun}:"),
+            header: format!("Cancel {n} {noun}:").into(),
             items,
             warnings: Vec::new(),
             details: Vec::new(),
@@ -1539,7 +1612,7 @@ fn render_reset_confirm(
     ConfirmDialog {
         title: " Reset Session ".to_string(),
         border: theme::overlay_border_warn(),
-        header: "Reset session?".to_string(),
+        header: "Reset session?".into(),
         items,
         warnings: vec![Line::styled("  Running tasks continue.", theme::dim())],
         details: Vec::new(),
@@ -1644,7 +1717,7 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
     ConfirmDialog {
         title,
         border: theme::overlay_border_warn(),
-        header: header.to_string(),
+        header: header.into(),
         items,
         warnings: Vec::new(),
         details: Vec::new(),
@@ -2222,7 +2295,7 @@ fn render_op_confirm(
     ConfirmDialog {
         title: kind.confirm_title().to_string(),
         border: theme::overlay_border_danger(),
-        header: format!("{} {n} {}:", kind.confirm_verb(), plural(n)),
+        header: format!("{} {n} {}:", kind.confirm_verb(), plural(n)).into(),
         items,
         warnings: warning.map(|w| Line::styled(w, warn)).into_iter().collect(),
         details: Vec::new(),
@@ -2390,7 +2463,7 @@ mod tests {
     use crate::config::Config;
     use crate::module::{Module, ModuleKind};
     use crate::task::Origin;
-    use crate::task::{ResourceCounts, Task, TaskStatus};
+    use crate::task::{Task, TaskStatus};
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -4273,6 +4346,7 @@ mod tests {
                 plan_task: None,
                 plan_targets: Vec::new(),
                 plan_changes: None,
+                files_changed: false,
                 lock_id: Some(id.to_string()),
                 lock_who: Some(who.to_string()),
             }],
@@ -4291,6 +4365,94 @@ mod tests {
         let mut app = demo_app(1);
         app.modal = Some(Modal::Confirm(force_unlock_confirm("1234567é-lock", "me")));
         assert!(render_to_string(&mut app, 80, 24).contains("lock 1234567é…  by me"));
+    }
+
+    /// Put up the apply dialog for modules whose plans change this.
+    fn apply_dialog(app: &mut App, changes: &[Option<ResourceCounts>]) {
+        for (i, changes) in changes.iter().enumerate() {
+            app.engine.plan_cache.register(
+                app.modules[i].path.clone(),
+                crate::plan_cache::PlanHandle::anonymous().unwrap(),
+                i,
+                Vec::new(),
+                Origin::User,
+                changes.clone(),
+            );
+        }
+        let all: Vec<usize> = (0..app.modules.len()).collect();
+        app.request_apply_confirm(&all);
+    }
+
+    fn plan_counts(summary: &str) -> Option<ResourceCounts> {
+        crate::task::parse_counts_from_line(summary)
+    }
+
+    /// The dialog says what each plan changes, and what they come to, at every
+    /// size and under any name. What gets destroyed is red.
+    #[test]
+    fn apply_dialog_shows_what_the_plans_change() {
+        let mut app = demo_app(5);
+        app.modules[0].display_name = format!("{}/leaf", "deep/".repeat(12));
+        let changes = [
+            plan_counts("Plan: 1 to import, 1 to add, 0 to change, 2 to destroy, 3 to forget."),
+            plan_counts("You can apply this plan to save these new output values"),
+            plan_counts("No changes."),
+            None,
+        ];
+        apply_dialog(&mut app, &changes);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("5 modules: +1 ~0 -2, 1 import"), "{w}×{h}\n{s}");
+            assert!(s.contains("/leaf  +1 ~0 -2"), "{w}×{h}\n{s}");
+        }
+        let s = render_to_string(&mut app, 80, 24);
+        for needle in [
+            "Run APPLY on 5 modules: +1 ~0 -2, 1 import, 3 forget, 2 unknown",
+            "/leaf  +1 ~0 -2, 1 import, 3 forget",
+            "outputs only · plan",
+            "no changes · plan",
+            "changes unknown",
+            "no prior plan",
+        ] {
+            assert!(s.contains(needle), "{needle:?} missing\n{s}");
+        }
+        assert!(!s.contains("Files changed"));
+
+        let buf = draw_buffer(&mut app, 80, 24);
+        let red: String = buf.content().iter().fold(String::new(), |mut red, cell| {
+            if cell.fg == crate::ui::theme::COUNT_DESTROY && cell.symbol() != " " {
+                red.push_str(cell.symbol());
+            }
+            red
+        });
+        assert_eq!(red.matches("-2").count(), 2, "{red}");
+    }
+
+    /// The module is marked too, as the warning may be about one of many. A
+    /// single module needs no total: its own row says it.
+    #[test]
+    fn apply_dialog_warns_about_changed_files_at_every_size() {
+        let mut app = demo_app(1);
+        app.modules[0].display_name = "mod0".to_string();
+        apply_dialog(
+            &mut app,
+            &[plan_counts("Plan: 1 to add, 0 to change, 2 to destroy.")],
+        );
+        let Some(Modal::Confirm(confirm)) = &mut app.modal else {
+            panic!("apply confirm not staged");
+        };
+        confirm.targets[0].files_changed = true;
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            for needle in [
+                "Run APPLY on 1 module: ",
+                "\u{26a0} mod0  +1 ~0 -2 · plan",
+                "\u{26a0} Files changed since this plan",
+                "[y] Confirm",
+            ] {
+                assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
     }
 
     /// However many modules or addresses a dialog lists, its warnings and key
@@ -4312,11 +4474,15 @@ mod tests {
             panic!("apply confirm not staged");
         };
         confirm.plans_changed = true;
+        for target in &mut confirm.targets[..12] {
+            target.files_changed = true;
+        }
         for &(w, h) in SIZES {
             let s = render_to_string(&mut app, w, h);
             for needle in [
                 "Run APPLY on 60 modules:",
                 "Plans changed",
+                "Files changed since 12 plans",
                 "Cached plan is TARGETED",
                 "[y] Confirm",
                 "more",
@@ -4324,11 +4490,11 @@ mod tests {
                 assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
             }
         }
-        // 80×24: 20 popup rows less header, footer, 2 warnings, 3 spacers and
-        // 5 rows of addresses leave 8 for modules, the last being the count.
+        // 80×24: 20 popup rows less header, footer, 3 warnings, 3 spacers and
+        // 5 rows of addresses leave 7 for modules, the last being the count.
         let s = render_to_string(&mut app, 80, 24);
-        assert!(s.contains("mod6 ") && !s.contains("mod7 "), "{s}");
-        assert!(s.contains("… and 53 more"), "{s}");
+        assert!(s.contains("mod5 ") && !s.contains("mod6 "), "{s}");
+        assert!(s.contains("… and 54 more"), "{s}");
         assert!(s.contains("null_resource.r3") && s.contains("… and 4 more"));
 
         let mut app = demo_explorer_app();

@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::plan_cache::PlanHandle;
+use crate::plan_inputs::PlanInputs;
 use crate::task::{CancelHandle, TaskEvent, TaskEventSender};
 
 /// How long a force-killed task keeps waiting for its output pipes to close.
@@ -86,9 +87,22 @@ pub fn spawn_task(
     let (sigkill_tx, mut sigkill_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
+        let ready = async {
+            let permit = semaphore.acquire_owned().await;
+            // After the wait for a slot and before the child starts: an edit
+            // while the plan runs may have missed it, so it has to count.
+            if let (Some(plan), "plan") = (&plan_fd, command.as_str()) {
+                let dir = module_path.clone();
+                let read = tokio::task::spawn_blocking(move || PlanInputs::read(&dir));
+                if let Ok(inputs) = read.await {
+                    plan.set_inputs(inputs);
+                }
+            }
+            permit
+        };
         // Acquire semaphore slot; allow both cancel signals to abort the wait.
         let _permit = tokio::select! {
-            result = semaphore.acquire_owned() => match result {
+            result = ready => match result {
                 Ok(p) => p,
                 Err(_) => return,
             },

@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use crate::plan_inputs::{Hashed, PlanInputs};
 use crate::task::{Origin, ResourceCounts};
 
 /// A nameless file holding terraform plan bytes.
@@ -21,13 +22,20 @@ use crate::task::{Origin, ResourceCounts};
 #[derive(Clone)]
 pub struct PlanHandle {
     fd: Arc<OwnedFd>,
+    /// What the plan was made from. Set by the runner as the plan starts.
+    inputs: Arc<OnceLock<PlanInputs>>,
 }
 
 impl PlanHandle {
     pub fn anonymous() -> std::io::Result<Self> {
         Ok(Self {
             fd: Arc::new(anonymous_fd()?),
+            inputs: Arc::default(),
         })
+    }
+
+    pub fn set_inputs(&self, inputs: PlanInputs) {
+        let _ = self.inputs.set(inputs);
     }
 
     pub fn raw_fd(&self) -> RawFd {
@@ -96,6 +104,13 @@ impl PlanEntry {
     /// True if this plan was produced with `-target=` flags (partial plan).
     pub fn is_targeted(&self) -> bool {
         !self.targets.is_empty()
+    }
+
+    /// Whether files the plan was made from have changed since it started.
+    /// Reads them, so not for the draw pass.
+    pub fn files_changed(&self, hashed: &mut Hashed) -> bool {
+        let inputs = self.handle.inputs.get();
+        inputs.is_some_and(|i| i.changed(hashed))
     }
 
     pub fn age_str(&self) -> String {

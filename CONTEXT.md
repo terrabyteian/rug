@@ -118,6 +118,13 @@ descriptor; it closes when the last clone drops. Terminal task rows must not
 hold one.
 _Avoid_: plan file, plan path.
 
+**Plan inputs** — `plan_inputs::PlanInputs`: a hash of the files terraform reads
+by itself for a module (its configuration and that of the local modules it
+calls, automatic tfvars, the lock file), taken by the runner just before the
+plan's child starts and kept with the plan handle. Compared when an apply's
+`Confirm` opens and when it is confirmed, never while drawing. A difference only
+warns: the plan stays cached and still applies.
+
 **Lock** — a terraform state lock as `lock::LockInfo` (`id`, `who`), read from
 the `.lock.info` beside a local-backend state file or parsed from the
 `Lock Info:` block in task output. `U` force-unlocks after confirmation.
@@ -230,7 +237,8 @@ Mutually exclusive by construction. Only a plain `y` confirms one, and not befor
 drawn and input has paused (`ui::ConfirmGuard`). Destructive commands (`ConfirmKind`: apply, destroy,
 init -upgrade, force-unlock) always pass through `Confirm`, which for an apply
 names the cached plan it showed: a different one by the time it is confirmed
-puts the dialog up again, or ends the request it was for. `Quit` is the one
+puts the dialog up again, or ends the request it was for. Plan inputs that
+changed while it was up put it up again once, with the warning. `Quit` is the one
 modal that can sit over fullscreen output and the state explorer, and it has
 two stages (`App::quit_step`): a confirmation, then — once a shutdown has
 begun — the list of tasks rug is waiting on.

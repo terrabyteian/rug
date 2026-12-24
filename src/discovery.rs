@@ -149,7 +149,7 @@ fn is_json_config(name: &str) -> bool {
 }
 
 /// Whether terraform/tofu would load `name` as a configuration file.
-fn is_config_file_name(name: &str) -> bool {
+pub fn is_config_file_name(name: &str) -> bool {
     // terraform skips dotfiles and editor backup/lock files (`~` suffix,
     // `#...#`); mirroring that also keeps a bare `.tf` from matching.
     if name.starts_with('.') || name.ends_with('~') || name.starts_with('#') {
