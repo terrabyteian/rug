@@ -37,7 +37,11 @@ library modules are listed only under `--show-library` /
 `show_library_modules`.
 
 **Discovery** — the `WalkDir` pass from the root that classifies every
-directory, skipping `ignore_dirs` (`discovery::discover`). Re-run by `r` and
+directory, skipping `ignore_dirs` and every *linked worktree* below the root
+(`discovery::discover`). A linked worktree is another branch's copy of the same
+modules, recognised by the `commondir` file in its git directory
+(`discovery::is_linked_worktree`); a submodule has none and is searched.
+`.gitignore` is not read, because it could hide a real module. Re-run by `r` and
 `rug ctl refresh` (`App::refresh_modules`), after which the session, the marks,
 the cursor and an open dialog or state explorer are remapped by path. Refused if
 the module of that dialog or explorer is gone.

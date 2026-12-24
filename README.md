@@ -153,6 +153,11 @@ covers — nothing sneaks in.
   `*.tofu` or `*.tofu.json` files. It is a root module (runnable) when it has a
   lock file, local state, or a `backend` or `cloud` block; otherwise it is a
   library module.
+- **Git worktrees are skipped** — a linked worktree (`git worktree add`) below
+  the start directory holds another branch's copy of the same modules, so rug
+  does not look inside it. `rug list` names the ones it skipped. To work on one,
+  start rug in it or point `--dir` at it. Submodules are searched, and
+  `.gitignore` has no effect.
 - **Library modules** — `--show-library` also lists modules with no
   backend/cloud/state signals.
 - **One config, any depth** — a single `rug.toml` at the repo root applies no
@@ -188,7 +193,7 @@ the exit code tells CI what happened.
 | `apply` | `terraform apply -auto-approve` | prompts for confirmation unless `-y` |
 | `destroy` | `terraform destroy -auto-approve` | prompts for confirmation unless `-y` |
 | `exec <cmd> [-- args...]` | arbitrary subcommand | never prompts for confirmation |
-| `list` | prints the config file in use and discovered modules, then exits | |
+| `list` | prints the config file in use and discovered modules, then exits | names any skipped git worktrees on stderr |
 
 **Common flags** (init/plan/apply/destroy/exec):
 
@@ -449,7 +454,7 @@ binary = "tofu"
 parallelism = 4
 
 # Directories to skip during module discovery. The start directory itself is
-# always searched, whatever its name.
+# always searched, whatever its name. Git worktrees below it are always skipped.
 ignore_dirs = [".terraform", ".git", "node_modules", ".terragrunt-cache"]
 
 # Also list library modules (no backend/cloud/lock signals) in `rug list`,

@@ -156,7 +156,14 @@ async fn main() -> Result<ExitCode> {
     // `show_library_modules = true` from rug.toml.
     config.show_library_modules |= cli.show_library;
 
-    let all_modules = discovery::discover(&root, &config).context("discovering modules")?;
+    let found = discovery::discover(&root, &config).context("discovering modules")?;
+    let all_modules = found.modules;
+    // Said where someone is asking why a module is missing, not on every run.
+    if !found.skipped_worktrees.is_empty()
+        && (matches!(cli.command, Some(Commands::List)) || !all_modules.iter().any(|m| m.is_root()))
+    {
+        warn(&skipped_worktrees_line(&found.skipped_worktrees));
+    }
 
     match cli.command {
         None => {
@@ -251,6 +258,16 @@ fn emit(line: &str) {
 fn warn(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// Why the modules of these linked git worktrees are not listed.
+fn skipped_worktrees_line(names: &[String]) -> String {
+    let s = if names.len() == 1 { "" } else { "s" };
+    format!(
+        "rug: skipped {} linked git worktree{s}: {}",
+        names.len(),
+        names.join(", ")
+    )
 }
 
 /// Whether rug may let ANSI colour through: only to a terminal, and never

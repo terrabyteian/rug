@@ -230,6 +230,10 @@ Leave rug open when you are done. Closing it drops the cached plans.
   `cloud` block, or a `.terraform.lock.hcl`. If it has none of them, run `init` in
   its directory with the project's binary (`rug ctl status --json` names it), then
   refresh again.
+- rug doesn't look inside linked git worktrees below its directory. If you work
+  in one and `rug ctl` finds the main checkout's rug, the modules it lists are
+  that checkout's, not your copies. To plan yours, open a rug at the top of your
+  worktree, which counts as another project, and run `rug ctl` from there.
 - A module that has never been initialised fails to plan ("Initial configuration
   of the requested backend", or a missing provider or module). Run
   `rug ctl init platform/dns --wait`, then plan again.

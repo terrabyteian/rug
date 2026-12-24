@@ -857,7 +857,7 @@ impl App {
     pub fn refresh_modules(&mut self) -> Result<ModuleChanges, RefreshError> {
         let found = discovery::discover(&self.root, &self.config)
             .map_err(|e| RefreshError::Discovery(format!("{e:#}")))?;
-        self.replace_modules(found.into_iter().filter(|m| m.is_root()).collect())
+        self.replace_modules(found.modules.into_iter().filter(|m| m.is_root()).collect())
     }
 
     /// Swap in a new module list, moving every index into the old one by path.
