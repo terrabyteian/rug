@@ -825,10 +825,9 @@ fn show_module(app: &mut App, name: &str, now: Instant) -> Result<ShowInfo, Refu
         return Err(view_busy(why));
     }
     app.show_module(idx);
-    let shown = app.display_task_for(&path).map(|(t, _)| t);
+    let shown = app.display_task_for(&path);
     let task = shown
-        .or_else(|| app.engine.module_task(&path, 0))
-        .map(task_info)
+        .map(|(t, _)| task_info(t))
         .ok_or_else(|| Refusal::new("internal", "the task went away"))?;
     Ok(ShowInfo { task })
 }
@@ -1616,6 +1615,23 @@ mod tests {
 
         app.session.as_mut().unwrap().fullscreen = true;
         assert_eq!(ask(&mut app, show("b")).unwrap_err().code, "view_busy");
+    }
+
+    /// The task `show` answers with is the one on the screen, also for a module
+    /// that is on the board but last ran before the session began.
+    #[test]
+    fn show_says_what_is_on_the_screen() {
+        let mut app = app(&["a", "b"]);
+        let id = push(&mut app, "b", TaskStatus::Success, &["done"]);
+        app.multi_select = vec![0, 1];
+        app.enter_run();
+        assert!(app.display_task_for(&app.modules[1].path).is_none());
+
+        let show = Command::Show { module: "b".into() };
+        let info: ShowInfo = serde_json::from_value(ask(&mut app, show).unwrap()).unwrap();
+        assert_eq!(info.task.id, id);
+        assert_eq!(app.run_display_task_id(), Some(id));
+        assert_eq!(app.run_output_lines(), ["done"]);
     }
 
     /// `--show` with the user busy still starts the plan, and says the
