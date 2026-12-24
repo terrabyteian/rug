@@ -496,7 +496,14 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                 app.cancel_op_confirm();
             }
         } else if has_pending_op {
-            // Absorb all keys while the op is running.
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.leave_op();
+                }
+                KeyCode::Tab => app.follow_op(),
+                KeyCode::Char('C') => app.stop_op(),
+                _ => {}
+            }
         } else if in_detail {
             match key.code {
                 KeyCode::Esc => {
@@ -896,7 +903,9 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
             if let Some(op_kind) = explorer.op_confirm {
                 render_op_confirm(f, area, op_kind, explorer);
             } else if let Some(pt) = &explorer.pending_op {
-                render_op_progress(f, area, pt);
+                let task = app.engine.task(pt.running.0);
+                let waiting = task.is_some_and(|t| t.status == crate::task::TaskStatus::Pending);
+                render_op_progress(f, area, pt, waiting);
             } else if let Some(result) = &explorer.op_result {
                 render_op_result(f, area, result);
             } else if explorer.plan_queued_notice {
@@ -2445,99 +2454,118 @@ fn render_op_confirm(
     .render(f, area);
 }
 
-fn render_op_progress(f: &mut ratatui::Frame, area: ratatui::layout::Rect, pt: &PendingOp) {
+/// The box over the explorer while an operation runs. `waiting`: its task has
+/// not started, because another one has to end first.
+fn render_op_progress(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    pt: &PendingOp,
+    waiting: bool,
+) {
     use ratatui::{
-        layout::Alignment,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Clear, Paragraph},
     };
 
-    // Dynamic width: fit the longest address across done/running/queued.
-    let addr_width = pt
+    let state = if pt.stopped {
+        "Stopping after this one"
+    } else if waiting {
+        "Waiting for another task"
+    } else {
+        "Running"
+    };
+    let left = if pt.stopped { "not done" } else { "to go" };
+    let mut header = vec![state.to_string()];
+    header.extend(op_counts(&pt.done, pt.queue.len(), left));
+
+    let running = Line::from(vec![
+        Span::styled("  ⋯ ", Style::default().fg(Color::Yellow)),
+        Span::raw(pt.running.1.clone()),
+    ]);
+    let queued = pt.queue.iter().map(|addr| {
+        if pt.stopped {
+            op_row(addr, &OpOutcome::NotDone, area)
+        } else {
+            vec![Line::styled(format!("  · {addr}"), theme::dim())]
+        }
+    });
+    let (failed, done): (Vec<_>, Vec<_>) = pt
         .done
         .iter()
-        .map(|(a, _)| a.len())
-        .chain(pt.running.iter().map(|(_, a)| a.len()))
-        .chain(pt.queue.iter().map(|a| a.len()))
-        .max()
-        .unwrap_or(0);
-    // 4 = "  ✓ " prefix.
-    let content_w = (4 + addr_width).max(20);
+        .partition(|(_, outcome)| *outcome != OpOutcome::Done);
+    let finished = |entries: Vec<&(String, OpOutcome)>| {
+        let rows = entries.into_iter();
+        rows.map(|(addr, outcome)| op_row(addr, outcome, area))
+            .collect::<Vec<_>>()
+    };
+    let mut rows = vec![vec![running]];
+    rows.extend(finished(failed));
+    rows.extend(queued);
+    rows.extend(finished(done));
 
-    let mut lines: Vec<Line> = vec![Line::from(""), Line::from("")];
-    for (addr, outcome) in &pt.done {
-        let (icon, color) = if *outcome == OpOutcome::Done {
-            ("✓", Color::Green)
-        } else {
-            ("✗", Color::Red)
-        };
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                format!("{} ", icon),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(addr.clone()),
-        ]));
+    let mut keys = Vec::new();
+    let stoppable = waiting || !pt.queue.is_empty() || !pt.done.is_empty();
+    if pt.kind.is_sequential() && !pt.stopped && stoppable {
+        keys.push("[C] Stop");
     }
-    if let Some((_, addr)) = &pt.running {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("⋯ ", Style::default().fg(Color::Yellow)),
-            Span::raw(addr.clone()),
-        ]));
+    if pt.can_leave() {
+        keys.extend(["[Tab] Watch", "[Esc] Leave"]);
     }
-    for addr in &pt.queue {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("· ", theme::dim()),
-            Span::styled(addr.clone(), theme::dim()),
-        ]));
-    }
+    let bold = Style::default().add_modifier(Modifier::BOLD);
 
-    let height = (lines.len() + 2).min(area.height as usize) as u16;
-    let width = (content_w + 2).min(area.width as usize) as u16;
-    let popup = layout::popup_rect(width, height, area);
+    ConfirmDialog {
+        title: pt.kind.progress_title().to_string(),
+        border: theme::overlay_border_warn(),
+        header: header.join(" · ").into(),
+        items: cap_op_rows(rows, area),
+        warnings: Vec::new(),
+        details: Vec::new(),
+        footer: Line::styled(format!("  {}", keys.join("  ")), bold),
+    }
+    .render(f, area);
+}
 
-    f.render_widget(Clear, popup);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(widgets::panel(theme::overlay_border_warn()).title(pt.kind.progress_title()))
-            .alignment(Alignment::Left),
-        popup,
-    );
+/// `1 failed, 2 done, 3 to go`, without the parts that are none.
+fn op_counts(done: &[(String, OpOutcome)], left: usize, left_label: &str) -> Option<String> {
+    let count = |matches: fn(&OpOutcome) -> bool| done.iter().filter(|(_, o)| matches(o)).count();
+    let parts = [
+        (count(|o| matches!(o, OpOutcome::Failed(_))), "failed"),
+        (count(|o| *o == OpOutcome::Done), "done"),
+        (left + count(|o| *o == OpOutcome::NotDone), left_label),
+    ];
+    let parts = parts.iter().filter(|(n, _)| *n > 0);
+    let text = parts
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!text.is_empty()).then_some(text)
 }
 
 fn render_op_result(f: &mut ratatui::Frame, area: ratatui::layout::Rect, result: &OpResult) {
     use ratatui::text::Line;
 
-    let count = |failed: bool| {
-        let entries = result.entries.iter();
-        entries
-            .filter(|(_, o)| matches!(o, OpOutcome::Failed(_)) == failed)
-            .count()
-    };
-    let failed = count(true);
+    let all_ok = result.entries.iter().all(|(_, o)| *o == OpOutcome::Done);
     let header = if result.entries.len() == 1 {
         String::new()
-    } else if failed == 0 {
-        format!("{} done", count(false))
     } else {
-        format!("{failed} failed, {} done", count(false))
+        op_counts(&result.entries, 0, "not done").unwrap_or_default()
     };
 
-    // What failed goes first: the box may not have room for everything.
+    // What went well goes last: the box may not have room for everything.
     let mut entries: Vec<_> = result.entries.iter().collect();
-    entries.sort_by_key(|(_, outcome)| *outcome == OpOutcome::Done);
+    entries.sort_by_key(|(_, outcome)| match outcome {
+        OpOutcome::Failed(_) => 0,
+        OpOutcome::NotDone => 1,
+        OpOutcome::Done => 2,
+    });
     let rows = entries
         .into_iter()
         .map(|(addr, outcome)| op_row(addr, outcome, area))
         .collect();
 
     ConfirmDialog {
-        title: result.kind.result_title(failed == 0).to_string(),
-        border: if failed == 0 {
+        title: result.kind.result_title(all_ok).to_string(),
+        border: if all_ok {
             theme::overlay_border_success()
         } else {
             theme::overlay_border_danger()
@@ -2565,12 +2593,18 @@ fn op_row(
     let (icon, color, reason) = match outcome {
         OpOutcome::Done => ("✓", Color::Green, None),
         OpOutcome::Failed(reason) => ("✗", Color::Red, reason.as_deref()),
+        OpOutcome::NotDone => ("–", Color::Yellow, None),
     };
     let icon_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::from(vec![
         Span::raw("  "),
         Span::styled(format!("{icon} "), icon_style),
         Span::raw(addr.to_string()),
+        Span::raw(if *outcome == OpOutcome::NotDone {
+            " (not done)"
+        } else {
+            ""
+        }),
     ])];
     // The popup's margin and borders, the indent, and a column to spare.
     let width = area.width.saturating_sub(4 + 4 + 1) as usize;
@@ -4924,7 +4958,7 @@ mod tests {
         for &(w, h) in SIZES {
             let s = render_to_string(&mut app, w, h);
             for needle in [
-                "Some Failed",
+                "Not All Done",
                 "2 failed, 48 done",
                 "✗ a.b[30]",
                 "Error: No such",
@@ -4942,6 +4976,51 @@ mod tests {
             s.contains("✓ a.b[10]") && s.contains("… and 37 more"),
             "{s}"
         );
+    }
+
+    /// While an operation runs, the box says what the keys do, and only offers
+    /// to leave when that loses nothing.
+    #[test]
+    fn op_progress_offers_what_is_safe() {
+        let mut app = demo_explorer_app();
+        let shown = |app: &mut App, op: PendingOp, present: &[&str], absent: &[&str]| {
+            app.state_explorer.as_mut().unwrap().pending_op = Some(op);
+            for &(w, h) in SIZES {
+                let s = render_to_string(app, w, h);
+                for needle in present {
+                    assert!(s.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+                }
+                for needle in absent {
+                    assert!(!s.contains(needle), "{needle:?} shown at {w}×{h}\n{s}");
+                }
+            }
+        };
+        let op = |kind, queued: usize, done: Vec<(String, OpOutcome)>, stopped| PendingOp {
+            kind,
+            queue: (0..queued).map(|i| format!("a.q[{i}]")).collect(),
+            running: (0, "a.now".to_string()),
+            done,
+            stopped,
+        };
+        let leave = ["[Tab] Watch", "[Esc] Leave"];
+
+        let batch = op(ExplorerOpKind::TargetedDestroy, 0, Vec::new(), false);
+        shown(&mut app, batch, &["⋯ a.now", leave[0], leave[1]], &["[C]"]);
+
+        let failed = vec![(
+            "a.bad".to_string(),
+            OpOutcome::Failed(Some("Error: no".to_string())),
+        )];
+        let many = op(ExplorerOpKind::Taint, 40, failed.clone(), false);
+        let present = ["⋯ a.now", "✗ a.bad", "Error: no", "more", "[C] Stop"];
+        shown(&mut app, many, &present, &leave);
+
+        let stopped = op(ExplorerOpKind::StateRm, 40, failed, true);
+        let present = ["Stopping after this one", "⋯ a.now", leave[0], leave[1]];
+        shown(&mut app, stopped, &present, &["[C]"]);
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("1 failed, 40 not done"), "{s}");
+        assert!(s.contains("– a.q[0] (not done)"), "{s}");
     }
 
     /// A load error is the binary's stderr: every line of it, uncoloured.

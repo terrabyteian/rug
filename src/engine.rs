@@ -45,14 +45,13 @@ pub struct TaskSpec {
     pub origin: Origin,
 }
 
-/// A processed engine event, returned to the caller so it can react (update
-/// UI state, chain a follow-up op, etc.) without reaching into `tasks` itself
-/// for the parts already handled here.
+/// A processed engine event, returned to headless mode so it can print lines as
+/// they come. The TUI reads `tasks` instead.
 #[derive(Debug, Clone, Copy)]
 pub enum EngineUpdate {
     Started,
     Line { task_id: usize },
-    Finished { task_id: usize, success: bool },
+    Finished,
 }
 
 /// Owns task execution: the task list, the plan cache, and per-module
@@ -187,14 +186,10 @@ impl TaskEngine {
     }
 
     /// Drain all currently-pending task events (non-blocking). Used by the TUI.
-    pub fn drain_events(&mut self) -> Vec<EngineUpdate> {
-        let mut updates = Vec::new();
+    pub fn drain_events(&mut self) {
         while let Ok(event) = self.event_rx.try_recv() {
-            if let Some(update) = self.apply_event(event) {
-                updates.push(update);
-            }
+            self.apply_event(event);
         }
-        updates
     }
 
     /// Wait for the next task event (blocking). Used by headless mode.
@@ -348,7 +343,7 @@ impl TaskEngine {
                     }
                 }
 
-                Some(EngineUpdate::Finished { task_id, success })
+                Some(EngineUpdate::Finished)
             }
         }
     }

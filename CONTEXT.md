@@ -314,7 +314,12 @@ targeted cached plan shows `P:{age}·T{n}` and warns in the apply confirm.
 (`app::ExplorerOpKind`): `Taint` and `StateRm` run one address at a time
 through a `PendingOp` queue; `TargetedApply` and `TargetedDestroy` run as a
 single command carrying every `-target=` flag and never run the cached
-plan. Results are shown as an `OpResult` until dismissed.
+plan. Results are shown as an `OpResult` until dismissed. The queue lives in the
+explorer, so the user can *leave* an op only when that loses nothing
+(`PendingOp::can_leave`); its task goes on, on the board. *Stopping*
+(`App::stop_op`) starts no more addresses but lets a running one finish:
+terraform ignores an interrupt during `taint` and `state rm`.
+_Avoid_: cancel for the second (that is what the board does to a task).
 
 ## Architectural commitments
 

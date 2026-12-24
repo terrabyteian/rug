@@ -731,6 +731,20 @@ covers, including those a filter hides.
 | `Esc` | Clear the applied filter, then close |
 | `q` | Close |
 
+While one of these operations runs, a box shows how far it is:
+
+| Key | Action |
+|---|---|
+| `Tab` | Leave the explorer and watch it on the Run screen, where `C` cancels it |
+| `Esc` / `q` | Leave the explorer; it runs on |
+| `C` | Taint and remove from state: stop after the current resource |
+
+Taint and remove from state work through several resources one at a time, so you
+can't leave those until they are done or you stop them with `C`. The resource
+being worked on is finished first, because terraform doesn't interrupt either
+command, unless it was still waiting for another task in the module. The result
+lists what failed, with the error, and what was not done.
+
 The attribute view hides every value the state file lists as sensitive —
 values fed from a `sensitive = true` variable, and provider-sensitive
 attributes such as `random_password.result` where the state records them — as
