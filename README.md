@@ -157,6 +157,8 @@ covers — nothing sneaks in.
 - **Copy output anywhere** — drag to select in the output pane (auto-copies on
   release), `y`/`Y` re-copy; OSC 52 means copying works over SSH and inside
   tmux or zellij. See [key bindings](#tui-key-bindings).
+- **Search the output** — `/` finds a resource or an error in a long plan, `n` /
+  `N` step through the matches, and the search follows you from module to module.
 - **Output wrap** — `w` toggles character wrap in the output pane.
 - **What counts as a module** — any directory holding `*.tf`, `*.tf.json`,
   `*.tofu` or `*.tofu.json` files. It is a root module (runnable) when it has a
@@ -382,9 +384,9 @@ asking for the same thing again returns the open request. Resetting the session
 - **Your tasks.** `cancel` only interrupts tasks started through `rug ctl`. It
   never kills: cancelling a task twice does nothing the second time.
 - **Your screen.** `show` and `--show` leave it alone if you pressed a key in
-  the last two seconds, or have a dialog, a filter, selected output text,
-  fullscreen output or the state explorer open. `plan --show` and `init --show`
-  still start their tasks. `refresh` keeps your marks and cursor where they are,
+  the last two seconds, or have a dialog, a filter, the search field, selected
+  output text, fullscreen output or the state explorer open. `plan --show` and
+  `init --show` still start their tasks. `refresh` keeps your marks and cursor where they are,
   and is refused if it would remove a module you have a dialog or the state
   explorer open on.
 - **Your session.** Tasks started through `rug ctl` appear on the Run board,
@@ -522,7 +524,7 @@ The output pane still follows the highlighted row.
 
 Only `y` confirms a dialog; any other key, `Enter` included, backs out. Keys
 that arrive before a dialog has been on screen for a moment are dropped, and
-pasted text only goes into a filter, so neither a paste nor a fast burst of
+pasted text only goes into a filter or search, so neither a paste nor a fast burst of
 keys can confirm something you have not seen. On a [request](#agent-control)
 from `rug ctl`, `n` declines it and any other key leaves it open.
 
@@ -573,9 +575,11 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 | `Y` | Copy the whole output of the highlighted task |
 | `Enter` | Fullscreen output |
 | `w` | Toggle output wrap |
+| `/` | Search the output (`Enter` keep, `Esc` clear) |
+| `n` / `N` | Next / previous match |
 | `s` | State explorer for the highlighted module |
 | `o` | Review the oldest request from [`rug ctl`](#agent-control) |
-| `Esc` | Clear an active selection, then back to Select / exit fullscreen |
+| `Esc` | Clear the search, then an active selection, then back to Select / exit fullscreen |
 | `?` | Help |
 | `q` / `Ctrl-C` | Quit — asks first while tasks are running ([Quitting](#quitting)) |
 
@@ -585,6 +589,14 @@ OSC 52 escape so the copy also works over SSH and inside tmux
 To use the terminal emulator's native selection instead, hold `Shift` while
 dragging. Output wrap (`w`) breaks lines at character boundaries. A plain
 click (no drag) never starts a selection — it only clears the current one.
+
+Search ignores case and works in the output pane and in fullscreen. The count
+(`3/17`) grows while output streams in, and the pane stays on the match instead
+of following: scroll down to the end to follow again. With wrap off, a line whose
+match is past the right edge is shifted to show it. A kept search stays on when
+you move to another module, so you can look for the same resource in each; press
+`n` to go to its first match there. In a terminal too short for the output pane
+(under 15 rows), searching opens fullscreen output.
 
 `C` interrupts the tasks in scope that have not been interrupted yet. When all
 of them have been, it offers to kill them instead, which can leave a state lock

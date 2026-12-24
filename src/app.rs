@@ -8,6 +8,7 @@ use crate::discovery;
 use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
 use crate::lock::{parse_lock_from_output, read_lock_info};
 use crate::module::Module;
+use crate::output_search::{OutputPin, OutputSearch};
 use crate::plan_cache::PlanHandle;
 use crate::plan_inputs::Hashed;
 use crate::state::StateContent;
@@ -53,8 +54,13 @@ pub struct RunSession {
     pub fullscreen: bool,
     /// Display rows scrolled up from the tail; 0 = tail-follow.
     pub output_scroll: usize,
+    /// Content the pane stays on while output arrives; `output_scroll` then
+    /// follows from it (`App::place_output`).
+    pub output_pin: Option<OutputPin>,
     /// Soft-wrap long output lines.
     pub output_wrap: bool,
+    /// The search in the output pane, open or kept.
+    pub search: Option<OutputSearch>,
     /// In-progress or completed drag selection over the output pane.
     pub selection: Option<OutputSelection>,
     /// A press anchor waiting to be promoted into a selection by a drag.
@@ -72,7 +78,9 @@ impl RunSession {
             latest_task: HashMap::new(),
             fullscreen: false,
             output_scroll: 0,
+            output_pin: None,
             output_wrap: false,
+            search: None,
             selection: None,
             pending_sel: None,
             created_at: Instant::now(),
@@ -1124,7 +1132,22 @@ impl App {
             if s.pending_sel.is_some_and(|p| p.task != task_id) {
                 s.pending_sel = None;
             }
+            // A new task's output is followed, not held at the old one's place.
+            if s.output_pin.is_some_and(|p| p.task != task_id) {
+                s.output_pin = None;
+                s.output_scroll = 0;
+            }
+            if let Some(search) = s.search.as_mut() {
+                search.sync(task_id, lines);
+            }
         }
+    }
+
+    /// `sync_output_layout` at the geometry of the last draw, for a key that
+    /// needs output or a cursor move the pane hasn't drawn yet.
+    pub fn resync_output(&mut self) {
+        let (width, wrap) = self.output_layout.geometry();
+        self.sync_output_layout(width, wrap);
     }
 
     /// Move the board cursor by `delta`, resetting output scroll on a change.
@@ -1142,6 +1165,7 @@ impl App {
         s.cursor = new;
         if changed {
             s.output_scroll = 0;
+            s.output_pin = None;
             s.selection = None;
             s.pending_sel = None;
         }
@@ -1161,6 +1185,7 @@ impl App {
         s.cursor = pos;
         if changed {
             s.output_scroll = 0;
+            s.output_pin = None;
             s.selection = None;
             s.pending_sel = None;
         }
@@ -1265,7 +1290,9 @@ impl App {
         } else {
             s.output_scroll = s.output_scroll.saturating_add(delta as usize).min(max);
         }
-        s.output_scroll != before
+        let moved = s.output_scroll != before;
+        self.repin_output(delta < 0);
+        moved
     }
 
     /// Scroll the Run output pane all the way up (oldest content), at the
@@ -1278,12 +1305,14 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.output_scroll = max;
         }
+        self.repin_output(false);
     }
 
     /// Scroll the Run output pane back to the tail (0 = follow tail).
     pub fn run_scroll_to_bottom(&mut self) {
         if let Some(s) = self.session.as_mut() {
             s.output_scroll = 0;
+            s.output_pin = None;
         }
     }
 
@@ -1339,8 +1368,7 @@ impl App {
         let lines = self.run_output_lines();
         let raw = lines.get(line)?;
         let stripped = crate::util::strip_ansi(raw);
-        let ranges =
-            crate::ui::output_layout::wrap_ranges(&stripped, vp.output_width, session.output_wrap);
+        let ranges = self.output_layout.row_ranges(line, &stripped);
         let row_range = ranges.get(row_in_line)?.clone();
         let ch = crate::ui::output_layout::char_at_cell(&stripped, row_range, cell);
 
@@ -1584,6 +1612,8 @@ impl App {
             Some("the state explorer is open")
         } else if self.filter_active {
             Some("the module filter is open")
+        } else if self.run_search_typing() {
+            Some("the output search is open")
         } else if self.screen == Screen::Run && session.is_some_and(|s| s.fullscreen) {
             Some("output is fullscreen")
         } else if session.is_some_and(|s| s.selection.is_some() || s.pending_sel.is_some()) {
@@ -1623,6 +1653,7 @@ impl App {
             session.cursor = pos;
         }
         session.output_scroll = 0;
+        session.output_pin = None;
         session.selection = None;
         session.pending_sel = None;
         self.screen = Screen::Run;
@@ -2411,6 +2442,8 @@ impl App {
         } else if self.screen == Screen::Select && self.filter_active {
             self.filter.extend(text);
             self.clamp_module_selection();
+        } else if self.run_search_typing() {
+            self.run_search_edit(|query| query.extend(text));
         }
     }
 
@@ -4238,6 +4271,20 @@ mod tests {
         app.paste("null\n");
         assert_eq!(app.state_explorer.as_ref().unwrap().filter, "null");
         assert_eq!(app.filter, "m[2");
+
+        app.state_explorer = None;
+
+        // The output search takes it only while its field is open.
+        app.filter.clear();
+        app.enter_run();
+        app.paste("p");
+        assert!(app.session.as_ref().unwrap().search.is_none());
+        app.run_search_open();
+        app.paste("er\nr\x1b");
+        app.run_search_keep();
+        app.paste("or");
+        let search = app.session.as_ref().unwrap().search.as_ref();
+        assert_eq!(search.unwrap().query, "err");
     }
 
     #[test]

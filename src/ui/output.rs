@@ -106,6 +106,39 @@ fn apply_sgr(seq: &str, base: Style) -> Style {
     })
 }
 
+/// `line` with each of `marks` patched onto the chars it covers. Marks are char
+/// ranges over the line's text, in order; where two overlap the first wins.
+pub fn highlight(
+    line: Line<'static>,
+    marks: impl Iterator<Item = (std::ops::Range<usize>, Style)>,
+) -> Line<'static> {
+    let mut marks = marks.peekable();
+    if marks.peek().is_none() {
+        return line;
+    }
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut offset = 0usize;
+    for span in line.spans {
+        let mut text = String::new();
+        let mut style = span.style;
+        for ch in span.content.chars() {
+            while marks.next_if(|(range, _)| range.end <= offset).is_some() {}
+            let mark = marks.peek().filter(|(range, _)| range.start <= offset);
+            let next = mark.map_or(span.style, |(_, mark)| span.style.patch(*mark));
+            if next != style && !text.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut text), style));
+            }
+            style = next;
+            text.push(ch);
+            offset += 1;
+        }
+        if !text.is_empty() {
+            out.push(Span::styled(text, style));
+        }
+    }
+    Line::from(out)
+}
+
 /// Sub-line of `line` covering char range `range`, with the intersection of
 /// `sel` restyled reversed and tabs expanded for a row starting at column 0.
 /// Both ranges are char indices over the concatenation of the line's span
@@ -178,6 +211,32 @@ pub(crate) fn slice_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marks cross colour changes, keep the text, and may overlap.
+    #[test]
+    fn highlight_marks_exactly_its_ranges() {
+        let line = parse_ansi("ab\x1b[32mcd\x1b[0m日ef");
+        let mark = Style::default().bg(Color::Yellow);
+        let other = Style::default().bg(Color::Red);
+        let marked = highlight(line, [(1..3, mark), (2..5, other)].into_iter());
+        let spans: Vec<_> = marked
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style.fg, s.style.bg))
+            .collect();
+        let green = Some(Color::Green);
+        assert_eq!(
+            spans,
+            [
+                ("a", None, None),
+                ("b", None, mark.bg),
+                ("c", green, mark.bg),
+                ("d", green, other.bg),
+                ("日", None, other.bg),
+                ("ef", None, None),
+            ]
+        );
+    }
 
     #[test]
     fn slice_mid_span() {

@@ -378,9 +378,19 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         return ScreenAction::None;
     }
 
-    // Fullscreen output mode (Run session): Esc exits, scroll keys
+    // The output search field takes every key, in the board view and in
+    // fullscreen output alike.
+    if app.run_search_typing() {
+        run::handle_search_input(app, key);
+        return ScreenAction::None;
+    }
+
+    // Fullscreen output mode (Run session): Esc exits, search and scroll keys
     // pass through, all else swallowed.
     if app.session.as_ref().map(|s| s.fullscreen).unwrap_or(false) {
+        if run::handle_search_key(app, key) {
+            return ScreenAction::None;
+        }
         match key.code {
             KeyCode::Esc => fullscreen_esc(app),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -626,6 +636,7 @@ fn fullscreen_esc(app: &mut App) {
 fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
     // Hard overlays absorb all mouse events. Help does not.
     if app.filter_active
+        || app.run_search_typing()
         || app
             .modal
             .as_ref()
@@ -1001,6 +1012,7 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("drag / y", "select / copy output"),
     ("Y", "copy all output"),
     ("w", "wrap output"),
+    ("/ n N", "search output, next / prev"),
     ("s", "state explorer"),
     ("o", "review rug ctl request"),
     ("Esc", "back (tasks run on)"),
@@ -3615,7 +3627,7 @@ mod tests {
         // line 0 char 6 → line 2 char 7: tail of line 0 ("world"), all of
         // line 1, head of line 2 ("goodbye").
         let sel = Some((SelPos { line: 0, ch: 6 }, SelPos { line: 2, ch: 7 }));
-        let rows = visible_lines(&lines, &layout, 0, 3, 80, false, sel);
+        let rows = visible_lines(&lines, &layout, 0, 3, sel, None);
         assert_eq!(rows.len(), 3);
 
         let reversed_text = |spans: &[ratatui::text::Span]| -> String {
@@ -4751,5 +4763,279 @@ mod tests {
         l.type_burst("o");
         l.pass().unwrap();
         assert!(l.app.modal.is_none());
+    }
+
+    // ── Output search ────────────────────────────────────────────────────────
+
+    /// Type `query` into a new search and keep it.
+    fn search(app: &mut App, query: &str) {
+        app.run_search_open();
+        app.run_search_edit(|q| q.push_str(query));
+        app.run_search_keep();
+    }
+
+    fn search_count(app: &App) -> (Option<usize>, usize) {
+        let search = app.session.as_ref().unwrap().search.as_ref();
+        search.unwrap().count()
+    }
+
+    /// Screen text on the cells styled as the current match, or as another.
+    fn highlighted(buffer: &ratatui::buffer::Buffer, current: bool) -> String {
+        let style = if current {
+            theme::search_current()
+        } else {
+            theme::search_match()
+        };
+        let area = buffer.area;
+        // The keybar and header have badges of their own; look at the pane.
+        let cells = buffer.content.iter().skip(area.width as usize);
+        cells
+            .filter(|c| Some(c.bg) == style.bg && Some(c.fg) == style.fg)
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// Screen row of the first line containing `needle`.
+    fn row_showing(app: &mut App, needle: &str) -> Option<usize> {
+        let screen = render_to_string(app, 80, 24);
+        screen.lines().position(|l| l.contains(needle))
+    }
+
+    /// The point of the pin: a match stays where it was drawn while output
+    /// pours in, also one in the last screenful, where the pane was at the tail
+    /// and would have followed. The count keeps up, and scrolling down to the
+    /// end follows again.
+    #[test]
+    fn a_match_stays_put_while_output_streams() {
+        for hit in [50usize, 198] {
+            let mut app = demo_app(1);
+            make_session(&mut app);
+            let mut lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+            lines[hit].push_str(" Needle");
+            attach_output(&mut app, lines);
+            draw_at(&mut app, 80, 24);
+
+            search(&mut app, "nEEdle");
+            let at = row_showing(&mut app, "Needle").expect("jumped to the match");
+            assert_eq!(search_count(&app), (Some(1), 1));
+            for burst in 0..5 {
+                let more = (0..40).map(|i| format!("more {burst} {i}"));
+                let output = &mut app.engine.tasks[0].output_lines;
+                output.extend(more);
+                output.push("a second needle".into());
+                assert_eq!(row_showing(&mut app, " Needle"), Some(at), "line {hit}");
+                assert_eq!(search_count(&app), (Some(1), burst + 2));
+            }
+
+            // A manual scroll is held in place too.
+            app.run_scroll_output(1);
+            assert_eq!(row_showing(&mut app, " Needle"), Some(at + 1));
+            app.engine.tasks[0].output_lines.push("one more".into());
+            assert_eq!(row_showing(&mut app, " Needle"), Some(at + 1));
+
+            app.run_scroll_output(-10_000);
+            app.engine.tasks[0].output_lines.push("the tail".into());
+            assert!(row_showing(&mut app, "the tail").is_some());
+        }
+    }
+
+    /// `Esc` out of the field puts the pane back; a kept search is cleared
+    /// before `Esc` does anything else, and leaves the pane where it is.
+    #[test]
+    fn esc_clears_the_search_first() {
+        let mut l = Loop::new();
+        let lines = (0..100).map(|i| format!("line {i}.")).collect();
+        attach_output(&mut l.app, lines);
+        l.pass().unwrap();
+        let shows = |app: &mut App, text: &str| render_to_string(app, 80, 24).contains(text);
+
+        l.type_burst("/line 7.");
+        l.pass().unwrap();
+        assert!(shows(&mut l.app, "line 7."));
+        l.send(KeyCode::Esc, KeyModifiers::NONE);
+        l.pass().unwrap();
+        assert!(l.app.session.as_ref().unwrap().search.is_none());
+        assert!(shows(&mut l.app, "line 99."), "following the output again");
+
+        l.type_burst("/line 7.");
+        l.send(KeyCode::Enter, KeyModifiers::NONE);
+        l.send(KeyCode::Enter, KeyModifiers::NONE);
+        l.pass().unwrap();
+        for (search, fullscreen, screen) in [
+            (false, true, Screen::Run),
+            (false, false, Screen::Run),
+            (false, false, Screen::Select),
+        ] {
+            l.send(KeyCode::Esc, KeyModifiers::NONE);
+            l.pass().unwrap();
+            let s = l.app.session.as_ref().unwrap();
+            assert_eq!(s.search.is_some(), search);
+            assert_eq!(s.fullscreen, fullscreen);
+            assert_eq!(l.app.screen, screen);
+            if screen == Screen::Run {
+                assert!(shows(&mut l.app, "line 7."));
+            }
+        }
+    }
+
+    /// The field takes every key, so nothing typed into it can start, quit or
+    /// answer anything; and `n` still declines a request while a query is kept.
+    #[test]
+    fn search_keys_do_not_collide() {
+        let mut l = Loop::new();
+        l.type_burst("/qpad?nN*");
+        l.pass().unwrap();
+        let s = l.app.session.as_ref().unwrap();
+        assert_eq!(s.search.as_ref().unwrap().query, "qpad?nN*");
+        assert!(s.selected.is_empty() && l.app.modal.is_none());
+        assert!(l.app.engine.tasks.is_empty());
+        l.send(KeyCode::Enter, KeyModifiers::NONE);
+        l.pass().unwrap();
+
+        request_apply(&mut l.app);
+        l.type_burst("o");
+        l.pass().unwrap();
+        assert!(l.confirming());
+        l.pass().unwrap();
+        std::thread::sleep(CONFIRM_SETTLE);
+        l.type_burst("n");
+        l.pass().unwrap();
+        assert_eq!(l.app.requests[0].state, RequestState::Declined);
+        assert!(l.app.session.as_ref().unwrap().search.is_some());
+    }
+
+    /// Without wrap a match can sit past the right edge: its line is shown from
+    /// further on, the others stay, and the mouse still lands on what it shows.
+    #[test]
+    fn a_match_past_the_right_edge_is_brought_into_view() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        let long = format!("{}\x1b[31m日 nee\x1b[1mdle\x1b[0m!", "x".repeat(300));
+        attach_output(&mut app, vec!["context".into(), long, "needle".into()]);
+        let all = app.run_all_output_text();
+        draw_at(&mut app, 80, 24);
+        search(&mut app, "needle");
+
+        for (wrap, fullscreen) in [(false, false), (true, false), (false, true)] {
+            let s = app.session.as_mut().unwrap();
+            (s.output_wrap, s.fullscreen) = (wrap, fullscreen);
+            let buffer = draw_buffer(&mut app, 80, 24);
+            assert_eq!(highlighted(&buffer, true), "needle", "wrap {wrap}");
+            assert_eq!(highlighted(&buffer, false), "needle");
+            assert!(render_to_string(&mut app, 80, 24).contains("context"));
+        }
+
+        app.session.as_mut().unwrap().fullscreen = false;
+        let buffer = draw_buffer(&mut app, 80, 24);
+        let y = app.viewport.output_top + 1;
+        let row: Vec<&str> = (0..80).map(|x| buffer[(x, y)].symbol()).collect();
+        let x = row.iter().position(|s| *s == "n").unwrap() as u16;
+        let press = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        handle_mouse(&mut app, left_mouse(press, x, y));
+        handle_mouse(&mut app, left_mouse(drag, x + 6, y));
+        assert_eq!(app.run_selected_text().as_deref(), Some("needle"));
+        // Selected and matched are both visible, and copying sees neither.
+        let cell = draw_buffer(&mut app, 80, 24)[(x, y)].clone();
+        assert!(cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+        assert_eq!(Some(cell.bg), theme::search_current().bg);
+        assert_eq!(app.run_all_output_text(), all);
+    }
+
+    /// A match broken over two wrapped rows is marked on both.
+    #[test]
+    fn a_wrapped_match_is_highlighted_on_every_row() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, vec![format!("{}日本needle", "x".repeat(73))]);
+        app.session.as_mut().unwrap().output_wrap = true;
+        search(&mut app, "本needle");
+        let buffer = draw_buffer(&mut app, 80, 24);
+        // The second cell of a wide char is a blank of the same style.
+        assert_eq!(highlighted(&buffer, true).replace(' ', ""), "本needle");
+        let y = app.viewport.output_top;
+        assert_eq!(buffer[(0, y + 1)].symbol(), "d");
+    }
+
+    /// The query stays when the cursor moves to another module, which then
+    /// shows its tail until `n` or `N` picks a match from there.
+    #[test]
+    fn a_kept_query_searches_the_next_module() {
+        let mut app = demo_app(2);
+        make_session(&mut app);
+        attach_output(&mut app, vec!["needle".into()]);
+        let lines = (0..100).map(|i| format!("needle {i}.")).collect();
+        attach_output(&mut app, lines);
+        let path = app.modules[1].path.clone();
+        app.engine.tasks[1].module_path = path.clone();
+        let latest = &mut app.session.as_mut().unwrap().latest_task;
+        latest.insert(app.modules[0].path.clone(), 0);
+        latest.insert(path, 1);
+
+        draw_at(&mut app, 80, 24);
+        search(&mut app, "needle");
+        assert_eq!(search_count(&app), (Some(1), 1));
+        app.run_move_cursor(1);
+        let screen = render_to_string(&mut app, 80, 24);
+        assert!(screen.contains("needle 99.") && screen.contains("/needle  –/100"));
+        app.run_search_step(true);
+        assert_eq!(search_count(&app), (Some(100), 100));
+        app.run_search_step(false);
+        assert_eq!(search_count(&app), (Some(1), 100), "wraps around");
+        app.run_search_step(true);
+        assert_eq!(search_count(&app), (Some(100), 100));
+        assert!(render_to_string(&mut app, 80, 24).contains("needle 99."));
+
+        // Back on a row, and on one whose task was cleared, nothing is stale.
+        app.run_move_cursor(-1);
+        draw_at(&mut app, 80, 24);
+        assert_eq!(search_count(&app), (None, 1));
+        app.engine.tasks.clear();
+        assert!(render_to_string(&mut app, 80, 24).contains("no matches"));
+        app.run_search_step(false);
+    }
+
+    /// The query's end and the count are visible at every size, in both views.
+    #[test]
+    fn search_renders_at_all_sizes() {
+        for &(w, h) in SIZES {
+            for fullscreen in [false, true] {
+                let mut app = demo_app(3);
+                make_session(&mut app);
+                app.session.as_mut().unwrap().fullscreen = fullscreen;
+                let line = "a long resource address to look for, THE END";
+                attach_output(&mut app, vec![line.into(); 3]);
+                draw_at(&mut app, w, h);
+                app.run_search_open();
+                draw_at(&mut app, w, h);
+                app.run_search_edit(|q| q.push_str(line));
+                for typing in [true, false] {
+                    let s = render_to_string(&mut app, w, h);
+                    let ctx = format!("{w}x{h} fullscreen {fullscreen} typing {typing}\n{s}");
+                    let field = s.lines().last().unwrap();
+                    assert!(field.contains("/3"), "{ctx}");
+                    assert!(field.contains("THE END"), "{ctx}");
+                    assert_eq!(field.contains('▌'), typing, "{ctx}");
+                    app.run_search_keep();
+                }
+            }
+        }
+    }
+
+    /// Below 15 rows the board has no output pane, so searching goes fullscreen.
+    #[test]
+    fn search_opens_fullscreen_where_there_is_no_pane() {
+        let mut l = Loop::new();
+        l.term = ratatui::Terminal::new(TestBackend::new(40, 10)).unwrap();
+        attach_output(&mut l.app, make_output_lines(50, 20, "END"));
+        l.pass().unwrap();
+        l.type_burst("n");
+        l.pass().unwrap();
+        assert!(!l.app.session.as_ref().unwrap().fullscreen, "no search yet");
+        l.type_burst("/end");
+        l.pass().unwrap();
+        assert!(l.app.session.as_ref().unwrap().fullscreen);
+        let s = render_to_string(&mut l.app, 40, 10);
+        assert!(s.contains("aEND") && s.contains("/end▌  1/1"), "{s}");
     }
 }

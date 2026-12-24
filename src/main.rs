@@ -7,6 +7,7 @@ mod discovery;
 mod engine;
 mod lock;
 mod module;
+mod output_search;
 mod plan_cache;
 mod plan_inputs;
 mod runner;
