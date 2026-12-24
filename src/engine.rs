@@ -271,8 +271,12 @@ impl TaskEngine {
 
                 let mut plan_to_register = None;
                 let mut module_path = None;
+                let mut plan_is_stale = false;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     module_path = Some(task.module_path.clone());
+                    // An interrupted task that still exited with success did
+                    // its work, so this does not look at `is_cancelling`.
+                    plan_is_stale = success && task.changed_state();
                     // Terminal task rows must not retain plan handles: they
                     // live forever as session history, and a lingering clone
                     // would pin the fd open past cache eviction.
@@ -319,6 +323,12 @@ impl TaskEngine {
 
                 // Dequeue the next task for this module, or mark it idle.
                 if let Some(path) = module_path {
+                    // Whatever is cached was planned before this task ran, as a
+                    // module runs one at a time: terraform would refuse it. A
+                    // plan queued behind this task is not cached yet.
+                    if plan_is_stale {
+                        self.plan_cache.take(&path);
+                    }
                     if let Some(queued) = self.module_queues.remove(&path) {
                         let handle = spawn_task(
                             queued.task_id,
@@ -541,6 +551,73 @@ mod tests {
         assert!(engine.task(id).unwrap().plan_output.is_none());
         // Only the test's clone and the cache's clone remain.
         assert_eq!(handle.ref_count(), 2);
+    }
+
+    /// A task that changed the state drops the plan made before it, which
+    /// terraform would refuse as stale. One that changed nothing, or failed,
+    /// leaves it. `sh destroy` runs the file `destroy` in the module.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_state_drops_the_plan_made_before() {
+        for (command, script, kept) in [
+            (
+                "destroy",
+                "echo 'Destroy complete! Resources: 2 destroyed.'",
+                false,
+            ),
+            (
+                "destroy",
+                "echo 'Destroy complete! Resources: 0 destroyed.'",
+                true,
+            ),
+            (
+                "destroy",
+                "echo 'Plan: 0 to add, 0 to change, 2 to destroy.'; exit 1",
+                true,
+            ),
+            (
+                "apply",
+                "echo 'Apply complete! Resources: 0 added, 1 changed, 0 destroyed.'",
+                false,
+            ),
+            (
+                "state",
+                "echo 'Successfully removed 1 resource instance(s).'",
+                false,
+            ),
+            (
+                "taint",
+                "echo 'Resource instance a has been marked as tainted.'",
+                true,
+            ),
+            ("init", "echo ok", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("plan"), "echo planned").unwrap();
+            std::fs::write(tmp.path().join(command), script).unwrap();
+            let spec = |command: &str| TaskSpec {
+                command: command.to_string(),
+                args: Vec::new(),
+                ..sh_spec(tmp.path(), "")
+            };
+            let plan = || TaskSpec {
+                plan_output: Some(PlanHandle::anonymous().unwrap()),
+                ..spec("plan")
+            };
+            let mut engine = TaskEngine::new("sh".to_string(), 1);
+            let before = engine.push_task(plan());
+            engine.push_task(spec(command));
+            settle(&mut engine).await;
+            let cached = engine.plan_cache.get(tmp.path()).map(|p| p.task_id);
+            assert_eq!(cached, kept.then_some(before), "{command}: {script}");
+
+            // A plan queued behind it is of the state it left.
+            engine.push_task(spec(command));
+            let after = engine.push_task(plan());
+            settle(&mut engine).await;
+            let cached = engine.plan_cache.get(tmp.path()).map(|p| p.task_id);
+            assert_eq!(cached, Some(after), "{command}: {script}");
+        }
     }
 
     /// A plan that only changes outputs says so in place of numbers. If there

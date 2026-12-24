@@ -114,6 +114,9 @@ changes (`+1 ~0 -2`, destroys in red), how old it is, and the total for several
 modules. If a new plan lands while the dialog is open, rug shows it and asks
 again. No drift between what you reviewed and what ships.
 
+A saved plan is dropped once an apply, a destroy or a `state rm` has changed the
+module's state since, because terraform would refuse it as stale.
+
 The dialog also warns, and marks the module `⚠`, when files have changed since
 the plan started: your edit is not in that plan, or may not be if you made it
 while the plan ran. You can still apply it. rug compares the contents of what
@@ -725,8 +728,8 @@ board, joining the existing session or creating one. A targeted task shows a
 `-target=` addresses. A module's cached-plan badge gets the same suffix when
 the plan was targeted — `P:{age}·T{n}` — and applying such a plan warns you in
 the confirm dialog and lists exactly which addresses the apply covers. Targeted
-apply and destroy launched from the explorer run `-target=…` directly and never
-consume the cached plan.
+apply and destroy launched from the explorer run `-target=…` directly, never from
+the cached plan.
 
 ### Quitting
 

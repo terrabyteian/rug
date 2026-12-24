@@ -280,6 +280,22 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether this task, having succeeded, is certain to have changed the
+    /// state, which makes every plan from before it stale. An apply or destroy
+    /// that changed no resource may not have, nor a `taint` of something already
+    /// tainted. The only `state` command run beside cached plans is `state rm`,
+    /// which fails if it removes nothing.
+    pub fn changed_state(&self) -> bool {
+        match self.command.as_str() {
+            "apply" | "destroy" => {
+                let counts = self.resource_counts.as_ref();
+                counts.is_some_and(|c| c.has_summary && !c.all_zero())
+            }
+            "state" => true,
+            _ => false,
+        }
+    }
+
     pub fn elapsed(&self) -> Option<Duration> {
         match (self.started_at, self.finished_at) {
             (Some(s), Some(f)) => Some(f.duration_since(s)),
