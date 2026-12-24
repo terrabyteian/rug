@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+// Unknown keys are errors: ignoring a misspelt `parallelism` or `ignore_dirs`
+// would run with a default the user meant to change. No released key has ever
+// been removed; one that is needs a message of its own here.
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Path to the terraform/tofu binary.
     pub binary: String,
@@ -416,6 +419,35 @@ mod tests {
         assert!(Config::load_with(tmp.path(), Some("tf")).unwrap().control);
         std::fs::write(cfg_path, "control = false\n").unwrap();
         assert!(!Config::load_with(tmp.path(), Some("tf")).unwrap().control);
+    }
+
+    /// A misspelt key must not leave the default in force. `source` is a field
+    /// of `Config` but not a key, so it is refused and not offered as one.
+    #[test]
+    fn unknown_key_is_an_error_that_says_where_and_what_is_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        for key in ["paralellism", "source"] {
+            let content = format!("binary = \"tf\"\n{key} = 1\n");
+            std::fs::write(tmp.path().join("rug.toml"), content).unwrap();
+
+            let err = Config::load_with(tmp.path(), Some("tf")).unwrap_err();
+            let msg = format!("{err:#}");
+            for part in ["rug.toml", "line 2", &format!("`{key}`"), "`parallelism`"] {
+                assert!(msg.contains(part), "no {part} in: {msg}");
+            }
+            let (_, valid) = msg.split_once("expected").unwrap();
+            assert!(!valid.contains("source"), "offers `source`: {msg}");
+        }
+    }
+
+    /// Every documented key, so that none is refused by mistake.
+    #[test]
+    fn every_documented_key_is_accepted() {
+        let readme = include_str!("../README.md");
+        let (_, rest) = readme.split_once("```toml\n").unwrap();
+        let (example, _) = rest.split_once("```").unwrap();
+        let cfg: Config = toml::from_str(example).unwrap();
+        assert_eq!(cfg.binary, "tofu");
     }
 
     #[test]

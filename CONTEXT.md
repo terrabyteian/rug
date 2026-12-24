@@ -283,7 +283,7 @@ say so explicitly rather than drifting.
   `OutputLayout`). App tests need no terminal.
 - **Config lookup is bounded.** The `rug.toml` walk stops at the repo root or
   `$HOME`, and a malformed file is an error, never a silent fall-through to an
-  ancestor.
+  ancestor. An unknown key counts as malformed.
 - **Untrusted text never drives the terminal.** Task output, directory names,
   resource keys and lock holders are data. Every reading of output goes through
   `util::pieces`, module names are escaped in `Module::new`, and `ui::draw`
