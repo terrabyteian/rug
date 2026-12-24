@@ -240,9 +240,12 @@ row (`App::run_scope_indices`, `run_highlight_index`). The README calls it
 the status board.
 
 **Display task** — the task a board row shows for its module
-(`App::display_task_for`): the session's latest task for that path, else the
-newest non-terminal task in the engine, tagged `·prev`. A task `rug ctl`
-started is tagged `·ctl` after its command.
+(`App::display_task_for`): the one running there, else the last that ran, since
+the row's *first task* (`RunSession::first_task`). A queued task is only noted
+beside it (`apply +plan`) until it is its turn, and leaves no trace if it is
+cancelled before. A task from before the session is tagged `·prev`, one
+`rug ctl` started `·ctl` after its command. `TaskEngine::module_task` is the
+same rule without a session, for `rug ctl` and the Select screen.
 
 **Output pane** — the display task's lines under the board, ANSI-styled,
 optionally wrapped (`w`), fullscreen on `Enter`. Layout is in *char* indices

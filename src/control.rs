@@ -111,7 +111,8 @@ pub enum Command {
     },
 }
 
-/// Whose output to return: a task's, or a module's newest task's.
+/// Whose output to return: a task's, or that of the one a module is at
+/// (`ModuleInfo::task`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputOf {
@@ -176,8 +177,11 @@ pub struct ModulesInfo {
 pub struct ModuleInfo {
     pub name: String,
     pub path: String,
-    /// The module's newest task, if it has one.
+    /// The task running in the module, or else the last one that ran.
     pub task: Option<TaskInfo>,
+    /// The task waiting for `task` to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<TaskInfo>,
     /// The cached plan the next apply would use.
     pub plan: Option<PlanInfo>,
 }
@@ -543,7 +547,8 @@ fn modules(app: &App) -> ModulesInfo {
             .map(|m| ModuleInfo {
                 name: m.display_name.clone(),
                 path: m.path.to_string_lossy().into_owned(),
-                task: newest_task(app, &m.path).map(task_info),
+                task: app.engine.module_task(&m.path, 0).map(task_info),
+                queued: app.engine.queued_task(&m.path).map(task_info),
                 plan: plan_info(app, &m.path, &m.display_name),
             })
             .collect(),
@@ -580,7 +585,8 @@ fn output(app: &App, of: &OutputOf, tail: Option<usize>) -> Result<OutputInfo, R
                 .iter()
                 .find(|m| m.display_name == *name)
                 .ok_or_else(|| unknown_module(name))?;
-            newest_task(app, &module.path)
+            app.engine
+                .module_task(&module.path, 0)
                 .ok_or_else(|| Refusal::new("no_task", format!("nothing has run in {name}")))?
         }
     };
@@ -809,7 +815,7 @@ fn cancel(app: &mut App, ids: &[usize], requests: &[usize]) -> Result<CancelInfo
 fn show_module(app: &mut App, name: &str, now: Instant) -> Result<ShowInfo, Refusal> {
     let idx = resolve(app, std::slice::from_ref(&name.to_string()))?[0];
     let path = app.modules[idx].path.clone();
-    if newest_task(app, &path).is_none() {
+    if app.engine.module_task(&path, 0).is_none() {
         return Err(Refusal::new(
             "no_task",
             format!("nothing has run in {name}, so there is no output to show"),
@@ -821,7 +827,7 @@ fn show_module(app: &mut App, name: &str, now: Instant) -> Result<ShowInfo, Refu
     app.show_module(idx);
     let shown = app.display_task_for(&path).map(|(t, _)| t);
     let task = shown
-        .or_else(|| newest_task(app, &path))
+        .or_else(|| app.engine.module_task(&path, 0))
         .map(task_info)
         .ok_or_else(|| Refusal::new("internal", "the task went away"))?;
     Ok(ShowInfo { task })
@@ -911,16 +917,6 @@ fn unknown_module(name: &str) -> Refusal {
              `rug ctl refresh` picks up new ones"
         ),
     )
-}
-
-/// The latest task for a module, whichever session it belongs to. Ids only
-/// ever go up.
-fn newest_task<'a>(app: &'a App, path: &Path) -> Option<&'a Task> {
-    app.engine
-        .tasks
-        .iter()
-        .filter(|t| t.module_path == path)
-        .max_by_key(|t| t.id)
 }
 
 fn plan_info(app: &App, path: &Path, name: &str) -> Option<PlanInfo> {
@@ -1436,8 +1432,8 @@ mod tests {
         assert_eq!(rows(&app), [a_row, c_row, b_guest]);
         // `a` was already the user's: it stays a normal row, showing the
         // agent's task.
-        let session = app.session.as_ref().unwrap();
-        assert_eq!(session.latest_task[&app.modules[0].path], info.tasks[1].id);
+        let shown = app.display_task_for(&app.modules[0].path);
+        assert_eq!(shown.map(|(t, _)| t.id), Some(info.tasks[1].id));
         assert_eq!(app.run_scope_indices(), [0, 2]);
 
         // Marked, it is in scope like any other row.
@@ -1563,6 +1559,26 @@ mod tests {
         let info: CancelInfo = serde_json::from_value(ask(&mut app, cancel).unwrap()).unwrap();
         assert_eq!(info.tasks[0].status, TaskStatus::Cancelled);
         settle(&mut app).await;
+    }
+
+    /// A module is at the task that runs in it, and the one behind it is listed
+    /// beside it, not in its place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn modules_list_the_running_and_the_queued_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sh_app(dir.path(), &["a"], "echo planned");
+        let first = started(ask(&mut app, plan(&["a"]))).tasks[0].id;
+        let second = started(ask(&mut app, plan(&["a"]))).tasks[0].id;
+        let state = |app: &mut App| {
+            let answer = ask(app, Command::Modules).unwrap();
+            let info: ModulesInfo = serde_json::from_value(answer).unwrap();
+            let id = |t: &Option<TaskInfo>| t.as_ref().map(|t| t.id);
+            (id(&info.modules[0].task), id(&info.modules[0].queued))
+        };
+        assert_eq!(state(&mut app), (Some(first), Some(second)));
+        settle(&mut app).await;
+        assert_eq!(state(&mut app), (Some(second), None));
     }
 
     /// `show` moves the screen only when the user isn't in the middle of

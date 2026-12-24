@@ -289,9 +289,11 @@ impl BoardLayout {
             session
                 .modules
                 .iter()
-                .map(|m| match app.display_task_for(&m.path) {
-                    Some((t, _)) => command_group_len(t),
-                    None => "—".chars().count(),
+                .map(|m| {
+                    let shown = app.display_task_for(&m.path);
+                    let shown = shown.map_or(1, |(t, _)| command_group_len(t));
+                    let queued = app.engine.queued_task(&m.path);
+                    shown + queued.map_or(0, |t| queued_label(t).chars().count())
                 })
                 .max()
                 .unwrap_or(0)
@@ -324,6 +326,11 @@ fn command_group_len(t: &Task) -> usize {
         n += format!("\u{b7}T{}", t.targets.len()).chars().count();
     }
     n + CTL_TAG.chars().count() * usize::from(t.origin == Origin::Ctl)
+}
+
+/// ` +plan`: what runs in the module after the task its row shows.
+fn queued_label(t: &Task) -> String {
+    format!(" +{}", cmd_label(t))
 }
 
 /// Marks a task `rug ctl` started, after its command.
@@ -412,6 +419,7 @@ fn board_row(
 
     let task = display.map(|(t, _)| t);
     let is_prev = display.map(|(_, p)| p).unwrap_or(false);
+    let queued = app.engine.queued_task(&sm.path);
 
     let show_command = matches!(w, WidthTier::W1 | WidthTier::W2);
     let show_word = matches!(w, WidthTier::W1);
@@ -427,7 +435,7 @@ fn board_row(
         let cmd = task
             .map(|t| t.command.clone())
             .unwrap_or_else(|| "—".to_string());
-        let content_w = task.map(command_group_len).unwrap_or(cmd.chars().count());
+        let mut content_w = task.map(command_group_len).unwrap_or(cmd.chars().count());
         spans.push(Span::styled(format!("  {cmd}"), theme::command_text()));
         if let Some(t) = task {
             if !t.targets.is_empty() {
@@ -439,6 +447,10 @@ fn board_row(
             if t.origin == Origin::Ctl {
                 spans.push(Span::styled(CTL_TAG, theme::dim()));
             }
+        }
+        if let Some(label) = queued.map(queued_label) {
+            content_w += label.chars().count();
+            spans.push(Span::styled(label, theme::dim()));
         }
         let pad = layout.cmd_w.saturating_sub(content_w);
         if pad > 0 {
@@ -453,6 +465,11 @@ fn board_row(
     if show_word {
         spans.push(Span::styled(format!(" {word}"), style));
         status_content_w += 1 + word.chars().count();
+    }
+    // Where there is no room for the command.
+    if queued.is_some() && !show_command {
+        spans.push(Span::styled("+", theme::dim()));
+        status_content_w += 1;
     }
     let pad = layout.status_w.saturating_sub(status_content_w);
     if pad > 0 {

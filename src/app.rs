@@ -48,8 +48,13 @@ pub struct RunSession {
     pub selected: Vec<usize>,
     /// Anchor position for range-select on the board.
     pub select_anchor: Option<usize>,
-    /// Latest task id started by this session, per module path.
-    pub latest_task: HashMap<PathBuf, usize>,
+    /// The oldest task a module's row can show, by path. The row shows one
+    /// task out of this and all later ones (`TaskEngine::module_task`), so a
+    /// queued task can neither hide the running one nor make its result go
+    /// missing.
+    pub first_task: HashMap<PathBuf, usize>,
+    /// Tasks with a lower id were started before this session (`·prev`).
+    pub opened_at_task: usize,
     /// Output pane fills the whole window.
     pub fullscreen: bool,
     /// Display rows scrolled up from the tail; 0 = tail-follow.
@@ -75,7 +80,8 @@ impl RunSession {
             cursor: 0,
             selected: Vec::new(),
             select_anchor: None,
-            latest_task: HashMap::new(),
+            first_task: HashMap::new(),
+            opened_at_task: 0,
             fullscreen: false,
             output_scroll: 0,
             output_pin: None,
@@ -989,15 +995,11 @@ impl App {
         }
     }
 
-    /// Spinner frame + command for the newest non-terminal task on
-    /// `path`, if any. Used to draw a running indicator next to a module.
+    /// Spinner frame + command for the task running in `path`, if any. Used
+    /// to draw a running indicator next to a module.
     pub fn module_activity(&self, path: &Path) -> Option<(&'static str, String)> {
-        let task = self
-            .engine
-            .tasks
-            .iter()
-            .filter(|t| t.module_path == *path && !t.status.is_terminal())
-            .max_by_key(|t| t.id)?;
+        let task = self.engine.module_task(path, 0);
+        let task = task.filter(|t| !t.status.is_terminal())?;
         let frame = crate::ui::theme::spinner(self.spinner_tick);
         Some((frame, task.command.clone()))
     }
@@ -1057,8 +1059,26 @@ impl App {
             })
             .collect();
 
-        self.session = Some(RunSession::new(modules));
+        self.start_session(modules);
         self.screen = Screen::Run;
+    }
+
+    /// Replace the session with a new one. What is running in its modules goes
+    /// on their rows, and stays there when it is done.
+    fn start_session(&mut self, modules: Vec<SessionModule>) {
+        let mut session = RunSession::new(modules);
+        session.opened_at_task = self.engine.next_task_id();
+        for module in &session.modules {
+            if let Some(id) = self.running_task_id(&module.path) {
+                session.first_task.insert(module.path.clone(), id);
+            }
+        }
+        self.session = Some(session);
+    }
+
+    fn running_task_id(&self, path: &Path) -> Option<usize> {
+        let task = self.engine.module_task(path, 0);
+        task.filter(|t| !t.status.is_terminal()).map(|t| t.id)
     }
 
     /// Raw `app.modules` indices the next Run action should target: the board
@@ -1093,9 +1113,8 @@ impl App {
     }
 
     /// The task shown for `path` on the Run board, plus whether it is a
-    /// background task from a previous session (the `·prev` tag). Resolution:
-    /// this session's latest task for the path, else the newest non-terminal
-    /// task for it in the engine, else none (idle).
+    /// background task from a previous session (the `·prev` tag). The running
+    /// task goes before one queued behind it (`TaskEngine::module_task`).
     pub fn display_task_for(&self, path: &Path) -> Option<(&Task, bool)> {
         display_task(&self.engine, self.session.as_ref(), path)
     }
@@ -1312,8 +1331,8 @@ impl App {
         }
     }
 
-    /// Stage a cancel confirmation for the non-terminal display tasks of the
-    /// modules in `targets` (raw indices). No-op if none are active.
+    /// Stage a cancel confirmation for the active tasks of the modules in
+    /// `targets` (raw indices), running and queued. No-op if there are none.
     ///
     /// Tasks already cancelling are left out as long as anything else is
     /// active, so cancelling "the rest" never kills one that is still
@@ -1323,8 +1342,7 @@ impl App {
         let (cancelling, active): (Vec<&Task>, Vec<&Task>) = targets
             .iter()
             .filter_map(|&i| self.modules.get(i))
-            .filter_map(|m| self.display_task_for(&m.path))
-            .map(|(t, _)| t)
+            .flat_map(|m| self.engine.tasks.iter().filter(|t| t.module_path == m.path))
             .filter(|t| !t.status.is_terminal())
             .partition(|t| t.status == TaskStatus::Cancelling);
         let ids = |tasks: Vec<&Task>| tasks.iter().map(|t| t.id).collect::<Vec<_>>();
@@ -1591,34 +1609,29 @@ impl App {
         Some((n, running))
     }
 
-    /// Record the newest task id per module path into the session's
-    /// `latest_task` map (each module's display task on the Run board).
+    /// Put tasks the user started on the rows of their modules.
     pub fn record_session_tasks(&mut self, ids: &[usize]) {
-        if self.session.is_none() {
-            return;
+        for &id in ids {
+            self.record_task(id);
         }
-        let pairs: Vec<(PathBuf, usize)> = ids
-            .iter()
-            .filter_map(|&id| {
-                self.engine
-                    .tasks
-                    .iter()
-                    .find(|t| t.id == id)
-                    .map(|t| (t.module_path.clone(), id))
-            })
-            .collect();
-        if let Some(session) = self.session.as_mut() {
-            for (path, id) in pairs {
-                session.latest_task.insert(path, id);
-            }
+    }
+
+    /// Let a new task's row show it, once it is its turn.
+    fn record_task(&mut self, id: usize) {
+        if let (Some(task), Some(session)) = (self.engine.task(id), self.session.as_mut()) {
+            let path = task.module_path.clone();
+            session.first_task.entry(path).or_insert(id);
+            // A session made for this task is made after it.
+            session.opened_at_task = session.opened_at_task.min(id);
         }
     }
 
     /// Make an explorer-launched task first-class on the Run board: ensure the
-    /// module is part of a session and record the task as its latest. The
-    /// user stays where they are; Tab/Enter reach it as usual.
+    /// module is part of a session and record the task on its row. The user
+    /// stays where they are; Tab/Enter reach it as usual.
     fn record_explorer_task(&mut self, module_idx: usize, task_id: usize) {
-        self.join_session(module_idx, Some(task_id), false);
+        self.join_session(module_idx, false);
+        self.record_task(task_id);
     }
 
     /// Put tasks started through `rug ctl` on the Run board, without
@@ -1632,16 +1645,17 @@ impl App {
                 continue;
             };
             if let Some(idx) = self.modules.iter().position(|m| m.path == path) {
-                self.join_session(idx, Some(id), guest);
+                self.join_session(idx, guest);
+                self.record_task(id);
             }
         }
     }
 
-    /// Ensure a module is on the board and, given a task, that the row shows
-    /// it. With no session one is created holding just this module, as a
-    /// normal row whatever `guest` says. A module the session lacks is
-    /// appended, so existing cursor and selection indices stay valid.
-    fn join_session(&mut self, module_idx: usize, task_id: Option<usize>, guest: bool) {
+    /// Ensure a module is on the board. With no session one is created holding
+    /// just this module, as a normal row whatever `guest` says. A module the
+    /// session lacks is appended, so existing cursor and selection indices stay
+    /// valid.
+    fn join_session(&mut self, module_idx: usize, guest: bool) {
         let Some(module) = self.modules.get(module_idx) else {
             return;
         };
@@ -1651,20 +1665,19 @@ impl App {
             name: module.display_name.clone(),
             guest,
         };
-        let session = match self.session.as_mut() {
-            Some(session) => {
-                if !session.modules.iter().any(|m| m.path == row.path) {
-                    session.modules.push(row.clone());
-                }
-                session
-            }
-            None => self.session.insert(RunSession::new(vec![SessionModule {
+        let running = self.running_task_id(&row.path);
+        let Some(session) = self.session.as_mut() else {
+            self.start_session(vec![SessionModule {
                 guest: false,
-                ..row.clone()
-            }])),
+                ..row
+            }]);
+            return;
         };
-        if let Some(id) = task_id {
-            session.latest_task.insert(row.path, id);
+        if !session.modules.iter().any(|m| m.path == row.path) {
+            if let Some(id) = running {
+                session.first_task.insert(row.path.clone(), id);
+            }
+            session.modules.push(row);
         }
     }
 
@@ -1715,7 +1728,10 @@ impl App {
                 .map(|t| t.id)
                 .max();
             let guest = self.session.is_some();
-            self.join_session(module_idx, newest, guest);
+            self.join_session(module_idx, guest);
+            if let (Some(id), Some(session)) = (newest, self.session.as_mut()) {
+                session.first_task.entry(path.clone()).or_insert(id);
+            }
         }
         let Some(session) = self.session.as_mut() else {
             return;
@@ -1789,7 +1805,7 @@ impl App {
         session.selected = new_selected;
         session.cursor = cursor;
         session.select_anchor = None;
-        session.latest_task.retain(|p, _| index.contains_key(p));
+        session.first_task.retain(|p, _| index.contains_key(p));
 
         self.session = Some(session);
     }
@@ -3099,8 +3115,6 @@ pub const VIEW_QUIET: Duration = Duration::from_secs(2);
 
 /// Shared resolution behind `App::display_task_for`: the task shown for
 /// `path`, plus whether it is a background task from a previous session.
-/// Resolution: `session`'s latest task for the path, else the newest
-/// non-terminal task for it in `engine`, else none (idle).
 ///
 /// A free function (rather than an `&self` method) so callers that need a
 /// simultaneous `&mut` borrow of another `App` field — see
@@ -3110,19 +3124,9 @@ fn display_task<'a>(
     session: Option<&RunSession>,
     path: &Path,
 ) -> Option<(&'a Task, bool)> {
-    if let Some(s) = session {
-        if let Some(&id) = s.latest_task.get(path) {
-            if let Some(t) = engine.task(id) {
-                return Some((t, false));
-            }
-        }
-    }
-    engine
-        .tasks
-        .iter()
-        .filter(|t| t.module_path == *path && !t.status.is_terminal())
-        .max_by_key(|t| t.id)
-        .map(|t| (t, true))
+    let session = session?;
+    let task = engine.module_task(path, *session.first_task.get(path)?)?;
+    Some((task, task.id < session.opened_at_task))
 }
 
 #[cfg(test)]
@@ -3640,7 +3644,7 @@ mod tests {
         let session = app.session.as_ref().expect("session created");
         assert_eq!(session.modules.len(), 1);
         assert_eq!(session.modules[0].path, path);
-        assert_eq!(session.latest_task.get(&path), Some(&id));
+        assert_eq!(app.display_task_for(&path).map(|(t, _)| t.id), Some(id));
     }
 
     #[cfg(unix)]
@@ -3680,16 +3684,19 @@ mod tests {
             // Earlier cursor/selection indices remain valid after the append.
             assert_eq!(session.cursor, 0);
             assert_eq!(session.selected, vec![0]);
-            assert_eq!(session.latest_task.get(&m1), Some(&id));
+            let shown = app.display_task_for(&m1);
+            assert_eq!(shown.map(|(t, prev)| (t.id, prev)), Some((id, false)));
         }
 
         // Running an op on a module already in the session: no duplicate row,
-        // latest_task updated to the newest task.
+        // and the new task shows once it is its turn.
         stage_apply(&mut app);
         let id2 = app.engine.tasks.iter().max_by_key(|t| t.id).unwrap().id;
         let session = app.session.as_ref().unwrap();
         assert_eq!(session.modules.len(), 2, "module 1 not duplicated");
-        assert_eq!(session.latest_task.get(&m1), Some(&id2));
+        assert_eq!(app.display_task_for(&m1).map(|(t, _)| t.id), Some(id));
+        drain_engine(&mut app).await;
+        assert_eq!(app.display_task_for(&m1).map(|(t, _)| t.id), Some(id2));
     }
 
     #[cfg(unix)]
@@ -3742,7 +3749,7 @@ mod tests {
             cancel_handle: None,
             origin: Origin::User,
         });
-        app.session.as_mut().unwrap().latest_task.insert(path, id);
+        app.session.as_mut().unwrap().first_task.insert(path, id);
         app
     }
 
@@ -3968,8 +3975,8 @@ mod tests {
         let mut app = multi_module_app(3);
         app.multi_select = vec![0];
         app.enter_run();
-        app.join_session(1, None, true);
-        app.join_session(2, None, true);
+        app.join_session(1, true);
+        app.join_session(2, true);
         assert_eq!(app.run_scope_indices(), [0]);
         app.run_board_toggle_all();
         assert_eq!(app.run_scope_indices(), [0, 1, 2]);
@@ -4294,6 +4301,50 @@ mod tests {
         drain_engine(&mut app).await;
         assert_eq!(status(&app, 0), TaskStatus::Cancelled);
         assert_eq!(status(&app, 1), TaskStatus::Cancelled);
+    }
+
+    /// A queued task waits behind the running one on the row too, and `C`
+    /// reaches both. One cancelled before its turn leaves no trace on the row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_task_never_hides_the_running_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let trap = "trap 'exit 1' INT; echo ready; while :; do sleep 0.05; done";
+        let (mut app, running) = sh_app_running(dir.path().to_path_buf(), trap).await;
+        app.multi_select = vec![0];
+        app.enter_run();
+        let path = app.modules[0].path.clone();
+        let shown = |app: &App| app.display_task_for(&path).map(|(t, prev)| (t.id, prev));
+        let push = |app: &mut App, script: &str| {
+            let ids = app.enqueue_command("-c", vec![script.to_string()], &[0], Origin::User);
+            app.record_session_tasks(&ids);
+            ids[0]
+        };
+        assert_eq!(shown(&app), Some((running, true)));
+
+        let queued = push(&mut app, "echo two");
+        assert_eq!(shown(&app), Some((running, true)));
+        assert_eq!(app.engine.queued_task(&path).map(|t| t.id), Some(queued));
+
+        // Only the queued one goes: the running one is still there to cancel.
+        app.engine.cancel_task(queued);
+        assert_eq!(shown(&app), Some((running, true)));
+        let queued = push(&mut app, "echo three");
+        app.request_cancel_run_scope(&[0]);
+        assert!(matches!(&app.modal, Some(Modal::CancelTasks(v)) if *v == [running, queued]));
+        app.cancel_staged_tasks();
+        drain_engine(&mut app).await;
+        // What ran stays on the row, even though it is from before the session.
+        assert_eq!(shown(&app), Some((running, true)));
+        assert_eq!(
+            app.engine.task(queued).unwrap().status,
+            TaskStatus::Cancelled
+        );
+
+        let next = push(&mut app, "echo four");
+        assert_eq!(shown(&app), Some((next, false)));
+        drain_engine(&mut app).await;
+        assert_eq!(shown(&app), Some((next, false)));
     }
 
     /// A task cancelled some other way while the dialog was up must not be

@@ -106,6 +106,10 @@ terraform shuts down gracefully and releases its state lock.
 
 *Cancelling only the marked task: the other two run to completion.*
 
+One task runs per module at a time, and one more can wait behind it. The row
+shows the running one until it is done, with what comes next beside it:
+`apply +plan` (just `+` in a narrow terminal).
+
 ### Apply the exact plan you reviewed
 
 A successful plan is saved per module and badged `P:{age}`. Apply consumes that
@@ -389,7 +393,7 @@ To remove the skill, delete those `rug` directories.
 ```sh
 rug ctl modules                      # module names, latest tasks, cached plans
 rug ctl plan platform/networking platform/networking/subnets --show --wait
-rug ctl output platform/networking   # what the module's latest task printed
+rug ctl output platform/networking   # what the module's task printed
 rug ctl apply 1 --wait               # ask you to apply plan 1, and wait for it
 ```
 
@@ -397,7 +401,7 @@ rug ctl apply 1 --wait               # ask you to apply plan 1, and wait for it
 |---|---|
 | `ready` | Wait until a rug for this project is open (`--timeout`, 10 seconds by default) |
 | `status` | Show the active tasks, cached plans and open requests, with their ids |
-| `modules` | List the modules, each with its latest task and cached plan |
+| `modules` | List the modules, each with the task running there or else the last one that ran, the task queued behind it, and the cached plan |
 | `refresh` | Look for modules again, as `r` does, and print which were added or removed |
 | `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
 | `wait <id>…` | Wait for tasks to finish, or for you to answer requests and for what they start. `--timeout` stops the waiting, nothing else |
@@ -651,7 +655,7 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 | `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked; a `+` [guest row](#agent-control) only if marked) |
 | `I` / `P` / `A` / `D` | Same, highlighted row only |
 | `u` / `U` | Init `-upgrade` / force-unlock |
-| `C` | Cancel active tasks in scope; once all are cancelling, offer to kill them |
+| `C` | Cancel the running and queued tasks in scope; once all are cancelling, offer to kill them |
 | `x` | Clear completed task history |
 | Mouse drag | Select output text (copied to clipboard on release) |
 | Mouse click | Move the board cursor to that row / clear the current text selection |

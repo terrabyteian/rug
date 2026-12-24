@@ -264,6 +264,9 @@ in the same command still count, and their plans are kept.
 - `user_plan` means the user made that module's plan. **Ask them before you use
   `--replace`**: they may have reviewed it.
 - `busy` means the module already has a task waiting. Wait, then try again.
+- In a module where something is running, your task waits behind it. `modules` then
+  lists the running task followed by `[then task 12 …]`, and `output` with the
+  module's name prints the running one, so use your task's id.
 - `--show` puts the first module on the user's screen. If they are busy there,
   rug leaves it alone and prints `not shown`. The plan runs anyway, so don't keep
   trying.
