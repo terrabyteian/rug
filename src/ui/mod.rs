@@ -1002,6 +1002,8 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("Space", "toggle subset"),
     ("Ctrl+Space", "range select"),
     ("* / c", "all / clear subset"),
+    ("!", "mark failed"),
+    ("f / F", "next / prev failed"),
     ("i / p", "init / plan"),
     ("a / d", "apply / destroy"),
     ("u / U", "upgrade / unlock"),

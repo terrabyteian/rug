@@ -746,6 +746,9 @@ fn render_run_keybar(f: &mut Frame, area: Rect, app: &App) {
         ("i", "init"),
         ("d", "destroy"),
     ]);
+    if !app.run_failed_rows().is_empty() {
+        hints.push(("f/F", "failed"));
+    }
     hints.extend([
         ("space", "subset"),
         ("C", "cancel"),
@@ -842,6 +845,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
             app.run_move_cursor(n);
         }
 
+        KeyCode::Char('f') => app.run_move_to_failed(false),
+        KeyCode::Char('F') => app.run_move_to_failed(true),
+
         // Output scroll.
         KeyCode::PageDown => {
             app.run_scroll_output(-(app.viewport.output.max(1) as i32));
@@ -859,6 +865,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
             }
         }
         KeyCode::Char('*') => app.run_board_toggle_all(),
+        KeyCode::Char('!') => app.run_board_mark_failed(),
         KeyCode::Char('c') => app.run_board_clear(),
 
         // Fullscreen output.
