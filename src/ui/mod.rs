@@ -3667,7 +3667,7 @@ mod tests {
         );
 
         // Scrolled back to the tail, the marker line is visible again.
-        app.session.as_mut().unwrap().output_scroll = 0;
+        app.run_scroll_to_bottom();
         let s = render_to_string(&mut app, 40, 30);
         assert!(
             s.contains(marker),
@@ -4973,6 +4973,116 @@ mod tests {
         l.type_burst("o");
         l.pass().unwrap();
         assert!(l.app.modal.is_none());
+    }
+
+    // ── Holding the output still ─────────────────────────────────────────────
+
+    /// A running task with output `row 0`, `row 1`, …, each wide enough to wrap
+    /// at 80 columns, drawn once.
+    fn streaming_app(wrap: bool, fullscreen: bool) -> App {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, Vec::new());
+        let s = app.session.as_mut().unwrap();
+        (s.output_wrap, s.fullscreen) = (wrap, fullscreen);
+        stream(&mut app, 100);
+        draw_at(&mut app, 80, 24);
+        app
+    }
+
+    fn stream(app: &mut App, n: usize) {
+        let output = &mut app.engine.tasks.last_mut().unwrap().output_lines;
+        let from = output.len();
+        output.extend((from..from + n).map(|i| format!("row {i} {}", "x".repeat(90))));
+    }
+
+    /// The output pane's rows as drawn now.
+    fn pane(app: &mut App) -> Vec<String> {
+        let screen = render_to_string(app, 80, 24);
+        let vp = app.viewport;
+        let rows = screen.lines().skip(vp.output_top as usize);
+        rows.take(vp.output as usize).map(String::from).collect()
+    }
+
+    fn follows(app: &mut App) -> bool {
+        stream(app, 1);
+        let newest = app.engine.tasks.last().unwrap().output_lines.len() - 1;
+        pane(app).concat().contains(&format!("row {newest} "))
+    }
+
+    /// Text the user scrolled up to must not slide away under them, however
+    /// they got there, until they scroll back to the end.
+    #[test]
+    fn a_scrolled_pane_stays_put_while_output_streams() {
+        for (wrap, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = streaming_app(wrap, fullscreen);
+            assert!(follows(&mut app));
+            let scrolls: [fn(&mut App); 4] = [
+                |app| assert!(app.run_scroll_output(1)),
+                |app| assert!(app.run_scroll_output(app.viewport.output as i32)),
+                |app| {
+                    let y = app.viewport.output_top + 1;
+                    handle_mouse(app, left_mouse(MouseEventKind::ScrollUp, 5, y));
+                },
+                App::run_scroll_to_top,
+            ];
+            for (i, scroll) in scrolls.into_iter().enumerate() {
+                scroll(&mut app);
+                let shown = pane(&mut app);
+                for _ in 0..3 {
+                    stream(&mut app, 25);
+                    assert_eq!(pane(&mut app), shown, "{i} wrap {wrap} full {fullscreen}");
+                }
+            }
+            app.run_scroll_output(-100_000);
+            assert!(follows(&mut app));
+        }
+    }
+
+    /// A new task in the row, and another row, start at the tail.
+    #[test]
+    fn a_new_task_is_followed_after_scrolling() {
+        let mut app = streaming_app(false, false);
+        app.run_scroll_to_top();
+        draw_at(&mut app, 80, 24);
+        attach_output(&mut app, Vec::new());
+        stream(&mut app, 50);
+        assert!(follows(&mut app));
+    }
+
+    /// Text being selected stays under the mouse while output arrives, also at
+    /// the tail, and the pane follows again when the selection goes. A click
+    /// that selects nothing leaves it following.
+    #[test]
+    fn selecting_holds_the_pane_still() {
+        for scrolled in [false, true] {
+            let mut app = streaming_app(false, false);
+            if scrolled {
+                app.run_scroll_output(5);
+            }
+            let shown = pane(&mut app);
+            let y = app.viewport.output_top + 2;
+            let mouse = |app: &mut App, kind: fn(MouseButton) -> MouseEventKind, x| {
+                handle_mouse(app, left_mouse(kind(MouseButton::Left), x, y));
+                stream(app, 10);
+                assert_eq!(pane(app), shown);
+            };
+            mouse(&mut app, MouseEventKind::Down, 0);
+            mouse(&mut app, MouseEventKind::Drag, 3);
+            mouse(&mut app, MouseEventKind::Drag, 6);
+            mouse(&mut app, MouseEventKind::Up, 6);
+            let text = app.run_selected_text().unwrap();
+            assert_eq!(text, shown[2][..6]);
+
+            app.run_clear_selection();
+            assert_eq!(follows(&mut app), !scrolled);
+            app.run_scroll_to_bottom();
+            draw_at(&mut app, 80, 24);
+            for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+                handle_mouse(&mut app, left_mouse(kind(MouseButton::Left), 1, y));
+            }
+            assert!(follows(&mut app));
+        }
     }
 
     // ── Output search ────────────────────────────────────────────────────────

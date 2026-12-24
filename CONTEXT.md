@@ -243,9 +243,9 @@ extended as output is appended, never recomputed per frame.
 _Avoid_: filter (that hides rows; a search hides nothing).
 
 **Pin** — the content the output pane is held on while output arrives
-(`output_search::OutputPin`), set by a jump to a match. Without one the pane is
-placed by rows from the tail (`RunSession::output_scroll`). Scrolling moves the
-pin, reaching the end drops it.
+(`output_search::OutputPin`), set by scrolling up, by a jump to a match, and for
+as long as text is selected. Without one the pane follows the tail. Scrolling
+moves the pin, reaching the end drops it, and so does a new display task.
 
 **Selection** — a drag over the output pane (`app::OutputSelection`). A press
 only arms a `PendingSel`; a drag materializes it; release copies (native

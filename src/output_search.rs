@@ -1,5 +1,6 @@
 //! Search in the output pane (`/` on the Run screen), and holding the pane
-//! still on the match it jumped to.
+//! still while output arrives: on a match, where the user scrolled to, or under
+//! a text selection.
 //!
 //! Matches are char ranges into the ANSI-stripped line, the same coordinates
 //! `ui::output_layout` lays rows out in and `SelPos` uses, so they stay valid
@@ -29,6 +30,9 @@ pub struct OutputPin {
     /// Pane row `pos` is held at. `None` until the next draw brings it into
     /// view, which knows the pane's real size.
     pub row: Option<usize>,
+    /// Only there so that text being selected stays under the mouse: the pane
+    /// follows the output again once the selection is gone.
+    pub selecting: bool,
 }
 
 /// The query, and where it occurs in the display task's output. It belongs to
@@ -237,6 +241,7 @@ impl App {
                     ch: m.chars.start,
                 },
                 row: None,
+                selecting: false,
             });
         }
     }
@@ -252,19 +257,17 @@ impl App {
         (line(first), line(last))
     }
 
-    /// Keep a pinned pane where a manual scroll just put it. Scrolling `down`
-    /// to the end follows the output again. Without a pin there is nothing to
-    /// do: plain scrolling stays relative to the tail.
-    pub fn repin_output(&mut self, down: bool) {
+    /// Pin the pane to what a manual scroll or the start of a selection has it
+    /// show, or let it follow the output if it is at the end: scrolled `down`
+    /// there, or never away from it.
+    pub fn pin_output(&mut self, down: bool) {
         let Some(s) = self.session.as_ref() else {
             return;
         };
-        let Some(mut pin) = s.output_pin else {
-            return;
-        };
-        let pin = if down && s.output_scroll == 0 {
-            None
-        } else {
+        let was_following = s.output_pin.is_none_or(|pin| pin.selecting);
+        let following = s.output_scroll == 0 && (down || was_following);
+        let selecting = s.selection.is_some() || s.pending_sel.is_some();
+        let pin = (!following || selecting).then(|| {
             let height = self.viewport.output as usize;
             let total = self.output_layout.total_rows();
             let first = total.saturating_sub(height + s.output_scroll);
@@ -274,11 +277,16 @@ impl App {
                 self.output_layout.row_ranges(line, &text)
             });
             let row = rows.and_then(|rows| rows.get(row_in_line).cloned());
-            let ch = row.map_or(0, |row| row.start);
-            pin.pos = SelPos { line, ch };
-            pin.row = Some(0);
-            Some(pin)
-        };
+            OutputPin {
+                task: self.run_display_task_id(),
+                pos: SelPos {
+                    line,
+                    ch: row.map_or(0, |row| row.start),
+                },
+                row: Some(0),
+                selecting: following,
+            }
+        });
         if let Some(s) = self.session.as_mut() {
             s.output_pin = pin;
         }
