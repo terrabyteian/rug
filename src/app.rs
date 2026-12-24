@@ -1688,11 +1688,12 @@ impl App {
     }
 
     /// Make an explorer-launched task first-class on the Run board: ensure the
-    /// module is part of a session and record the task on its row. The user
-    /// stays where they are; Tab/Enter reach it as usual.
+    /// module is part of a session and record the task on its row, like any
+    /// other the user starts. The user stays where they are; Tab/Enter reach it
+    /// as usual.
     fn record_explorer_task(&mut self, module_idx: usize, task_id: usize) {
         self.join_session(module_idx, false);
-        self.record_task(task_id);
+        self.record_session_tasks(&[task_id]);
     }
 
     /// Put tasks started through `rug ctl` on the Run board, without
@@ -2868,10 +2869,10 @@ impl App {
                     None,
                     Origin::User,
                 );
-                self.record_explorer_task(module_idx, task_id);
                 (task_id, label)
             }
         };
+        self.record_explorer_task(module_idx, running.0);
         if let Some(explorer) = self.state_explorer.as_mut() {
             explorer.pending_op = Some(PendingOp {
                 kind,
@@ -2889,7 +2890,7 @@ impl App {
     fn push_op_task(&mut self, module_idx: usize, kind: ExplorerOpKind, addr: &str) -> usize {
         let mut args: Vec<String> = kind.pre_args().iter().map(|s| s.to_string()).collect();
         args.push(addr.to_string());
-        let task_id = self.push_task_for(
+        self.push_task_for(
             module_idx,
             kind.command(),
             args,
@@ -2897,9 +2898,7 @@ impl App {
             vec![addr.to_string()],
             None,
             Origin::User,
-        );
-        self.record_explorer_task(module_idx, task_id);
-        task_id
+        )
     }
 
     /// Move the pending explorer operation on once its task has ended: start
@@ -2934,6 +2933,8 @@ impl App {
             let next = pending.queue.remove(0);
             let kind = pending.kind;
             let task_id = self.push_op_task(module_idx, kind, &next);
+            // Not a new start: a failure of an address before stays on the row.
+            self.record_task(task_id);
             let explorer = self.state_explorer.as_mut();
             if let Some(pending) = explorer.and_then(|e| e.pending_op.as_mut()) {
                 pending.running = (task_id, next);
@@ -3807,6 +3808,65 @@ mod tests {
         assert_eq!(app.engine.task(id).unwrap().command, "destroy");
         drain_engine(&mut app).await;
         assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Success);
+    }
+
+    /// The user starts explorer operations too, so one that need not wait clears
+    /// an earlier failure off the row. It is one start however many addresses it
+    /// has: a failure of one stays when the next takes the row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_explorer_op_begins_its_row_anew_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_path_buf();
+        let mut app = echo_app_at(path.clone());
+        app.engine = TaskEngine::new("sh".to_string(), 1);
+        app.enter_run();
+        // `sh taint r.a` runs the file `taint` in the module's directory.
+        std::fs::write(path.join("destroy"), "exit 1").unwrap();
+        std::fs::write(path.join("plan"), "until [ -e go ]; do sleep 0.01; done").unwrap();
+        std::fs::write(path.join("taint"), "[ $1 != r.a ]").unwrap();
+        let failure = |app: &App| {
+            let failed = app.earlier_failure(&path);
+            failed.map(|t| (t.command.clone(), t.targets.clone()))
+        };
+        let destroy = ("destroy".to_string(), vec![]);
+        let taint = ("taint".to_string(), vec!["r.a".to_string()]);
+        let start = |app: &mut App, command: &str, origin: Origin| {
+            let ids = app.enqueue_command(command, vec![], &[0], origin);
+            app.record_ctl_tasks(&ids);
+        };
+        let op = |app: &mut App| {
+            let mut explorer = explorer_with(&["r.a", "r.b"]);
+            explorer.multi_select = vec![0, 1];
+            app.state_explorer = Some(explorer);
+            app.request_op_confirm(ExplorerOpKind::Taint);
+            app.start_op();
+        };
+
+        // It waits behind the plan, so the failure from before that stays.
+        start(&mut app, "destroy", Origin::Ctl);
+        start(&mut app, "plan", Origin::Ctl);
+        while app.engine.has_queued(&path) {
+            app.drain_events();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(failure(&app), Some(destroy.clone()));
+        op(&mut app);
+        assert_eq!(failure(&app), Some(destroy.clone()));
+        std::fs::write(path.join("go"), "").unwrap();
+        op_entries(&mut app).await;
+        assert_eq!(failure(&app), Some(taint.clone()), "the later one");
+
+        start(&mut app, "destroy", Origin::Ctl);
+        start(&mut app, "plan", Origin::Ctl);
+        drain_engine(&mut app).await;
+        assert_eq!(failure(&app), Some(destroy));
+        op(&mut app);
+        assert_eq!(failure(&app), None);
+        op_entries(&mut app).await;
+        let shown = app.display_task_for(&path).unwrap().0;
+        assert_eq!(shown.targets, ["r.b"]);
+        assert_eq!(failure(&app), Some(taint));
     }
 
     // ── Explorer tasks become first-class on the Run board ────────
