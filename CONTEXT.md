@@ -112,11 +112,12 @@ ignored.
 
 **Resource counts** — the add/change/destroy/import/forget numbers parsed from
 a task's `Plan:` / `Apply complete!` / `Destroy complete!` / `No changes.`
-summary line (`task::ResourceCounts`). The last summary line seen wins. An
+summary line (`task::ResourceCounts`). The first summary line counts, and for an
+apply or destroy the first one that says what it did (`Task::read_counts`); later
+ones are quoted from output values or warnings. An
 apply or destroy that ends without its own summary line loses the counts of its
 `Plan:` line: they are not what it did. A plan
-that only changes outputs has no such line and reads *outputs only*, unless
-there were numbers too.
+that only changes outputs has no such line and reads *outputs only*.
 
 **Plan cache** — the per-module-path, in-session store of successful plans
 (`plan_cache::PlanCache`). A plan is registered when its task succeeds and

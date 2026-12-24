@@ -68,6 +68,9 @@ pub struct ResourceCounts {
     /// Not sent to `rug ctl`, which only ever gets counts that have one.
     #[serde(skip_serializing, default = "summary_seen")]
     pub has_summary: bool,
+    /// They say what an apply or destroy did, not what is planned.
+    #[serde(skip)]
+    pub applied: bool,
 }
 
 fn summary_seen() -> bool {
@@ -100,6 +103,7 @@ impl ResourceCounts {
             no_changes,
             outputs_only: !no_changes && counts.iter().all(|c| c.no_changes || c.outputs_only),
             has_summary: true,
+            applied: counts.iter().all(|c| c.applied),
         })
     }
 }
@@ -111,12 +115,6 @@ const APPLIED: [&str; 2] = [
     "Destroy complete! Resources: ",
 ];
 
-/// Whether this output line is the summary of a finished apply or destroy.
-pub fn is_applied_summary(line: &str) -> bool {
-    let clean = strip_ansi(line);
-    APPLIED.iter().any(|p| clean.starts_with(p))
-}
-
 /// Try to extract resource operation counts from a single output line.
 ///
 /// Handles:
@@ -127,11 +125,15 @@ pub fn is_applied_summary(line: &str) -> bool {
 ///   "Apply complete! Resources: N added, N changed, N destroyed[, ...]."
 ///   "Destroy complete! Resources: N destroyed."
 ///
-/// Returns `None` if the line is not a recognised summary line.
-/// Later lines overwrite earlier ones so the last summary in the output wins.
+/// Returns `None` if the line is not a recognised summary line. One that is can
+/// still be quoted from a value: `Task::read_counts` decides which one counts.
 pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
     // terraform starts every summary in the first column. An indented one is
-    // the text of some resource or output value in the plan.
+    // the text of some resource or output value in the plan. A carriage return
+    // in such a value would hide the indentation, and no summary has one.
+    if line.trim_end().contains('\r') {
+        return None;
+    }
     let clean = strip_ansi(line).trim_end().to_string();
 
     if clean.starts_with("No changes.") {
@@ -153,8 +155,12 @@ pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
         });
     }
 
-    // "Plan: N to add, N to change, N to destroy[, ...]."
-    if let Some(rest) = clean.strip_prefix("Plan: ") {
+    // "Plan: N to add, N to change, N to destroy[, ...].", always all three.
+    let plan = clean.strip_prefix("Plan: ").filter(|rest| {
+        let mut verbs = [" to add", " to change", " to destroy"].iter();
+        verbs.all(|verb| rest.contains(verb))
+    });
+    if let Some(rest) = plan {
         let mut counts = parse_segment(rest, "to");
         counts.has_summary = true;
         return Some(counts);
@@ -165,6 +171,7 @@ pub fn parse_counts_from_line(line: &str) -> Option<ResourceCounts> {
     if let Some(rest) = APPLIED.iter().find_map(|p| clean.strip_prefix(p)) {
         let mut counts = parse_segment(rest, "");
         counts.has_summary = true;
+        counts.applied = true;
         return Some(counts);
     }
 
@@ -271,7 +278,8 @@ pub struct Task {
     /// bytes reclaimed) once the task reaches a terminal state.
     pub apply_plan: Option<PlanHandle>,
     /// Resource operation counts parsed from the plan/apply/destroy summary line.
-    /// None until a summary line has been seen in the task output.
+    /// None until a summary line has been seen in the task output. Set by
+    /// `read_counts`.
     pub resource_counts: Option<ResourceCounts>,
     /// Handle for gracefully cancelling the spawned task (SIGINT → SIGKILL).
     /// None for tasks that are still in the module queue (not yet spawned).
@@ -294,6 +302,31 @@ impl Task {
             }
             "state" | "taint" => true,
             _ => false,
+        }
+    }
+
+    /// Take the resource counts from `line`, the next one of the output, if it
+    /// is the command's own summary.
+    ///
+    /// The first summary is, and an apply or destroy prints a second one when it
+    /// is done. Whatever looks like one after that is quoted: the output values
+    /// below `Apply complete!` start in the first column, and so does a warning
+    /// below `Plan:` if there is no colour.
+    pub fn read_counts(&mut self, line: &str) {
+        let applies = match self.command.as_str() {
+            "plan" => false,
+            "apply" | "destroy" => true,
+            _ => return,
+        };
+        let Some(counts) = parse_counts_from_line(line) else {
+            return;
+        };
+        let is_own = match &self.resource_counts {
+            None => applies || !counts.applied,
+            Some(before) => applies && counts.applied && !before.applied,
+        };
+        if is_own {
+            self.resource_counts = Some(counts);
         }
     }
 
@@ -467,8 +500,16 @@ mod tests {
     /// not replace what it says is destroyed.
     #[test]
     fn a_summary_quoted_in_a_value_is_not_one() {
-        assert!(parse_counts_from_line("        Plan: 1 to add, 0 to change.").is_none());
-        assert!(parse_counts_from_line("        No changes.").is_none());
+        for line in [
+            "        Plan: 1 to add, 0 to change, 0 to destroy.",
+            "        No changes.",
+            // The terminal overwrites the indentation, and so does `strip_ansi`.
+            "        x\rNo changes. Nothing to see.",
+            "        \rPlan: 1 to add, 0 to change, 0 to destroy.\r",
+            "Plan: 9 to add later",
+        ] {
+            assert!(parse_counts_from_line(line).is_none(), "{line:?}");
+        }
     }
 
     /// Terraform 1.14 adds its actions to the summary line. They are not
