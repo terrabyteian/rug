@@ -524,10 +524,10 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                     app.resource_detail_scroll(-1);
                 }
                 KeyCode::PageDown => {
-                    app.resource_detail_scroll(app.viewport.explorer.max(1) as i32);
+                    app.resource_detail_scroll(explorer_page(app));
                 }
                 KeyCode::PageUp => {
-                    app.resource_detail_scroll(-(app.viewport.explorer.max(1) as i32));
+                    app.resource_detail_scroll(-explorer_page(app));
                 }
                 KeyCode::Char('g') => {
                     app.resource_detail_go_first();
@@ -573,10 +573,10 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                     app.state_explorer_move(-1);
                 }
                 KeyCode::PageDown => {
-                    app.state_explorer_move(app.viewport.explorer.max(1) as i32);
+                    app.state_explorer_move(explorer_page(app));
                 }
                 KeyCode::PageUp => {
-                    app.state_explorer_move(-(app.viewport.explorer.max(1) as i32));
+                    app.state_explorer_move(-explorer_page(app));
                 }
                 KeyCode::Char('g') => {
                     app.state_explorer_go_first();
@@ -926,7 +926,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
 
     // State explorer (list or detail) takes over the full window.
     if app.state_explorer.is_some() {
-        app.viewport.explorer = area.height.saturating_sub(7);
+        app.viewport.explorer = area.height;
         let spinner = theme::spinner(app.spinner_tick);
         if let Some(explorer) = &app.state_explorer {
             render_state_explorer(f, area, explorer, spinner);
@@ -2000,6 +2000,44 @@ fn render_quit_wait(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &A
     .render(f, area);
 }
 
+/// Whether the explorer list says how many resources match: when a filter is on
+/// and there is height to spare for it.
+fn shows_match_counter(explorer: &crate::app::StateExplorer, height: u16) -> bool {
+    !explorer.filter.is_empty() && height >= 15
+}
+
+/// Rows of the explorer list in a window `height` high. Everything around the
+/// list is accounted for, so the cursor row and the "more" markers never push
+/// the key hints out: 2 border + 1 blank top + 2 markers + 1 blank before the
+/// hints + 1 hints, and 2 for the match counter.
+fn explorer_list_rows(explorer: &crate::app::StateExplorer, height: u16) -> usize {
+    let reserved = if shows_match_counter(explorer, height) {
+        9
+    } else {
+        7
+    };
+    height.saturating_sub(reserved).max(1) as usize
+}
+
+/// JSON lines of the resource detail in a window `height` high. Reserved: 2
+/// border + 1 blank + 1 address + 1 separator + 2 markers + 1 blank + 1 hint.
+fn detail_rows(height: u16) -> usize {
+    height.saturating_sub(9).max(1) as usize
+}
+
+/// How far `PgUp` / `PgDn` move in the state explorer: the rows on screen, by
+/// the same count the draw pass uses, so that no row is passed over unseen.
+fn explorer_page(app: &App) -> i32 {
+    let height = app.viewport.explorer;
+    app.state_explorer.as_ref().map_or(1, |explorer| {
+        if explorer.detail_view.is_some() {
+            detail_rows(height) as i32
+        } else {
+            explorer_list_rows(explorer, height) as i32
+        }
+    })
+}
+
 fn render_state_explorer(
     f: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
@@ -2020,13 +2058,8 @@ fn render_state_explorer(
         widgets::Paragraph,
     };
 
-    // Everything below the list is accounted for, so the cursor row and the
-    // "more" markers never push the key hints out: 2 border + 1 blank top +
-    // 2 markers + 1 blank before the hints + 1 hints, and 2 for the counter
-    // when a filter is on and there is height to spare for it.
-    let show_counter = !explorer.filter.is_empty() && area.height >= 15;
-    let reserved = if show_counter { 9 } else { 7 };
-    let max_resource_rows = area.height.saturating_sub(reserved).max(1) as usize;
+    let show_counter = shows_match_counter(explorer, area.height);
+    let max_resource_rows = explorer_list_rows(explorer, area.height);
     // Inner width of the bordered block — `theme::cursor_row` pads to this so the
     // selected row's bar spans the popup instead of stopping at the text.
     let inner_width = area.width.saturating_sub(2);
@@ -2308,9 +2341,7 @@ fn render_resource_detail(
         widgets::Paragraph,
     };
 
-    // Reserve: 2 border + 1 blank + 1 address + 1 separator + 2 markers + 1 blank
-    // + 1 hint.
-    let max_body_rows = area.height.saturating_sub(9).max(1) as usize;
+    let max_body_rows = detail_rows(area.height);
     // Separator fills the inner width (area minus 2 for borders, minus 2 for padding).
     let sep_width = (area.width as usize).saturating_sub(4);
 
@@ -5345,6 +5376,70 @@ mod tests {
             let s = render_to_string(&mut app, w, h);
             assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
             assert!(s.contains("/null"), "filter missing at {w}×{h}\n{s}");
+        }
+    }
+
+    /// Paging through the explorer from end to end puts every row on screen, in
+    /// the list, the filtered list and a resource's attributes, both ways and at
+    /// every size. A page used to be longer than what the last two show.
+    #[test]
+    fn explorer_pages_skip_no_row() {
+        const ROWS: usize = 100;
+        fn unseen(app: &mut App, page: KeyCode, needle: &str, w: u16, h: u16) -> Vec<usize> {
+            let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut seen = String::new();
+            // One row a page at the smallest size, and the JSON has a few lines of
+            // its own around the rows.
+            for _ in 0..ROWS + 10 {
+                term.draw(|f| draw(f, app)).unwrap();
+                for (i, cell) in term.backend().buffer().content.iter().enumerate() {
+                    if i % w as usize == 0 {
+                        seen.push('\n');
+                    }
+                    seen.push_str(cell.symbol());
+                }
+                handle_key_event(&term, app, event::KeyEvent::new(page, KeyModifiers::NONE));
+            }
+            (0..ROWS)
+                .filter(|i| !seen.contains(&format!("{needle}{i:03}")))
+                .collect()
+        }
+
+        let mut app = demo_explorer_app();
+        app.state_explorer.as_mut().unwrap().content = crate::state::StateContent::Resources(
+            (0..ROWS)
+                .map(|i| crate::state::StateResource {
+                    address: format!("null_resource.r{i:03}"),
+                    instance: serde_json::json!({
+                        "attributes": (0..ROWS)
+                            .map(|n| (format!("line{n:03}"), n.into()))
+                            .collect::<serde_json::Map<_, _>>()
+                    }),
+                })
+                .collect(),
+        );
+        let sizes = (layout::MIN_H..=17).map(|h| (layout::MIN_W, h));
+        for (w, h) in sizes.chain(SIZES.iter().copied()) {
+            for filter in ["", "null"] {
+                app.state_explorer.as_mut().unwrap().filter = filter.to_string();
+                app.state_explorer_go_first();
+                for page in [KeyCode::PageDown, KeyCode::PageUp] {
+                    let unseen = unseen(&mut app, page, "null_resource.r", w, h);
+                    assert!(
+                        unseen.is_empty(),
+                        "{page} in the list, filter {filter:?}, at {w}×{h} skips {unseen:?}"
+                    );
+                }
+            }
+            app.open_resource_detail();
+            for page in [KeyCode::PageDown, KeyCode::PageUp] {
+                let unseen = unseen(&mut app, page, "line", w, h);
+                assert!(
+                    unseen.is_empty(),
+                    "{page} in the attributes at {w}×{h} skips {unseen:?}"
+                );
+            }
+            app.close_resource_detail();
         }
     }
 

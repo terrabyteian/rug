@@ -502,7 +502,8 @@ pub struct ViewportHeights {
     pub list: u16,
     /// Run output pane height (for page navigation).
     pub output: u16,
-    /// State explorer viewport height (for page navigation).
+    /// State explorer window height (for page navigation). How many rows that
+    /// shows depends on the view: see `ui::explorer_page`.
     pub explorer: u16,
     /// Run board list height (for page navigation).
     pub board: u16,
