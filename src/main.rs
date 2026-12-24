@@ -344,7 +344,8 @@ fn format_duration(d: Option<Duration>) -> String {
 }
 
 /// `+add ~change -destroy`, then any import/forget as `, N import`. A plan
-/// with nothing to do reads `no changes`. Empty when the command produced no
+/// with nothing to do reads `no changes`, and one that only saves new output
+/// values `outputs only`. Empty when the command produced no
 /// summary line (init, validate, a task that failed before reaching it).
 fn format_counts(counts: Option<&ResourceCounts>) -> String {
     let Some(c) = counts.filter(|c| c.has_summary) else {
@@ -352,6 +353,9 @@ fn format_counts(counts: Option<&ResourceCounts>) -> String {
     };
     if c.no_changes {
         return "no changes".to_string();
+    }
+    if c.outputs_only {
+        return "outputs only".to_string();
     }
     let mut out = format!("+{} ~{} -{}", c.add, c.change, c.destroy);
     if c.import > 0 {
@@ -409,23 +413,8 @@ fn summary_lines(tasks: &[&Task], color: bool) -> Vec<String> {
         .zip(last_finish)
         .map(|(s, f)| f.saturating_duration_since(s));
 
-    let with_counts: Vec<&ResourceCounts> = tasks
-        .iter()
-        .filter_map(|t| t.resource_counts.as_ref())
-        .filter(|c| c.has_summary)
-        .collect();
-    let total_counts = (!with_counts.is_empty()).then(|| {
-        let sum = |f: fn(&ResourceCounts) -> u32| with_counts.iter().map(|c| f(c)).sum::<u32>();
-        ResourceCounts {
-            add: sum(|c| c.add),
-            change: sum(|c| c.change),
-            destroy: sum(|c| c.destroy),
-            import: sum(|c| c.import),
-            forget: sum(|c| c.forget),
-            no_changes: with_counts.iter().all(|c| c.no_changes),
-            has_summary: true,
-        }
-    });
+    let total_counts =
+        ResourceCounts::total(tasks.iter().filter_map(|t| t.resource_counts.as_ref()));
 
     if let [task] = tasks {
         let mut line = format!(
@@ -987,6 +976,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_counts(Some(&none)), "no changes");
+        let outputs = ResourceCounts {
+            outputs_only: true,
+            has_summary: true,
+            ..Default::default()
+        };
+        assert_eq!(format_counts(Some(&outputs)), "outputs only");
         // Parsed nothing: no summary line, so nothing to show.
         assert_eq!(format_counts(Some(&ResourceCounts::default())), "");
     }

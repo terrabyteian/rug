@@ -229,7 +229,10 @@ impl TaskEngine {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     if matches!(task.command.as_str(), "plan" | "apply" | "destroy") {
                         if let Some(counts) = crate::task::parse_counts_from_line(&line) {
-                            task.resource_counts = Some(counts);
+                            // Numbers say more than "outputs only".
+                            if !counts.outputs_only || task.resource_counts.is_none() {
+                                task.resource_counts = Some(counts);
+                            }
                         }
                     }
                     task.output_lines.push(line);
@@ -522,6 +525,37 @@ mod tests {
         assert!(engine.task(id).unwrap().plan_output.is_none());
         // Only the test's clone and the cache's clone remain.
         assert_eq!(handle.ref_count(), 2);
+    }
+
+    /// A plan that only changes outputs says so in place of numbers. If there
+    /// are numbers they stay, whatever follows them. `sh plan` runs the file
+    /// `plan` in the module's directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outputs_only_never_replaces_numbers() {
+        let outputs = "You can apply this plan to save these new output values to the OpenTofu";
+        let plan = "Plan: 0 to add, 0 to change, 2 to destroy.";
+        for (first, expected) in [("Changes to Outputs:", (0, true)), (plan, (2, false))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = format!("echo '{first}'; echo '{outputs}'");
+            std::fs::write(tmp.path().join("plan"), script).unwrap();
+            let mut engine = TaskEngine::new("sh".to_string(), 1);
+            let id = engine.push_task(TaskSpec {
+                command: "plan".to_string(),
+                args: Vec::new(),
+                ..sh_spec(tmp.path(), "")
+            });
+            let drain = async {
+                while engine.has_active_tasks() {
+                    engine.next_update().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), drain)
+                .await
+                .expect("engine did not settle within 10s");
+            let counts = engine.task(id).unwrap().resource_counts.clone().unwrap();
+            assert_eq!((counts.destroy, counts.outputs_only), expected);
+        }
     }
 
     /// A failed plan registers nothing, and every clone of its handle is

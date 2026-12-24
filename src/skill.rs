@@ -252,7 +252,8 @@ makes, which is what `apply` takes. Ids count every task and start at 0, so "the
 first one" is rarely plan 1: look the id up by module, in `rug ctl status`.
 
 **Report every plan before you ask to apply it.** Give the counts
-(`+1 ~0 -2` is 1 to add, 0 to change, 2 to destroy), and read `rug ctl output` to
+(`+1 ~0 -2` is 1 to add, 0 to change, 2 to destroy; `outputs only` means it only
+saves new output values), and read `rug ctl output` to
 name what would be destroyed or replaced. If a plan failed, say why; the others
 in the same command still count, and their plans are kept.
 
