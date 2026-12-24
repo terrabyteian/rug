@@ -20,7 +20,8 @@ pub struct Discovery {
 ///
 /// Root modules: directories with configuration files AND backend/cloud/lock
 /// signals. Library modules: directories with configuration files but no
-/// signals (excluded unless `config.show_library_modules` is true).
+/// signals. Both are returned: the caller leaves out the ones it can't use, and
+/// can say so.
 ///
 /// Linked git worktrees below `root` are not entered: each holds another
 /// branch's copy of the same modules, usually with the same remote state, so
@@ -60,10 +61,6 @@ pub fn discover(root: &Path, config: &Config) -> Result<Discovery> {
         let Some(kind) = classify_dir(&dir) else {
             continue;
         };
-
-        if kind == ModuleKind::Library && !config.show_library_modules {
-            continue;
-        }
 
         modules.push(Module::new(dir, root, kind));
     }
@@ -107,6 +104,20 @@ fn is_linked_worktree(dir: &Path) -> bool {
             .next()
             .flatten()
             .is_some_and(|repo| repo.to_string_lossy().ends_with(".git"))
+}
+
+/// Why `libraries` library modules are not run, and what would change that
+/// (see `classify_dir`), one sentence a line. For when there is no root module
+/// to show instead.
+pub fn library_hint(libraries: usize, binary: &str) -> String {
+    let s = if libraries == 1 { "" } else { "s" };
+    // `init` writes no lock file for a module without providers to install.
+    format!(
+        "Found {libraries} library module{s}, not run: no backend block, lock file or state.\n\
+         To make one a root module, add a backend block, or run `{binary} init` in it once \
+         if it uses a provider.\n\
+         `rug --show-library list` lists library modules."
+    )
 }
 
 /// Classify a directory as Root, Library, or None (not a tf module).
@@ -509,6 +520,23 @@ mod tests {
     fn malformed_tf_json_is_library() {
         let tmp = dir_with("main.tf.json", "{ not json");
         assert_eq!(classify_dir(tmp.path()), Some(ModuleKind::Library));
+    }
+
+    /// Library modules are found too, so that a front end can say why it lists
+    /// nothing.
+    #[test]
+    fn library_modules_are_found_and_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (dir, content) in [("lib", ""), ("root", "terraform {\n  cloud {}\n}\n")] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join("main.tf"), content).unwrap();
+        }
+        let modules = discover(tmp.path(), &Config::default()).unwrap().modules;
+        let found: Vec<_> = modules
+            .iter()
+            .map(|m| (m.display_name.as_str(), m.is_root()))
+            .collect();
+        assert_eq!(found, [("lib", false), ("root", true)]);
     }
 
     /// `ignore_dirs` prunes the walk; it does not veto where the walk starts.

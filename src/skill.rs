@@ -230,7 +230,9 @@ Leave rug open when you are done. Closing it drops the cached plans.
   what changed in rug's list. A new module is listed once it has a `backend` or
   `cloud` block, or a `.terraform.lock.hcl`. If it has none of them, run `init` in
   its directory with the project's binary (`rug ctl status --json` names it), then
-  refresh again.
+  refresh again. That writes the lock file only if the module uses a provider that
+  has to be installed. One that doesn't needs a `backend` block, which is for the
+  user to decide.
 - rug doesn't look inside linked git worktrees below its directory. If you work
   in one and `rug ctl` finds the main checkout's rug, the modules it lists are
   that checkout's, not your copies. To plan yours, open a rug at the top of your

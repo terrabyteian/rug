@@ -693,6 +693,8 @@ pub struct App {
     /// Which top-level screen is showing.
     pub screen: Screen,
     pub modules: Vec<Module>,
+    /// How many library modules the last refresh found; `modules` has none.
+    pub library_modules: usize,
     pub selected_module: usize,
     /// Modules currently multi-selected (indices into `modules`).
     pub multi_select: Vec<usize>,
@@ -744,6 +746,7 @@ impl App {
             root,
             screen: Screen::Select,
             modules,
+            library_modules: 0,
             selected_module: 0,
             multi_select: Vec::new(),
             multi_select_anchor: None,
@@ -873,7 +876,11 @@ impl App {
     pub fn refresh_modules(&mut self) -> Result<ModuleChanges, RefreshError> {
         let found = discovery::discover(&self.root, &self.config)
             .map_err(|e| RefreshError::Discovery(format!("{e:#}")))?;
-        self.replace_modules(found.modules.into_iter().filter(|m| m.is_root()).collect())
+        let (roots, libraries): (Vec<_>, Vec<_>) =
+            found.modules.into_iter().partition(|m| m.is_root());
+        let changes = self.replace_modules(roots)?;
+        self.library_modules = libraries.len();
+        Ok(changes)
     }
 
     /// Swap in a new module list, moving every index into the old one by path.

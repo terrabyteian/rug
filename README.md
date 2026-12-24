@@ -166,7 +166,9 @@ covers — nothing sneaks in.
 - **What counts as a module** — any directory holding `*.tf`, `*.tf.json`,
   `*.tofu` or `*.tofu.json` files. It is a root module (runnable) when it has a
   lock file, local state, or a `backend` or `cloud` block; otherwise it is a
-  library module.
+  library module, which rug does not run. A new module becomes a root module
+  once you add such a block, or run `init` in it if it uses a provider (that
+  writes the lock file).
 - **Git worktrees are skipped** — a linked worktree (`git worktree add`) below
   the start directory holds another branch's copy of the same modules, so rug
   does not look inside it. `rug list` names the ones it skipped. To work on one,
