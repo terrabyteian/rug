@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -188,7 +189,7 @@ pub fn spawn_task(
             Err(e) => {
                 let _ = tx.send(TaskEvent::Line {
                     task_id,
-                    line: format!("error: failed to spawn: {e}"),
+                    line: spawn_error(&binary, &module_path, &e),
                 });
                 let _ = tx.send(TaskEvent::Finished {
                     task_id,
@@ -270,6 +271,19 @@ pub fn spawn_task(
     });
 
     CancelHandle::new(sigint_tx, sigkill_tx)
+}
+
+/// Why a child did not start. A missing directory and a missing binary give the
+/// same error, so look which one it is.
+fn spawn_error(binary: &str, dir: &Path, e: &std::io::Error) -> String {
+    match std::fs::metadata(dir) {
+        Err(why) => format!("error: module directory {}: {why}", dir.display()),
+        Ok(_) if e.kind() == std::io::ErrorKind::NotFound => {
+            format!("error: failed to run {binary}: {e}")
+        }
+        // Not obvious which one it is about, so name both.
+        Ok(_) => format!("error: failed to run {binary} in {}: {e}", dir.display()),
+    }
 }
 
 /// SIGKILL the child and everything in its process group, reap it, and give
@@ -376,6 +390,29 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), next)
             .await
             .expect("no task event within 10s")
+    }
+
+    /// A deleted module directory and a missing binary fail alike underneath;
+    /// the message names the one that is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_start_names_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        for (path, binary, missing) in [
+            (gone.clone(), "sh", gone.to_str().unwrap()),
+            (dir.path().to_path_buf(), "no-such-tofu", "no-such-tofu"),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let slots = Arc::new(Semaphore::new(1));
+            let binary = binary.to_string();
+            let _handle = spawn_task(0, path, binary, "plan".into(), vec![], None, tx, slots);
+            let line = next_line(&mut rx).await.expect("an error line");
+            assert!(
+                line.starts_with("error: ") && line.contains(missing),
+                "{line}"
+            );
+        }
     }
 
     /// A child that reads stdin gets EOF at once instead of blocking on

@@ -98,7 +98,7 @@ No `thiserror`. Three shapes, don't mix them:
   field. A failed read is a variant the draw pass renders:
   `StateContent::Error(String)` (drawn by the explorer in `ui/mod.rs`),
   `OpResult` entries of `(address, success)`, a spawn failure becomes the
-  output line `error: failed to spawn: {e}` plus `TaskStatus::Failed`
+  output line `error: failed to run {binary}: {e}` plus `TaskStatus::Failed`
   (`runner::spawn_task`). Messages are lowercase and say what failed.
 - **Degrade on best-effort paths.** `PlanHandle::anonymous()` failing yields
   an uncached plan, not no plan (`App`'s plan enqueue); clipboard writes are
