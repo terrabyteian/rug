@@ -186,7 +186,7 @@ pub(crate) mod tests {
                     Ok(())
                 });
             }
-            Self(command.spawn().unwrap())
+            Self(crate::runner::spawn_alone(|| command.spawn()).unwrap())
         }
     }
 

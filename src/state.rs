@@ -391,13 +391,16 @@ fn pull_state(module_path: &Path, binary: &str) -> StateContent {
     let mut cmd = std::process::Command::new(binary);
     cmd.args(["state", "pull"])
         .current_dir(module_path)
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some((key, value)) =
         crate::runner::no_prompt_env(std::env::var_os("TF_INPUT").as_deref())
     {
         cmd.env(key, value);
     }
-    let output = cmd.output();
+    let child = crate::runner::spawn_alone(|| cmd.spawn());
+    let output = child.and_then(|child| child.wait_with_output());
 
     match output {
         Ok(out) if out.status.success() => {
