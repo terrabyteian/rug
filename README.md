@@ -123,8 +123,8 @@ changes (`+1 ~0 -2`, destroys in red), how old it is, and the total for several
 modules. If a new plan lands while the dialog is open, rug shows it and asks
 again. No drift between what you reviewed and what ships.
 
-A saved plan is dropped once an apply, a destroy or a `state rm` has changed the
-module's state since, because terraform would refuse it as stale.
+A saved plan is dropped once an apply, a destroy, a taint or a `state rm` has
+changed the module's state since, because terraform would refuse it as stale.
 
 The dialog also warns, and marks the module `⚠`, when files have changed since
 the plan started: your edit is not in that plan, or may not be if you made it
