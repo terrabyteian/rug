@@ -64,20 +64,22 @@ fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
     ""
 }
 
-/// The OSC 52 set-clipboard sequence for `text`. With `tmux_wrap`, the whole
-/// sequence is wrapped in a tmux DCS passthrough (every ESC doubled) so it
-/// reaches the outer terminal even without tmux's set-clipboard option.
-pub fn osc52_sequence(text: &str, tmux_wrap: bool) -> String {
+/// The OSC 52 set-clipboard sequence for `text`. In tmux it is sent twice, as
+/// each form needs another option there: as it is, which tmux takes with
+/// `set-clipboard on`, and wrapped in a DCS passthrough (every ESC doubled) for
+/// the terminal around it, which tmux 3.3 and later drop unless
+/// `allow-passthrough` is on. The one that is not enabled is ignored.
+pub fn osc52_sequence(text: &str, in_tmux: bool) -> String {
     let encoded = b64(text.as_bytes());
     let plain = format!("\x1b]52;c;{}\x07", encoded);
 
-    if !tmux_wrap {
+    if !in_tmux {
         return plain;
     }
 
     // Wrap for tmux: replace every ESC (\x1b) with ESC ESC (\x1b\x1b).
     let escaped = plain.replace('\x1b', "\x1b\x1b");
-    format!("\x1bPtmux;{}\x1b\\", escaped)
+    format!("{plain}\x1bPtmux;{escaped}\x1b\\")
 }
 
 /// Best-effort copy: arboard native clipboard (errors ignored — headless/SSH
@@ -102,10 +104,10 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
         let truncated = truncate_on_char_boundary(text, MAX_OSC52_BYTES);
 
         // Detect tmux.
-        let tmux_wrap = std::env::var_os("TMUX").is_some();
+        let in_tmux = std::env::var_os("TMUX").is_some();
 
         // Write OSC 52 sequence.
-        let sequence = osc52_sequence(truncated, tmux_wrap);
+        let sequence = osc52_sequence(truncated, in_tmux);
         let mut stdout = io::stdout();
         stdout.write_all(sequence.as_bytes())?;
         stdout.flush()?;
@@ -166,14 +168,16 @@ mod tests {
         assert_eq!(result, "\x1b]52;c;dGVzdA==\x07");
     }
 
+    /// tmux gets the plain form, for `set-clipboard on`, and then the wrapped
+    /// one, for `allow-passthrough on`: with only one of them, a copy went
+    /// nowhere under the other setting.
     #[test]
     fn test_osc52_sequence_tmux() {
         let result = osc52_sequence("test", true);
-        // The plain form is "\x1b]52;c;dGVzdA==\x07", so with tmux wrapping:
-        // - ESC becomes ESC ESC: \x1b -> \x1b\x1b
-        // - Wrap in DCS: \x1bPtmux;...\x1b\\
-        let expected = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x07\x1b\\";
-        assert_eq!(result, expected);
+        let plain = "\x1b]52;c;dGVzdA==\x07";
+        // ESC doubled, inside \x1bPtmux;...\x1b\\
+        let wrapped = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x07\x1b\\";
+        assert_eq!(result, format!("{plain}{wrapped}"));
     }
 
     #[test]
