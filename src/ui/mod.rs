@@ -193,7 +193,8 @@ pub fn run_tui(app: &mut App) -> Result<Option<Signal>> {
     // exit after a hangup into a crash.
     std::mem::forget(terminal);
 
-    // Last, as it can take a moment: the user already has their shell back.
+    // Last, as they can take a moment: the terminal is restored already.
+    clipboard::release();
     control.close(app);
 
     result

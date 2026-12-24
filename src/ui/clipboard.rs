@@ -3,6 +3,8 @@
 use std::io;
 #[cfg(not(test))]
 use std::io::Write;
+#[cfg(not(test))]
+use std::sync::{Mutex, PoisonError};
 
 /// Cap on raw text bytes before base64 (terminals limit OSC 52 payloads).
 #[cfg(not(test))]
@@ -82,6 +84,35 @@ pub fn osc52_sequence(text: &str, in_tmux: bool) -> String {
     format!("{plain}\x1bPtmux;{escaped}\x1b\\")
 }
 
+/// The native clipboard, open from the first copy until `release`. On X11 the
+/// program that copied hands out the text each time another one pastes, so
+/// closing it after the copy loses the text.
+#[cfg(not(test))]
+static NATIVE: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+/// Write to the clipboard in `held`, opening one if there is none, and leave it
+/// there. One that failed is dropped, so the next copy opens another.
+fn write_and_keep<C, E>(
+    held: &mut Option<C>,
+    open: impl FnOnce() -> Result<C, E>,
+    write: impl FnOnce(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut clipboard = match held.take() {
+        Some(clipboard) => clipboard,
+        None => open()?,
+    };
+    write(&mut clipboard)?;
+    *held = Some(clipboard);
+    Ok(())
+}
+
+/// Let go of the native clipboard as rug exits. On X11 this offers the text to
+/// a clipboard manager, if one runs; without one it goes with rug.
+pub fn release() {
+    #[cfg(not(test))]
+    drop(NATIVE.lock().unwrap_or_else(PoisonError::into_inner).take());
+}
+
 /// Best-effort copy: arboard native clipboard (errors ignored — headless/SSH
 /// setups lack one), then OSC 52 to stdout. Arboard receives the full text;
 /// the OSC 52 payload is truncated to MAX_OSC52_BYTES at a char boundary.
@@ -97,8 +128,11 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
     #[cfg(not(test))]
     {
         // Try native clipboard with the full text; ignore errors.
-        let _ = arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(text.to_string()));
+        let _ = write_and_keep(
+            &mut NATIVE.lock().unwrap_or_else(PoisonError::into_inner),
+            arboard::Clipboard::new,
+            |clipboard| clipboard.set_text(text),
+        );
 
         // Truncate to MAX_OSC52_BYTES at a char boundary for the OSC 52 payload only.
         let truncated = truncate_on_char_boundary(text, MAX_OSC52_BYTES);
@@ -119,6 +153,30 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X11 takes the text away with the clipboard that wrote it, so a copy
+    /// leaves that one open for the next. One that fails is replaced.
+    #[test]
+    fn the_clipboard_stays_open_after_a_copy() {
+        let mut held: Option<Vec<&str>> = None;
+        let new = || Ok::<_, ()>(Vec::new());
+        let copy = |text| {
+            move |clipboard: &mut Vec<&'static str>| {
+                clipboard.push(text);
+                Ok(())
+            }
+        };
+
+        assert!(write_and_keep(&mut held, new, copy("a")).is_ok());
+        assert_eq!(held.as_deref(), Some(&["a"][..]));
+        assert!(write_and_keep(&mut held, new, copy("b")).is_ok());
+        assert_eq!(held.as_deref(), Some(&["a", "b"][..]));
+
+        assert!(write_and_keep(&mut held, new, |_| Err(())).is_err());
+        assert_eq!(held, None);
+        assert!(write_and_keep(&mut held, new, copy("c")).is_ok());
+        assert_eq!(held.as_deref(), Some(&["c"][..]));
+    }
 
     #[test]
     fn test_b64_empty() {
