@@ -1810,6 +1810,7 @@ mod tests {
                 "force-unlock -force lock-1",
             ),
         ] {
+            crate::state::tests::record_backend(&app.modules[0].path, "s3");
             // After the destroy, which would show the lock to be gone. The id
             // is out of the way of the engine's own.
             push(
@@ -1892,6 +1893,7 @@ mod tests {
         };
         assert_eq!(ask(&mut app, unlock()).unwrap_err().code, "no_lock");
 
+        crate::state::tests::record_backend(&app.modules[0].path, "s3");
         let lock = |app: &mut App, id: &str| {
             let id = format!("ID: {id}");
             push(app, "a", TaskStatus::Failed, &["Lock Info:", &id]);
@@ -1905,6 +1907,7 @@ mod tests {
         assert_eq!(app.engine.tasks.len(), 2);
 
         // One on local state can't be removed at all.
+        crate::state::tests::record_backend(&app.modules[0].path, "local");
         let _holder = crate::lock::tests::Holder::lock(&app.modules[0].path);
         let refusal = ask(&mut app, unlock()).unwrap_err();
         assert_eq!(refusal.code, "local_lock");

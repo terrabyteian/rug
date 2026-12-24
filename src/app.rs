@@ -11,7 +11,7 @@ use crate::module::Module;
 use crate::output_search::{OutputPin, OutputSearch};
 use crate::plan_cache::PlanHandle;
 use crate::plan_inputs::Hashed;
-use crate::state::{has_local_backend, has_pg_backend, StateContent};
+use crate::state::{has_pg_backend, has_remote_backend, StateContent};
 use crate::task::{first_error, Origin, ResourceCounts, Task, TaskStatus};
 use crate::ui::output_layout::OutputLayout;
 
@@ -279,9 +279,15 @@ pub enum Modal {
     /// This request ended just as the user turned to it. Says so, because
     /// otherwise their `o` or `y` would seem to have done nothing.
     RequestEnded(usize),
-    /// `U` on these modules, by display name, and rug knows of no lock on any.
-    /// Says so, because otherwise the key would seem to have done nothing.
-    NoLock(Vec<String>),
+    /// `U`, and there is no lock to remove on any of the modules. Says so,
+    /// because otherwise the key would seem to have done nothing.
+    NoLock {
+        /// By display name.
+        modules: Vec<String>,
+        /// Whether a module's last task failed on a local lock, which no
+        /// process holds any more.
+        local_gone: bool,
+    },
     /// `U`, and nothing but the end of the processes that hold the locks can
     /// remove them.
     HeldLock {
@@ -2206,7 +2212,12 @@ impl App {
         let held = self.held_locks(targets);
         self.modal = Some(if held.is_empty() {
             let modules = targets.iter().filter_map(|&i| self.modules.get(i));
-            Modal::NoLock(modules.map(|m| m.display_name.clone()).collect())
+            let local_gone =
+                |m: &Module| !has_remote_backend(&m.path) && self.last_task_met_lock(&m.path);
+            Modal::NoLock {
+                local_gone: modules.clone().any(local_gone),
+                modules: modules.map(|m| m.display_name.clone()).collect(),
+            }
         } else {
             Modal::HeldLock {
                 without_lock: targets.len() - held.len(),
@@ -2251,7 +2262,7 @@ impl App {
     /// shows it.
     fn removable_lock(&self, module_idx: usize) -> Option<LockInfo> {
         let path = &self.modules.get(module_idx)?.path;
-        if has_local_backend(path) || has_pg_backend(path) || self.held_lock(module_idx).is_some() {
+        if !has_remote_backend(path) || has_pg_backend(path) {
             return None;
         }
         self.detect_lock_from_tasks(module_idx)
@@ -4921,13 +4932,25 @@ mod tests {
     /// have none, or by saying that it knows of none.
     #[test]
     fn unlock_says_which_modules_have_no_known_lock() {
-        let mut app = multi_module_app(2);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = echo_multi_app(dir.path().to_path_buf(), 2);
+        crate::state::tests::record_backend(&app.modules[0].path, "s3");
         app.request_force_unlock_confirm(&[0, 1]);
-        assert!(matches!(&app.modal, Some(Modal::NoLock(shown)) if *shown == ["m0", "m1"]));
+        let Some(Modal::NoLock {
+            modules,
+            local_gone,
+        }) = &app.modal
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(*modules, ["m0", "m1"]);
+        assert!(!local_gone);
 
         app.modal = None;
         push_plan_task(&mut app, 0);
+        let path = app.modules[0].path.clone();
         let task = app.engine.tasks.last_mut().unwrap();
+        task.module_path = path;
         task.status = TaskStatus::Failed;
         task.output_lines = vec!["Lock Info:".to_string(), "  ID: one".to_string()];
         app.request_force_unlock_confirm(&[0, 1]);
@@ -4939,15 +4962,14 @@ mod tests {
     }
 
     /// `force-unlock` always fails on a local lock, so it is never offered: not
-    /// while the lock is held, nor from a plan's output once it is gone.
+    /// while the lock is held, nor from a plan's output once it is gone, and
+    /// that with or without a `backend` block.
     #[cfg(unix)]
     #[test]
     fn a_local_lock_is_shown_but_not_offered() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = echo_multi_app(dir.path().to_path_buf(), 3);
-        for module in &app.modules {
-            std::fs::create_dir_all(module.path.join(".terraform")).unwrap();
-        }
+        crate::state::tests::record_backend(&app.modules[2].path, "s3");
         let blocked = |app: &mut App, idx: usize| {
             push_plan_task(app, idx);
             let path = app.modules[idx].path.clone();
@@ -4978,10 +5000,23 @@ mod tests {
         assert_eq!((confirm.without_lock, confirm.held_locks), (1, 1));
 
         drop(holder);
-        let backend = r#"{"backend":{"type":"local","config":{}}}"#;
-        std::fs::write(path.join(".terraform/terraform.tfstate"), backend).unwrap();
-        app.request_force_unlock_confirm(&[0]);
-        assert!(matches!(app.modal, Some(Modal::NoLock(_))));
+        for block in [false, true] {
+            if block {
+                crate::state::tests::record_backend(&path, "local");
+            }
+            app.request_force_unlock_confirm(&[0]);
+            let modal = app.modal.take();
+            assert!(
+                matches!(
+                    modal,
+                    Some(Modal::NoLock {
+                        local_gone: true,
+                        ..
+                    })
+                ),
+                "backend block: {block}"
+            );
+        }
     }
 
     /// A Postgres lock belongs to its holder's session: `force-unlock` says it
@@ -4992,9 +5027,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = echo_multi_app(dir.path().to_path_buf(), 2);
         let path = app.modules[0].path.clone();
-        std::fs::create_dir_all(path.join(".terraform")).unwrap();
-        let backend = r#"{"backend":{"type":"pg","config":{}}}"#;
-        std::fs::write(path.join(".terraform/terraform.tfstate"), backend).unwrap();
+        crate::state::tests::record_backend(&path, "pg");
         let start = Instant::now();
         let finish = |app: &mut App, status: TaskStatus, output: &[&str]| {
             let id = app.engine.tasks.len();
@@ -5017,6 +5050,13 @@ mod tests {
 
         finish(&mut app, TaskStatus::Success, &["No changes."]);
         app.request_force_unlock_confirm(&[0]);
-        assert!(matches!(app.modal, Some(Modal::NoLock(_))));
+        let modal = app.modal.take();
+        assert!(matches!(
+            modal,
+            Some(Modal::NoLock {
+                local_gone: false,
+                ..
+            })
+        ));
     }
 }

@@ -353,10 +353,11 @@ fn initialized_backend_in(data_dir: &Path) -> Option<BackendConfig> {
     serde_json::from_str::<BackendMeta>(&content).ok()?.backend
 }
 
-/// Whether the module's last `init` recorded the local backend. `false` also
-/// when it recorded none, which can mean that it was never initialized.
-pub(crate) fn has_local_backend(module_path: &Path) -> bool {
-    initialized_backend(module_path).is_some_and(|b| !b.is_remote())
+/// Whether the module's last `init` recorded a backend other than the local
+/// one. `init` records nothing for a module without a `backend` block, whose
+/// state is local too.
+pub(crate) fn has_remote_backend(module_path: &Path) -> bool {
+    initialized_backend(module_path).is_some_and(|b| b.is_remote())
 }
 
 /// Whether the module's last `init` recorded the Postgres backend.
@@ -643,9 +644,17 @@ struct TfResource {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// What `init` leaves behind in a module with a `backend` block.
+    pub(crate) fn record_backend(module_path: &Path, backend_type: &str) {
+        let data_dir = module_path.join(".terraform");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let meta = json!({"backend": {"type": backend_type, "config": {}}});
+        std::fs::write(data_dir.join("terraform.tfstate"), meta.to_string()).unwrap();
+    }
 
     fn addresses(content: StateContent) -> Vec<String> {
         match content {
