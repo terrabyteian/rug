@@ -154,7 +154,9 @@ covers — nothing sneaks in.
 
 - **Force-unlock** — `U` shows who holds the state lock, for which operation and
   since when, and clears it after a confirm. rug learns of a lock from a task
-  that failed on it, so if `U` says it has seen none, run a plan to be sure.
+  that failed on it, so if `U` says it has seen none, run a plan to be sure. A
+  lock on local state can't be force-unlocked: `U` shows who holds it, and it goes
+  away when that process ends.
 - **Copy output anywhere** — drag to select in the output pane (auto-copies on
   release), `y`/`Y` re-copy; OSC 52 means copying works over SSH and inside
   tmux or zellij. See [key bindings](#tui-key-bindings).

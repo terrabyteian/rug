@@ -1,7 +1,8 @@
 use crate::state::resolve_state_path;
 use crate::util::{ago, strip_ansi};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -65,16 +66,41 @@ fn utc_seconds(created: &str) -> Option<u64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
-/// Read the lock file for a module using a local-backend `.lock.info` file.
+/// The lock another process holds on a module's local state right now. `None`
+/// for a remote backend.
 ///
-/// Looks for `<statefile>.lock.info` next to the module's state file.
-/// Returns `None` if no state file is found or no lock file exists.
-pub fn read_lock_info(module_path: &Path) -> Option<LockInfo> {
+/// The operating system says whether the state file is locked; who holds it is
+/// in the `.<name>.lock.info` beside it. That file alone proves nothing: a
+/// killed process leaves it behind, and its lock is gone all the same.
+pub fn read_local_lock(module_path: &Path) -> Option<LockInfo> {
     let state_path = resolve_state_path(module_path)?;
-    let mut p = state_path.into_os_string();
-    p.push(".lock.info");
-    let content = std::fs::read_to_string(PathBuf::from(p)).ok()?;
-    serde_json::from_str(&content).ok()
+    if !is_locked(&state_path) {
+        return None;
+    }
+    let name = state_path.file_name()?.to_str()?;
+    let name = name.strip_prefix('.').unwrap_or(name);
+    let info = state_path.with_file_name(format!(".{name}.lock.info"));
+    serde_json::from_str(&std::fs::read_to_string(info).ok()?).ok()
+}
+
+/// Whether another process has the POSIX lock that terraform and tofu take on
+/// a local state file.
+fn is_locked(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut lock = whole_file_lock();
+    // SAFETY: F_GETLK only reads and writes `lock`, which outlives the call.
+    let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    asked == 0 && lock.l_type != libc::F_UNLCK as libc::c_short
+}
+
+fn whole_file_lock() -> libc::flock {
+    // SAFETY: `flock` is plain integers; zero start and length is the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock
 }
 
 /// Parse lock information from tofu/terraform task output lines.
@@ -128,8 +154,60 @@ fn strip_border(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Another process holding the lock on a module's local state, as a running
+    /// apply would. Drop it and the lock is gone.
+    pub(crate) struct Holder(std::process::Child);
+
+    impl Holder {
+        pub(crate) fn lock(module: &Path) -> Self {
+            use std::os::unix::process::CommandExt;
+            let info = r#"{"ID":"local-1","Who":"me@host","Operation":"OperationTypeApply"}"#;
+            std::fs::write(module.join(".terraform.tfstate.lock.info"), info).unwrap();
+            let state = module.join("terraform.tfstate");
+            std::fs::write(&state, "{}").unwrap();
+            let file = std::fs::File::options().write(true).open(state).unwrap();
+            let fd = file.as_raw_fd();
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            // SAFETY: only fcntl, which is async-signal-safe, runs in the child.
+            // The lock belongs to that process and outlives its exec, as long as
+            // the descriptor does.
+            unsafe {
+                command.pre_exec(move || {
+                    let lock = whole_file_lock();
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1
+                        || libc::fcntl(fd, libc::F_SETLK, &lock) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Self(command.spawn().unwrap())
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A killed holder leaves its info file behind, but not its lock.
+    #[test]
+    fn a_local_lock_lasts_as_long_as_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_local_lock(dir.path()).is_none());
+        let holder = Holder::lock(dir.path());
+        assert_eq!(read_local_lock(dir.path()).unwrap().who, "me@host");
+        drop(holder);
+        assert!(dir.path().join(".terraform.tfstate.lock.info").exists());
+        assert!(read_local_lock(dir.path()).is_none());
+    }
 
     fn lines(raw: &[&str]) -> Vec<String> {
         raw.iter().map(|s| s.to_string()).collect()

@@ -6,12 +6,12 @@ use crate::config::Config;
 use crate::control::ControlStatus;
 use crate::discovery;
 use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
-use crate::lock::{parse_lock_from_output, read_lock_info, LockInfo};
+use crate::lock::{parse_lock_from_output, read_local_lock, LockInfo};
 use crate::module::Module;
 use crate::output_search::{OutputPin, OutputSearch};
 use crate::plan_cache::PlanHandle;
 use crate::plan_inputs::Hashed;
-use crate::state::StateContent;
+use crate::state::{has_local_backend, StateContent};
 use crate::task::{Origin, ResourceCounts, Task, TaskStatus};
 use crate::ui::output_layout::OutputLayout;
 
@@ -182,6 +182,8 @@ pub struct PendingConfirm {
     /// For ForceUnlock: how many of the modules asked for are not in
     /// `targets`, because rug knows of no lock on them.
     pub without_lock: usize,
+    /// The same, because their lock is a local one (`App::local_lock`).
+    pub local_locks: usize,
     /// This dialog replaced one whose cached plans changed while it was up.
     pub plans_changed: bool,
     /// The `rug ctl` request this dialog answers; `None` if a key staged it.
@@ -269,6 +271,14 @@ pub enum Modal {
     /// `U` on these modules, by display name, and rug knows of no lock on any.
     /// Says so, because otherwise the key would seem to have done nothing.
     NoLock(Vec<String>),
+    /// `U`, and the only locks are on local state, which nothing but the end of
+    /// the process that holds one can remove.
+    LocalLock {
+        /// By display name.
+        held: Vec<(String, LockInfo)>,
+        /// How many of the modules asked for have no known lock.
+        without_lock: usize,
+    },
     /// Task IDs staged to be interrupted. Always non-empty.
     CancelTasks(Vec<usize>),
     /// Task IDs that ignored their interrupt so far, staged for SIGKILL.
@@ -1939,7 +1949,7 @@ impl App {
                 lock: None,
             }),
             ConfirmKind::ForceUnlock => {
-                let lock = read_lock_info(&m.path).or_else(|| self.detect_lock_from_tasks(idx))?;
+                let lock = self.removable_lock(idx)?;
                 Some(ConfirmTarget {
                     module_idx: idx,
                     module_name: m.display_name.clone(),
@@ -1972,10 +1982,15 @@ impl App {
             return;
         }
         self.mark_changed_files(&mut confirm_targets);
+        let local_locks = match kind {
+            ConfirmKind::ForceUnlock => self.local_locks(targets).len(),
+            _ => 0,
+        };
 
         self.modal = Some(Modal::Confirm(PendingConfirm {
             kind,
-            without_lock: targets.len() - confirm_targets.len(),
+            without_lock: targets.len() - confirm_targets.len() - local_locks,
+            local_locks,
             targets: confirm_targets,
             plans_changed: false,
             request: None,
@@ -2102,18 +2117,49 @@ impl App {
 
     /// Stage `force-unlock` for confirmation.
     ///
-    /// Detects lock info from a local `.lock.info` file first; if not found,
-    /// falls back to parsing the "Lock Info:" block from recent task output
-    /// (works for any backend — S3, remote, etc.).
-    /// If no lock is detected for any target, says that instead.
+    /// If no target has a lock it could remove, says that instead, and who
+    /// holds the local ones.
     pub fn request_force_unlock_confirm(&mut self, targets: &[usize]) {
         self.stage_module_confirm(ConfirmKind::ForceUnlock, targets);
-        if self.modal.is_none() && !targets.is_empty() {
-            let modules = targets.iter().filter_map(|&i| self.modules.get(i));
-            self.modal = Some(Modal::NoLock(
-                modules.map(|m| m.display_name.clone()).collect(),
-            ));
+        if self.modal.is_some() || targets.is_empty() {
+            return;
         }
+        let held = self.local_locks(targets);
+        self.modal = Some(if held.is_empty() {
+            let modules = targets.iter().filter_map(|&i| self.modules.get(i));
+            Modal::NoLock(modules.map(|m| m.display_name.clone()).collect())
+        } else {
+            Modal::LocalLock {
+                without_lock: targets.len() - held.len(),
+                held,
+            }
+        });
+    }
+
+    /// The lock on a module's local state, if a process holds it right now.
+    /// `force-unlock` can't remove it: it goes when that process ends.
+    pub fn local_lock(&self, module_idx: usize) -> Option<LockInfo> {
+        read_local_lock(&self.modules.get(module_idx)?.path)
+    }
+
+    fn local_locks(&self, targets: &[usize]) -> Vec<(String, LockInfo)> {
+        let held = |&i: &usize| {
+            Some((
+                self.modules.get(i)?.display_name.clone(),
+                self.local_lock(i)?,
+            ))
+        };
+        targets.iter().filter_map(held).collect()
+    }
+
+    /// The lock `force-unlock` could remove. Never one on local state, not even
+    /// after its holder ended, when old task output still shows it.
+    fn removable_lock(&self, module_idx: usize) -> Option<LockInfo> {
+        let path = &self.modules.get(module_idx)?.path;
+        if has_local_backend(path) || self.local_lock(module_idx).is_some() {
+            return None;
+        }
+        self.detect_lock_from_tasks(module_idx)
     }
 
     // ── Requests from `rug ctl` ──────────────────────────────────────────────
@@ -4469,5 +4515,51 @@ mod tests {
         };
         assert_eq!((confirm.targets.len(), confirm.without_lock), (1, 1));
         assert_eq!(confirm.targets[0].lock.as_ref().unwrap().id, "one");
+    }
+
+    /// `force-unlock` always fails on a local lock, so it is never offered: not
+    /// while the lock is held, nor from a plan's output once it is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_lock_is_shown_but_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = echo_multi_app(dir.path().to_path_buf(), 3);
+        for module in &app.modules {
+            std::fs::create_dir_all(module.path.join(".terraform")).unwrap();
+        }
+        let blocked = |app: &mut App, idx: usize| {
+            push_plan_task(app, idx);
+            let path = app.modules[idx].path.clone();
+            let task = app.engine.tasks.last_mut().unwrap();
+            task.module_path = path;
+            task.status = TaskStatus::Failed;
+            task.output_lines = vec!["Lock Info:".to_string(), "  ID: seen".to_string()];
+        };
+        blocked(&mut app, 0);
+        let path = app.modules[0].path.clone();
+        let holder = crate::lock::tests::Holder::lock(&path);
+
+        app.request_force_unlock_confirm(&[0, 1]);
+        let Some(Modal::LocalLock { held, without_lock }) = app.modal.take() else {
+            panic!("no local lock dialog");
+        };
+        assert_eq!((held.len(), without_lock), (1, 1));
+        assert_eq!(held[0].1.id, "local-1");
+
+        // Next to a lock that can be removed, it is counted.
+        blocked(&mut app, 2);
+        app.request_force_unlock_confirm(&[0, 1, 2]);
+        let Some(Modal::Confirm(confirm)) = app.modal.take() else {
+            panic!("no unlock dialog");
+        };
+        assert_eq!(confirm.targets.len(), 1);
+        assert_eq!(confirm.targets[0].module_idx, 2);
+        assert_eq!((confirm.without_lock, confirm.local_locks), (1, 1));
+
+        drop(holder);
+        let backend = r#"{"backend":{"type":"local","config":{}}}"#;
+        std::fs::write(path.join(".terraform/terraform.tfstate"), backend).unwrap();
+        app.request_force_unlock_confirm(&[0]);
+        assert!(matches!(app.modal, Some(Modal::NoLock(_))));
     }
 }

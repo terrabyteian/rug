@@ -325,6 +325,12 @@ fn initialized_backend(module_path: &Path) -> Option<BackendConfig> {
     serde_json::from_str::<BackendMeta>(&content).ok()?.backend
 }
 
+/// Whether the module's last `init` recorded the local backend. `false` also
+/// when it recorded none, which can mean that it was never initialized.
+pub(crate) fn has_local_backend(module_path: &Path) -> bool {
+    initialized_backend(module_path).is_some_and(|b| !b.is_remote())
+}
+
 /// The workspace terraform would use in `module_path`: `TF_WORKSPACE`, else the
 /// one `workspace select` recorded, else `None` for the default. The variable
 /// is passed in so tests need not touch the process environment.
