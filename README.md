@@ -686,7 +686,8 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 Selected text is copied two ways at once: to the system clipboard, and as an
 OSC 52 escape so the copy also works over SSH and inside tmux
 (`set -g set-clipboard on`, or `set -g allow-passthrough on`) or zellij, provided
-your terminal supports OSC 52.
+your terminal supports OSC 52. On an X11 desktop without a clipboard manager,
+what you copied is gone once you quit rug, as with any other program there.
 To use the terminal emulator's native selection instead, hold `Shift` while
 dragging. While text is selected the pane holds still; `Esc` or a click lets it
 follow the output again. Output wrap (`w`) breaks lines at character boundaries. A plain
