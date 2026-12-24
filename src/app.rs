@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::control::ControlStatus;
 use crate::discovery;
-use crate::engine::{EngineUpdate, TaskEngine, TaskSpec};
+use crate::engine::{TaskEngine, TaskSpec};
 use crate::lock::{parse_lock_from_output, read_local_lock, LockInfo};
 use crate::module::Module;
 use crate::output_search::{OutputPin, OutputSearch};
@@ -401,6 +401,11 @@ impl ExplorerOpKind {
         }
     }
 
+    /// Whether it runs one address at a time, or as a single command.
+    pub fn is_sequential(self) -> bool {
+        matches!(self, Self::Taint | Self::StateRm)
+    }
+
     pub fn confirm_title(self) -> &'static str {
         match self {
             Self::Taint => " Confirm Taint ",
@@ -431,9 +436,9 @@ impl ExplorerOpKind {
     pub fn result_title(self, all_ok: bool) -> &'static str {
         match (self, all_ok) {
             (Self::Taint, true) => " Taint Complete ",
-            (Self::Taint, false) => " Taint — Some Failed ",
+            (Self::Taint, false) => " Taint — Not All Done ",
             (Self::StateRm, true) => " State Remove Complete ",
-            (Self::StateRm, false) => " State Remove — Some Failed ",
+            (Self::StateRm, false) => " State Remove — Not All Done ",
             (Self::TargetedDestroy, true) => " Targeted Destroy Complete ",
             (Self::TargetedDestroy, false) => " Targeted Destroy Failed ",
             (Self::TargetedApply, true) => " Targeted Apply Complete ",
@@ -447,10 +452,21 @@ pub struct PendingOp {
     pub kind: ExplorerOpKind,
     /// Remaining addresses (front = next).
     pub queue: Vec<String>,
-    /// Currently-running: (task_id, address).
-    pub running: Option<(usize, String)>,
+    /// The task that is running or waiting for its turn, and its address.
+    pub running: (usize, String),
     /// Finished addresses, in the order they ran.
     pub done: Vec<(String, OpOutcome)>,
+    /// The user asked to start nothing more.
+    pub stopped: bool,
+}
+
+impl PendingOp {
+    /// Whether closing the explorer now loses nothing: no address is waiting to
+    /// be started from here, and no outcome is known only here. The task itself
+    /// is on the Run board. Once stopped, the box has shown what is not done.
+    pub fn can_leave(&self) -> bool {
+        self.stopped || (self.queue.is_empty() && self.done.is_empty())
+    }
 }
 
 /// How an explorer operation went for one address.
@@ -460,6 +476,8 @@ pub enum OpOutcome {
     /// With the error, if the command printed one. Kept here because the Run
     /// board shows one earlier failure of a module at most.
     Failed(Option<String>),
+    /// Never started, because the operation was stopped before.
+    NotDone,
 }
 
 /// Result of a completed explorer operation, shown until dismissed.
@@ -2812,178 +2830,172 @@ impl App {
 
     /// Begin executing the confirmed operation: start the first task, set up PendingOp.
     pub fn start_op(&mut self) {
-        let (module_idx, kind, mut targets) = {
-            let Some(explorer) = self.state_explorer.as_mut() else {
-                return;
-            };
-            let Some(kind) = explorer.op_confirm.take() else {
-                return;
-            };
-            let targets = std::mem::take(&mut explorer.op_targets);
-            (explorer.module_idx, kind, targets)
+        let Some(explorer) = self.state_explorer.as_mut() else {
+            return;
         };
-
-        if targets.is_empty() {
+        let Some(kind) = explorer.op_confirm.take() else {
+            return;
+        };
+        let mut queue = std::mem::take(&mut explorer.op_targets);
+        if queue.is_empty() {
             return;
         }
+        let module_idx = explorer.module_idx;
 
-        match kind {
+        let running = match kind {
+            // Sequential: one address at a time, chained by `poll_op`.
             ExplorerOpKind::Taint | ExplorerOpKind::StateRm => {
-                // Sequential: run one address at a time, chaining via check_op_completion.
-                let first = targets.remove(0);
-                let remaining = targets;
-                let mut args: Vec<String> = kind.pre_args().iter().map(|s| s.to_string()).collect();
-                args.push(first.clone());
-                let task_id = self.push_task_for(
-                    module_idx,
-                    kind.command(),
-                    args,
-                    None,
-                    vec![first.clone()],
-                    None,
-                    Origin::User,
-                );
-                self.record_explorer_task(module_idx, task_id);
-                if let Some(explorer) = self.state_explorer.as_mut() {
-                    explorer.pending_op = Some(PendingOp {
-                        kind,
-                        queue: remaining,
-                        running: Some((task_id, first)),
-                        done: Vec::new(),
-                    });
-                    explorer.multi_select.clear();
-                    explorer.module_select.clear();
-                }
+                let first = queue.remove(0);
+                (self.push_op_task(module_idx, kind, &first), first)
             }
             ExplorerOpKind::TargetedDestroy | ExplorerOpKind::TargetedApply => {
                 // Single batch: all -target flags in one command. Runs
                 // `<command> -auto-approve -target=…` directly; a targeted apply
                 // deliberately does NOT consume the module's cached plan entry.
-                let n = targets.len();
-                let task_targets = targets.clone();
+                let targets = std::mem::take(&mut queue);
                 let mut args = vec!["-auto-approve".to_string()];
-                for addr in &targets {
-                    args.push(format!("-target={}", addr));
-                }
-                let label = if n == 1 {
-                    targets.remove(0)
-                } else {
-                    format!("{} targeted addresses", n)
+                args.extend(targets.iter().map(|addr| format!("-target={addr}")));
+                let label = match targets.as_slice() {
+                    [only] => only.clone(),
+                    all => format!("{} targeted addresses", all.len()),
                 };
                 let task_id = self.push_task_for(
                     module_idx,
                     kind.command(),
                     args,
                     None,
-                    task_targets,
+                    targets,
                     None,
                     Origin::User,
                 );
                 self.record_explorer_task(module_idx, task_id);
-                if let Some(explorer) = self.state_explorer.as_mut() {
-                    explorer.pending_op = Some(PendingOp {
-                        kind,
-                        queue: vec![],
-                        running: Some((task_id, label)),
-                        done: Vec::new(),
-                    });
-                    explorer.multi_select.clear();
-                    explorer.module_select.clear();
-                }
+                (task_id, label)
             }
+        };
+        if let Some(explorer) = self.state_explorer.as_mut() {
+            explorer.pending_op = Some(PendingOp {
+                kind,
+                queue,
+                running,
+                done: Vec::new(),
+                stopped: false,
+            });
+            explorer.multi_select.clear();
+            explorer.module_select.clear();
         }
     }
 
-    /// Called from drain_events when a task finishes: chains the next op or
-    /// moves to the result view. No-op if there's no pending op, or the
-    /// finished task isn't the one it's currently waiting on.
-    fn check_op_completion(&mut self, task_id: usize, success: bool) {
-        // Phase 1: mutate the PendingOp (record the completion, dequeue the
-        // next address if any) under one scoped borrow, then decide what to
-        // do next without holding any borrow of `self`.
-        enum NextAction {
-            RunNext {
-                module_idx: usize,
-                kind: ExplorerOpKind,
-                addr: String,
-            },
-            Finished {
-                kind: ExplorerOpKind,
-            },
-        }
+    /// Start one address of a sequential operation. Returns the task's id.
+    fn push_op_task(&mut self, module_idx: usize, kind: ExplorerOpKind, addr: &str) -> usize {
+        let mut args: Vec<String> = kind.pre_args().iter().map(|s| s.to_string()).collect();
+        args.push(addr.to_string());
+        let task_id = self.push_task_for(
+            module_idx,
+            kind.command(),
+            args,
+            None,
+            vec![addr.to_string()],
+            None,
+            Origin::User,
+        );
+        self.record_explorer_task(module_idx, task_id);
+        task_id
+    }
 
-        let outcome = if success {
-            OpOutcome::Done
-        } else {
-            let task = self.engine.task(task_id);
-            OpOutcome::Failed(task.and_then(|t| first_error(&t.output_lines)))
+    /// Move the pending explorer operation on once its task has ended: start
+    /// the next address, or show the result. Goes by the task's status, because
+    /// one cancelled while it waited for its turn never sends a `Finished`.
+    fn poll_op(&mut self) {
+        let Some((module_idx, pending)) = self
+            .state_explorer
+            .as_mut()
+            .and_then(|e| Some((e.module_idx, e.pending_op.as_mut()?)))
+        else {
+            return;
         };
-        let next_action: Option<NextAction> = (|| {
-            let explorer = self.state_explorer.as_mut()?;
-            let module_idx = explorer.module_idx;
-            let pt = explorer.pending_op.as_mut()?;
-            let (rid, addr) = pt.running.take()?;
-            if rid != task_id {
-                // Not the task we're waiting on — put it back untouched.
-                pt.running = Some((rid, addr));
-                return None;
+        let (task_id, addr) = &pending.running;
+        let task = self.engine.task(*task_id);
+        if task.is_some_and(|t| !t.status.is_terminal()) {
+            return;
+        }
+        let cancelled = task.is_none_or(|t| t.status == TaskStatus::Cancelled);
+        let outcome = match task {
+            Some(t) if t.status == TaskStatus::Success => OpOutcome::Done,
+            Some(t) if cancelled && t.started_at.is_none() => OpOutcome::NotDone,
+            // terraform doesn't stop a taint or `state rm` for an interrupt.
+            Some(_) if cancelled => {
+                OpOutcome::Failed(Some("cancelled, but may be done all the same".to_string()))
             }
-            pt.done.push((addr, outcome));
-            let kind = pt.kind;
-            if pt.queue.is_empty() {
-                Some(NextAction::Finished { kind })
-            } else {
-                let next_addr = pt.queue.remove(0);
-                Some(NextAction::RunNext {
-                    module_idx,
-                    kind,
-                    addr: next_addr,
-                })
-            }
-        })();
+            _ => OpOutcome::Failed(task.and_then(|t| first_error(&t.output_lines))),
+        };
+        pending.done.push((addr.clone(), outcome));
 
-        // Phase 2: act on the decision. `push_task_for` needs `&mut self`,
-        // so this happens after the scoped borrow above has ended.
-        match next_action {
-            Some(NextAction::RunNext {
-                module_idx,
-                kind,
-                addr,
-            }) => {
-                let mut args: Vec<String> = kind.pre_args().iter().map(|s| s.to_string()).collect();
-                args.push(addr.clone());
-                let new_task_id = self.push_task_for(
-                    module_idx,
-                    kind.command(),
-                    args,
-                    None,
-                    vec![addr.clone()],
-                    None,
-                    Origin::User,
-                );
-                self.record_explorer_task(module_idx, new_task_id);
-                if let Some(pt) = self
-                    .state_explorer
-                    .as_mut()
-                    .and_then(|e| e.pending_op.as_mut())
-                {
-                    pt.running = Some((new_task_id, addr));
-                }
+        if !cancelled && !pending.stopped && !pending.queue.is_empty() {
+            let next = pending.queue.remove(0);
+            let kind = pending.kind;
+            let task_id = self.push_op_task(module_idx, kind, &next);
+            let explorer = self.state_explorer.as_mut();
+            if let Some(pending) = explorer.and_then(|e| e.pending_op.as_mut()) {
+                pending.running = (task_id, next);
             }
-            Some(NextAction::Finished { kind }) => {
-                if let Some(explorer) = self.state_explorer.as_mut() {
-                    if let Some(pending) = explorer.pending_op.take() {
-                        explorer.op_result = Some(OpResult {
-                            kind,
-                            entries: pending.done,
-                        });
-                    }
-                }
-                // Refresh the resource list so tainted/removed resources reflect
-                // their new status when the result popup is dismissed.
-                self.refresh_state_explorer();
+            return;
+        }
+        if let Some(explorer) = self.state_explorer.as_mut() {
+            if let Some(pending) = explorer.pending_op.take() {
+                let mut entries = pending.done;
+                let not_done = pending.queue.into_iter();
+                entries.extend(not_done.map(|addr| (addr, OpOutcome::NotDone)));
+                explorer.op_result = Some(OpResult {
+                    kind: pending.kind,
+                    entries,
+                });
             }
-            None => {}
+        }
+        // Refresh the resource list so tainted/removed resources reflect
+        // their new status when the result popup is dismissed.
+        self.refresh_state_explorer();
+    }
+
+    /// Start none of the addresses still waiting. One that has not begun, as it
+    /// waits behind another task, is cancelled. One that has is left to finish:
+    /// terraform ignores an interrupt during a taint or `state rm`, so sending
+    /// one would only make the task look cancelled when it went through.
+    ///
+    /// A targeted apply or destroy is one command, with nothing to stop but
+    /// itself; the Run board does that, and asks first.
+    pub fn stop_op(&mut self) {
+        let explorer = self.state_explorer.as_mut();
+        let Some(pending) = explorer.and_then(|e| e.pending_op.as_mut()) else {
+            return;
+        };
+        if !pending.kind.is_sequential() {
+            return;
+        }
+        pending.stopped = true;
+        let task_id = pending.running.0;
+        let task = self.engine.task(task_id);
+        if task.is_some_and(|t| t.status == TaskStatus::Pending) {
+            self.engine.cancel_task(task_id);
+        }
+    }
+
+    /// Close the explorer and leave its operation to the Run board, unless that
+    /// would lose something. Returns whether it did.
+    pub fn leave_op(&mut self) -> bool {
+        let explorer = self.state_explorer.as_ref();
+        let pending = explorer.and_then(|e| e.pending_op.as_ref());
+        let leave = pending.is_some_and(PendingOp::can_leave);
+        if leave {
+            self.close_state_explorer();
+        }
+        leave
+    }
+
+    /// `leave_op`, and on to the task on the Run screen.
+    pub fn follow_op(&mut self) {
+        let module_idx = self.state_explorer.as_ref().map(|e| e.module_idx);
+        if let (Some(idx), true) = (module_idx, self.leave_op()) {
+            self.show_module(idx);
         }
     }
 
@@ -3123,16 +3135,13 @@ impl App {
     /// Drain pending task events (non-blocking).
     ///
     /// Bumps the spinner tick, applies every engine update to `self.engine.tasks`
-    /// (already done inside the engine), and reacts to `Finished` updates by
-    /// chaining any pending state-explorer operation. Also polls for a
-    /// completed background state load (see `spawn_state_load`).
+    /// (already done inside the engine), and moves a pending state-explorer
+    /// operation on (`poll_op`). Also polls for a completed background state
+    /// load (see `spawn_state_load`).
     pub fn drain_events(&mut self) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
-        for update in self.engine.drain_events() {
-            if let EngineUpdate::Finished { task_id, success } = update {
-                self.check_op_completion(task_id, success);
-            }
-        }
+        self.engine.drain_events();
+        self.poll_op();
         self.poll_state_load();
     }
 
@@ -3713,6 +3722,91 @@ mod tests {
                 ("r.c".to_string(), OpOutcome::Done),
             ]
         );
+    }
+
+    fn pending_op(app: &App) -> Option<&PendingOp> {
+        app.state_explorer.as_ref()?.pending_op.as_ref()
+    }
+
+    /// Stopping lets the address that is running finish, as terraform would do
+    /// anyway, starts no other, and says which ones that leaves.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_an_op_reports_what_was_not_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let taint = "until [ -e go ]; do sleep 0.01; done";
+        let mut app = taint_app(tmp.path(), taint, &["r.a", "r.b", "r.c"]);
+        let started = async {
+            while app.engine.tasks[0].status != TaskStatus::Running {
+                app.drain_events();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, started).await.unwrap();
+
+        // Leaving would lose the queue.
+        assert!(!app.leave_op() && app.state_explorer.is_some());
+        app.stop_op();
+        assert!(pending_op(&app).unwrap().can_leave());
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        assert_eq!(
+            op_entries(&mut app).await,
+            vec![
+                ("r.a".to_string(), OpOutcome::Done),
+                ("r.b".to_string(), OpOutcome::NotDone),
+                ("r.c".to_string(), OpOutcome::NotDone),
+            ]
+        );
+        assert_eq!(app.engine.tasks.len(), 1);
+    }
+
+    /// A taint that waits behind another task is dropped at once. The engine
+    /// sends no event for that, which must not leave the explorer waiting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_an_op_that_waits_its_turn_ends_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) =
+            sh_app_running(tmp.path().to_path_buf(), "echo ready; exec sleep 30").await;
+        let mut explorer = explorer_with(&["r.a", "r.b"]);
+        explorer.multi_select = vec![0, 1];
+        app.state_explorer = Some(explorer);
+        app.request_op_confirm(ExplorerOpKind::Taint);
+        app.start_op();
+        app.stop_op();
+        let not_done = |addr: &str| (addr.to_string(), OpOutcome::NotDone);
+        assert_eq!(
+            op_entries(&mut app).await,
+            [not_done("r.a"), not_done("r.b")]
+        );
+        assert_eq!(app.engine.tasks[0].status, TaskStatus::Running);
+    }
+
+    /// A targeted destroy is one command that is on the board: the user can go
+    /// there, and it runs on. `C` in the explorer doesn't touch it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_targeted_op_can_be_left_to_the_run_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = echo_multi_app(tmp.path().to_path_buf(), 2);
+        app.enqueue_plan(&[0], Origin::User);
+        let mut explorer = explorer_with(&["r.a"]);
+        explorer.module_idx = 1;
+        app.state_explorer = Some(explorer);
+        app.request_op_confirm(ExplorerOpKind::TargetedDestroy);
+        app.start_op();
+        app.stop_op();
+        assert!(!pending_op(&app).unwrap().stopped);
+
+        app.follow_op();
+        assert!(app.state_explorer.is_none());
+        assert_eq!(app.screen, Screen::Run);
+        assert_eq!(app.run_cursor_path(), Some(app.modules[1].path.clone()));
+        let id = app.run_display_task_id().unwrap();
+        assert_eq!(app.engine.task(id).unwrap().command, "destroy");
+        drain_engine(&mut app).await;
+        assert_eq!(app.engine.task(id).unwrap().status, TaskStatus::Success);
     }
 
     // ── Explorer tasks become first-class on the Run board ────────

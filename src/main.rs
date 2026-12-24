@@ -721,7 +721,7 @@ impl HeadlessRun {
                             }
                         }
                     }
-                    Some(EngineUpdate::Started) | Some(EngineUpdate::Finished { .. }) => {}
+                    Some(EngineUpdate::Started) | Some(EngineUpdate::Finished) => {}
                     // Channel closed unexpectedly (shouldn't happen — the engine
                     // holds its own sender for as long as it's alive).
                     None => break,
