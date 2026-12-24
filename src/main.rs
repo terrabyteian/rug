@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::ffi::OsStr;
 use std::io::IsTerminal;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -61,28 +62,55 @@ enum Commands {
     /// Run an arbitrary terraform subcommand on matching modules.
     Exec(ExecArgs),
     /// List discovered modules and exit.
-    List,
+    List(SelectArgs),
     /// Talk to a rug that is open in another terminal.
     Ctl(ctl::CtlArgs),
     /// Teach coding agents to use rug.
     Skill(skill::SkillArgs),
 }
 
-#[derive(Parser, Debug)]
-struct RunArgs {
+/// Which modules a command is for. Resolved by `select_modules`.
+#[derive(clap::Args, Debug, Default)]
+struct SelectArgs {
+    /// Only modules whose path, as shown by `rug list`, contains this
+    /// substring. Repeat it to add modules that contain another.
+    #[arg(long, value_name = "STRING")]
+    filter: Vec<String>,
+
+    /// Leave out modules whose path contains this substring, even if --filter
+    /// matches them. Can be repeated. It is an error if it matches no module.
+    #[arg(long, value_name = "STRING")]
+    exclude: Vec<String>,
+}
+
+/// The flags every command that runs terraform takes.
+#[derive(clap::Args, Debug)]
+struct RunFlags {
     /// Run on all discovered root modules (the default without --filter).
     // Never read: it exists so a script can say what it means.
     #[arg(long)]
     all: bool,
 
-    /// Only run on modules whose path, as shown by `rug list`, contains this
-    /// substring.
-    #[arg(long)]
-    filter: Option<String>,
+    #[command(flatten)]
+    select: SelectArgs,
+
+    /// How many modules to run at once, instead of `parallelism` in rug.toml.
+    #[arg(long, value_name = "N")]
+    parallelism: Option<NonZeroUsize>,
+}
+
+#[derive(Parser, Debug)]
+struct RunArgs {
+    #[command(flatten)]
+    flags: RunFlags,
 
     /// Skip confirmation prompt (for apply and destroy).
     #[arg(long, short = 'y')]
     yes: bool,
+
+    /// Extra arguments passed to terraform.
+    #[arg(last = true)]
+    extra: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -94,14 +122,8 @@ struct ExecArgs {
     #[arg(trailing_var_arg = true)]
     extra: Vec<String>,
 
-    /// Run on all discovered root modules (the default without --filter).
-    #[arg(long)]
-    all: bool,
-
-    /// Only run on modules whose path, as shown by `rug list`, contains this
-    /// substring.
-    #[arg(long)]
-    filter: Option<String>,
+    #[command(flatten)]
+    flags: RunFlags,
 }
 
 /// Raise the soft fd limit toward the hard limit. Each cached plan pins one
@@ -160,7 +182,8 @@ async fn main() -> Result<ExitCode> {
     let all_modules = found.modules;
     // Said where someone is asking why a module is missing, not on every run.
     if !found.skipped_worktrees.is_empty()
-        && (matches!(cli.command, Some(Commands::List)) || !all_modules.iter().any(|m| m.is_root()))
+        && (matches!(cli.command, Some(Commands::List(_)))
+            || !all_modules.iter().any(|m| m.is_root()))
     {
         warn(&skipped_worktrees_line(&found.skipped_worktrees));
     }
@@ -183,7 +206,12 @@ async fn main() -> Result<ExitCode> {
             }
         }
 
-        Some(Commands::List) => {
+        Some(Commands::List(select)) => {
+            // First, so that a bad selection prints nothing to stdout.
+            let modules = select_modules(all_modules.iter().collect(), &select)?;
+            if modules.is_empty() && !all_modules.is_empty() {
+                anyhow::bail!("no matching modules found");
+            }
             match &config.source {
                 Some(path) => emit(&format!("config: {}", path.display())),
                 None => emit("config: (defaults)"),
@@ -191,7 +219,7 @@ async fn main() -> Result<ExitCode> {
             if all_modules.is_empty() {
                 emit(&format!("No modules found under {}", root.display()));
             } else {
-                for m in &all_modules {
+                for m in modules {
                     let tag = if m.is_root() { "" } else { " (library)" };
                     emit(&format!("{}{}", m.display_name, tag));
                 }
@@ -205,6 +233,7 @@ async fn main() -> Result<ExitCode> {
             return run_headless_cmd(&config, &all_modules, "init", &[], &args, false).await;
         }
         Some(Commands::Plan(args)) => {
+            check_plan_args(&args.extra)?;
             return run_headless_cmd(&config, &all_modules, "plan", &[], &args, false).await;
         }
         Some(Commands::Apply(args)) => {
@@ -231,12 +260,11 @@ async fn main() -> Result<ExitCode> {
         }
         Some(Commands::Exec(e)) => {
             let ra = RunArgs {
-                all: e.all,
-                filter: e.filter,
+                flags: e.flags,
                 yes: true,
+                extra: e.extra,
             };
-            return run_headless_cmd(&config, &all_modules, &e.subcommand, &e.extra, &ra, false)
-                .await;
+            return run_headless_cmd(&config, &all_modules, &e.subcommand, &[], &ra, false).await;
         }
     }
 
@@ -450,40 +478,113 @@ fn summary_lines(tasks: &[&Task], color: bool) -> Vec<String> {
     lines
 }
 
+/// The modules of `candidates` that `select` asks for, in the same order: those
+/// that contain any `--filter` (all of them without one) and no `--exclude`.
+///
+/// Values that can't mean what the user thinks are errors, because the run
+/// they would widen may be a `destroy -y`:
+/// - An empty one, usually an unset variable in a script. Every path contains
+///   "", so `--filter ""` would select everything and `--exclude ""` nothing.
+/// - An `--exclude` that matches no candidate, usually a typo. A warning would
+///   scroll past while the module it was meant to protect is destroyed. It is
+///   looked up among all candidates, not just the filtered ones: a module that
+///   exists but was not going to run anyway is as safe as the user wanted.
+///
+/// An empty result is not an error here: callers word that themselves.
+fn select_modules<'a>(
+    candidates: Vec<&'a module::Module>,
+    select: &SelectArgs,
+) -> Result<Vec<&'a module::Module>> {
+    if select.filter.iter().any(String::is_empty) {
+        anyhow::bail!("--filter is empty; leave it out to select every module");
+    }
+    if select.exclude.iter().any(String::is_empty) {
+        anyhow::bail!("--exclude is empty; leave it out to exclude nothing");
+    }
+    for ex in &select.exclude {
+        // With no modules at all, that is the problem to report.
+        if !candidates.is_empty() && !candidates.iter().any(|m| m.display_name.contains(ex)) {
+            anyhow::bail!("--exclude {ex:?} matches no module, so it would protect nothing");
+        }
+    }
+    let matches = |m: &module::Module, any: &[String]| {
+        any.iter().any(|s| m.display_name.contains(s.as_str()))
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|m| select.filter.is_empty() || matches(m, &select.filter))
+        .filter(|m| !matches(m, &select.exclude))
+        .collect())
+}
+
+/// Refuse the one `plan` argument that would make rug's report false: with
+/// `-detailed-exitcode` a plan that worked and found changes exits 2, and
+/// every non-zero exit is a failed task. Anything else is terraform's to judge.
+fn check_plan_args(extra: &[String]) -> Result<()> {
+    let is_it = |a: &String| {
+        let name = a.split('=').next().unwrap_or(a);
+        matches!(name, "-detailed-exitcode" | "--detailed-exitcode")
+    };
+    if extra.iter().any(is_it) {
+        anyhow::bail!(
+            "-detailed-exitcode is not supported: a plan with changes would be reported as \
+             failed; leave it out and read the resource counts in the summary"
+        );
+    }
+    Ok(())
+}
+
+/// `rug_args` are the ones rug itself adds. The user's follow them, so that a
+/// positional argument (a plan file for `apply`) stays behind every flag,
+/// where terraform wants it.
 async fn run_headless_cmd(
     config: &Config,
     all_modules: &[module::Module],
     command: &str,
-    extra_args: &[String],
+    rug_args: &[String],
     run_args: &RunArgs,
     needs_confirm: bool,
 ) -> Result<ExitCode> {
-    let filter = run_args.filter.as_deref().unwrap_or("");
-    // Every path contains "", so `destroy -y --filter "$UNSET"` would hit
-    // every module. Someone who passes a filter means to narrow the run.
-    if run_args.filter.is_some() && filter.is_empty() {
-        anyhow::bail!("--filter is empty; leave it out to run on every module");
-    }
-    let modules: Vec<&module::Module> = all_modules
-        .iter()
-        .filter(|m| m.is_root())
-        .filter(|m| filter.is_empty() || m.display_name.contains(filter))
-        .collect();
+    let roots = all_modules.iter().filter(|m| m.is_root()).collect();
+    let modules = select_modules(roots, &run_args.flags.select)?;
 
     if modules.is_empty() {
         anyhow::bail!("no matching root modules found");
     }
 
     if needs_confirm && !run_args.yes {
-        confirm_headless(command, &modules)?;
+        confirm_headless(command, &modules, &run_args.extra)?;
     }
 
-    run_headless(config, &modules, command, extra_args).await
+    let parallelism = run_args
+        .flags
+        .parallelism
+        .map_or(config.parallelism, NonZeroUsize::get);
+    let args = [rug_args, &run_args.extra].concat();
+    run_headless(config, &modules, command, &args, parallelism).await
+}
+
+/// Arguments as one line for a person to check. One that has a space, a quote
+/// or a control character is quoted and escaped, so it can neither pass for
+/// two arguments nor disturb the terminal.
+fn format_args_line(args: &[String]) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_=./:,+@%[]".contains(c);
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(plain) {
+                a.clone()
+            } else {
+                format!("{a:?}")
+            }
+        })
+        .collect();
+    quoted.join(" ")
 }
 
 /// Print a confirmation prompt to stderr and read a response from stdin.
 /// Returns Ok(()) if the user confirmed, `Err` if they declined.
-fn confirm_headless(command: &str, modules: &[&module::Module]) -> Result<()> {
+fn confirm_headless(command: &str, modules: &[&module::Module], extra: &[String]) -> Result<()> {
     use std::io::{self, BufRead, Write};
 
     let cmd = command.to_uppercase();
@@ -493,6 +594,10 @@ fn confirm_headless(command: &str, modules: &[&module::Module]) -> Result<()> {
     eprintln!("\nAbout to run {cmd} on {n} {noun}:");
     for m in modules {
         eprintln!("  • {}", m.display_name);
+    }
+    // They can change what is being approved: `apply -- -destroy` destroys.
+    if !extra.is_empty() {
+        eprintln!("\nExtra arguments: {}", format_args_line(extra));
     }
     eprint!("\nContinue? [y/N] ");
     io::stderr().flush().ok();
@@ -533,7 +638,8 @@ async fn run_headless(
     config: &Config,
     modules: &[&module::Module],
     command: &str,
-    extra_args: &[String],
+    args: &[String],
+    parallelism: usize,
 ) -> Result<ExitCode> {
     use engine::{EngineUpdate, TaskEngine, TaskSpec};
 
@@ -549,7 +655,7 @@ async fn run_headless(
     let mut signals = signals::Signals::install().context("installing signal handlers")?;
     let mut stopped_by = None;
 
-    let mut engine = TaskEngine::new(config.binary.clone(), config.parallelism);
+    let mut engine = TaskEngine::new(config.binary.clone(), parallelism);
 
     let task_ids: Vec<usize> = modules
         .iter()
@@ -558,7 +664,7 @@ async fn run_headless(
                 module_path: module.path.clone(),
                 module_name: module.display_name.clone(),
                 command: command.to_string(),
-                args: extra_args.to_vec(),
+                args: args.to_vec(),
                 plan_output: None,
                 targets: Vec::new(),
                 apply_plan: None,
@@ -639,6 +745,155 @@ mod tests {
 
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))
+    }
+
+    /// Root modules with these display names.
+    fn modules(names: &[&str]) -> Vec<module::Module> {
+        let root = std::path::Path::new("/r");
+        let kind = module::ModuleKind::Root;
+        names
+            .iter()
+            .map(|n| module::Module::new(root.join(n), root, kind.clone()))
+            .collect()
+    }
+
+    fn selected(filter: &[&str], exclude: &[&str]) -> Result<Vec<String>> {
+        let all = modules(&["app/api", "app/web", "data/prod-db", "net/dns", "net/vpc"]);
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        let select = SelectArgs {
+            filter: own(filter),
+            exclude: own(exclude),
+        };
+        let picked = select_modules(all.iter().collect(), &select)?;
+        Ok(picked.iter().map(|m| m.display_name.clone()).collect())
+    }
+
+    /// A module needs to match one filter, not all, is listed once however
+    /// many it matches, and keeps its place in the module order.
+    #[test]
+    fn filters_add_up() {
+        assert_eq!(selected(&[], &[]).unwrap().len(), 5);
+        assert_eq!(
+            selected(&["vpc", "api", "app/"], &[]).unwrap(),
+            ["app/api", "app/web", "net/vpc"]
+        );
+        assert!(selected(&["nope"], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn exclude_wins_over_filter() {
+        assert_eq!(
+            selected(&[], &["prod", "app"]).unwrap(),
+            ["net/dns", "net/vpc"]
+        );
+        assert_eq!(selected(&["net"], &["dns"]).unwrap(), ["net/vpc"]);
+        assert!(selected(&["dns"], &["net"]).unwrap().is_empty());
+    }
+
+    /// An unset variable must not select everything, nor look like it
+    /// protects something, even next to a good value.
+    #[test]
+    fn empty_filter_and_exclude_are_errors() {
+        let err = |f: &[&str], e: &[&str]| selected(f, e).unwrap_err().to_string();
+        assert!(err(&[""], &[]).contains("--filter is empty"));
+        assert!(err(&["vpc", ""], &[]).contains("--filter is empty"));
+        assert!(err(&[], &[""]).contains("--exclude is empty"));
+        assert!(err(&[], &["prod", ""]).contains("--exclude is empty"));
+    }
+
+    /// A typo in `--exclude` stops the run instead of running the module it
+    /// was meant to protect. One that names a module the filter already left
+    /// out is no typo.
+    #[test]
+    fn exclude_that_matches_nothing_is_an_error() {
+        let err = selected(&[], &["app", "prdo"]).unwrap_err().to_string();
+        assert!(err.contains("\"prdo\""), "names the typo: {err}");
+        assert_eq!(
+            selected(&["net"], &["prod"]).unwrap(),
+            ["net/dns", "net/vpc"]
+        );
+        // No modules at all: not the exclude's fault.
+        let select = SelectArgs {
+            exclude: vec!["prod".into()],
+            ..Default::default()
+        };
+        assert!(select_modules(Vec::new(), &select).unwrap().is_empty());
+    }
+
+    fn run_args(argv: &[&str]) -> Result<RunArgs, clap::Error> {
+        match Cli::try_parse_from(argv)?.command {
+            Some(Commands::Plan(a) | Commands::Destroy(a)) => Ok(a),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    /// Everything after `--` is terraform's, even what looks like a rug flag;
+    /// before it, only rug's own flags are accepted.
+    #[test]
+    fn extra_arguments_need_the_double_dash() {
+        let a = run_args(&[
+            "rug",
+            "destroy",
+            "--filter",
+            "a",
+            "--filter",
+            "b",
+            "--",
+            "-y",
+            "--exclude",
+            "x",
+        ])
+        .unwrap();
+        assert_eq!(a.flags.select.filter, ["a", "b"]);
+        assert!(a.flags.select.exclude.is_empty());
+        assert!(!a.yes);
+        assert_eq!(a.extra, ["-y", "--exclude", "x"]);
+        assert!(run_args(&["rug", "plan", "-lock=false"]).is_err());
+        assert!(run_args(&["rug", "plan", "vpc"]).is_err());
+    }
+
+    /// Zero permits would park every task forever.
+    #[test]
+    fn parallelism_flag_is_at_least_one() {
+        let a = run_args(&["rug", "plan", "--parallelism", "3"]).unwrap();
+        assert_eq!(a.flags.parallelism.map(NonZeroUsize::get), Some(3));
+        assert!(run_args(&["rug", "plan", "--parallelism", "0"]).is_err());
+        assert!(run_args(&["rug", "plan", "--parallelism", "-1"]).is_err());
+    }
+
+    #[test]
+    fn detailed_exitcode_is_refused() {
+        let check = |a: &str| check_plan_args(&["-lock=false".to_string(), a.to_string()]);
+        for a in [
+            "-detailed-exitcode",
+            "--detailed-exitcode",
+            "-detailed-exitcode=true",
+        ] {
+            assert!(check(a).is_err(), "{a}");
+        }
+        for a in [
+            "-json",
+            "-out=tfplan",
+            "-destroy",
+            "-var=x=-detailed-exitcode",
+        ] {
+            assert!(check(a).is_ok(), "{a}");
+        }
+    }
+
+    /// The prompt shows argument boundaries and never a raw control character.
+    #[test]
+    fn args_line_quotes_what_could_mislead() {
+        let line = |a: &[&str]| {
+            let args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            format_args_line(&args)
+        };
+        assert_eq!(
+            line(&["-lock=false", "-target=module.a[0]", "prod.tfplan"]),
+            "-lock=false -target=module.a[0] prod.tfplan"
+        );
+        assert_eq!(line(&["-var=a=b c", ""]), r#""-var=a=b c" """#);
+        assert_eq!(line(&["-x\x1b[2K\n"]), r#""-x\u{1b}[2K\n""#);
     }
 
     #[test]
