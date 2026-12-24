@@ -474,6 +474,25 @@ impl TaskEngine {
             .or_else(|| tasks().max_by_key(|t| t.id))
     }
 
+    /// The last task that failed in `shown`'s module before it, from id `from`
+    /// on, unless the same command has finished there since: then that result is
+    /// the one that counts. Untargeted, it also stands for a targeted one.
+    pub fn failure_before(&self, shown: &Task, from: usize) -> Option<&Task> {
+        let tasks = self.tasks.iter();
+        let row = tasks.filter(|t| t.id >= from && t.module_path == shown.module_path);
+        let failed = row.clone().filter(|t| {
+            t.id < shown.id
+                && t.status == TaskStatus::Failed
+                && !row.clone().any(|later| {
+                    later.id > t.id
+                        && later.command == t.command
+                        && matches!(later.status, TaskStatus::Success | TaskStatus::Failed)
+                        && (later.targets.is_empty() || later.targets == t.targets)
+                })
+        });
+        failed.max_by_key(|t| t.id)
+    }
+
     /// The id the next task will get.
     pub fn next_task_id(&self) -> usize {
         self.next_task_id

@@ -267,6 +267,8 @@ in the same command still count, and their plans are kept.
 - In a module where something is running, your task waits behind it. `modules` then
   lists the running task followed by `[then task 12 …]`, and `output` with the
   module's name prints the running one, so use your task's id.
+- `[earlier task 11  destroy  failed …]` in `modules` is a failure from before the
+  task that is listed. Don't let your plan's success hide it: tell the user.
 - `--show` puts the first module on the user's screen. If they are busy there,
   rug leaves it alone and prints `not shown`. The plan runs anyway, so don't keep
   trying.

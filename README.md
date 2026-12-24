@@ -110,6 +110,11 @@ One task runs per module at a time, and one more can wait behind it. The row
 shows the running one until it is done, with what comes next beside it:
 `apply +plan` (just `+` in a narrow terminal).
 
+If a task fails and another one takes over its row, `rug ctl`'s or one you had
+queued, the row keeps a red `✗destroy`, and `e` shows what the failed task
+printed. The mark goes away when the same command finishes there, or when you start
+something else in that module yourself.
+
 ### Apply the exact plan you reviewed
 
 A successful plan is saved per module and badged `P:{age}`. Apply consumes that
@@ -401,7 +406,7 @@ rug ctl apply 1 --wait               # ask you to apply plan 1, and wait for it
 |---|---|
 | `ready` | Wait until a rug for this project is open (`--timeout`, 10 seconds by default) |
 | `status` | Show the active tasks, cached plans and open requests, with their ids |
-| `modules` | List the modules, each with the task running there or else the last one that ran, the task queued behind it, and the cached plan |
+| `modules` | List the modules, each with the task running there or else the last one that ran, the task queued behind it, an earlier one that failed, and the cached plan |
 | `refresh` | Look for modules again, as `r` does, and print which were added or removed |
 | `output <module or task id>` | Print a task's output: the last 200 lines, or `--tail N` / `--all`. Write a module whose name is a number as `./123` |
 | `wait <id>…` | Wait for tasks to finish, or for you to answer requests and for what they start. `--timeout` stops the waiting, nothing else |
@@ -652,6 +657,7 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 | `*` / `c` | Select all rows / clear subset |
 | `!` | Make the failed rows the subset, so `p` or `a` retries just those (again to unmark them) |
 | `f` / `F` | Jump to the next / previous failed row |
+| `e` | Show the output of the failed task marked `✗` on the row, or go back |
 | `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked; a `+` [guest row](#agent-control) only if marked) |
 | `I` / `P` / `A` / `D` | Same, highlighted row only |
 | `u` / `U` | Init `-upgrade` / force-unlock |
