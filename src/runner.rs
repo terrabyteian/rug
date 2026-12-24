@@ -158,7 +158,7 @@ pub fn spawn_task(
                 handle.raw_fd()
             });
             // SAFETY: the closure runs in the forked child before exec and
-            // only calls setsid and fcntl, which are async-signal-safe.
+            // only calls setsid, signal and fcntl, which are async-signal-safe.
             unsafe {
                 cmd.pre_exec(move || {
                     // A session of its own, for two reasons.
@@ -179,6 +179,12 @@ pub fn spawn_task(
                     // of hanging — a mere background process group would be
                     // stopped by SIGTTIN the moment it tried to read.
                     if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // A shell starts a background job (`rug … &` in a script)
+                    // with SIGINT ignored, and children inherit that. A
+                    // cancel is a SIGINT, so it has to reach this one.
+                    if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
                         return Err(std::io::Error::last_os_error());
                     }
                     if let Some(raw) = plan_raw {
@@ -457,6 +463,22 @@ mod tests {
         assert_eq!(pgid, pid, "child does not lead its process group");
         assert_eq!(sid, pid, "child does not lead its session");
         assert_ne!(sid, ours);
+
+        handle.cancel();
+        assert_eq!(next_line(&mut rx).await, None);
+    }
+
+    /// A cancel reaches the child even if SIGINT was ignored when rug started,
+    /// as it is for a background job of a script.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_works_when_sigint_was_ignored() {
+        // SAFETY: plain libc calls; no test sends this process a SIGINT.
+        let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let (mut handle, mut rx) = spawn_sh("echo ready; exec sleep 30");
+        let ready = next_line(&mut rx).await;
+        unsafe { libc::signal(libc::SIGINT, before) };
+        assert_eq!(ready.as_deref(), Some("ready"));
 
         handle.cancel();
         assert_eq!(next_line(&mut rx).await, None);
