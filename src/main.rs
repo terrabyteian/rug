@@ -24,6 +24,7 @@ use clap::{Parser, Subcommand};
 use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -786,7 +787,7 @@ impl HeadlessRun {
     /// `Ok(None)` is a yes, `Err` a no, and `Ok(Some(_))` the exit status after
     /// a signal, which is not left to wait for an answer.
     async fn confirm(&mut self, extra: &[String]) -> Result<Option<ExitCode>> {
-        use std::io::{BufRead, Write};
+        use std::io::Write;
 
         // They can change what is being approved: `apply -- -destroy` destroys.
         if !extra.is_empty() {
@@ -794,7 +795,8 @@ impl HeadlessRun {
         }
         // Keys pressed while the plans were running are no answer to a question
         // that was not on the screen yet.
-        if std::io::stdin().is_terminal() {
+        let from_terminal = std::io::stdin().is_terminal();
+        if from_terminal {
             // SAFETY: a plain libc call; on failure the input just stays.
             unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
         }
@@ -804,19 +806,24 @@ impl HeadlessRun {
             let _ = stderr.flush();
         }
 
-        self.answer(|| {
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-            Ok(line)
-        })
-        .await
+        self.answer(move || read_answer(std::io::stdin().lock(), from_terminal))
+            .await
     }
 
-    /// The result of `confirm`, given how to read the line with the answer.
+    /// The result of `confirm`, given how to read the line with the answer:
+    /// `None` if the terminal went away instead (`read_answer`).
     async fn answer(
         &mut self,
-        read: impl FnOnce() -> std::io::Result<String> + Send + 'static,
+        read: impl FnOnce() -> std::io::Result<Option<String>> + Send + 'static,
     ) -> Result<Option<ExitCode>> {
+        let stopped = |sig: Signal| {
+            end_ctrl_c_line(sig);
+            warn(&format!(
+                "rug: stopped by {}: nothing was applied",
+                sig.name()
+            ));
+            Ok(Some(ExitCode::from(sig.exit_code())))
+        };
         // A thread of its own, because nothing can interrupt the read. The
         // process does not wait for it to exit, as it would for a blocking
         // task of the runtime.
@@ -825,12 +832,16 @@ impl HeadlessRun {
         let line = tokio::select! {
             // A signal wins over an answer that is there already.
             biased;
-            sig = self.signals.recv() => {
-                end_ctrl_c_line(sig);
-                warn(&format!("rug: stopped by {}: nothing was applied", sig.name()));
-                return Ok(Some(ExitCode::from(sig.exit_code())));
-            }
+            sig = self.signals.recv() => return stopped(sig),
             line = answer => line.context("reading the answer")??,
+        };
+        let Some(line) = line else {
+            // The read can end before the SIGHUP that comes with it arrives.
+            // Under `nohup` none does.
+            return match tokio::time::timeout(HANGUP_WAIT, self.signals.recv()).await {
+                Ok(sig) => stopped(sig),
+                Err(_) => anyhow::bail!("the terminal was closed: nothing was applied"),
+            };
         };
         match line.trim().to_lowercase().as_str() {
             "y" | "yes" => Ok(None),
@@ -851,6 +862,43 @@ impl HeadlessRun {
         };
         (run, tx)
     }
+}
+
+/// How long to wait for the SIGHUP after the terminal went away. It can come from
+/// the shell rug was started in, which gets its own first.
+const HANGUP_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the terminal `fd` is gone. Asking if it is a terminal won't do: on
+/// macOS it still is one.
+fn hung_up(fd: std::os::fd::RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and a timeout of zero, so it returns at once.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & libc::POLLHUP != 0
+}
+
+/// Read the line with the answer from stdin, which is a terminal if
+/// `from_terminal`. `None` if that terminal was closed before the line was
+/// complete: what was typed of it is no answer. Ctrl-D also ends the input, but
+/// leaves the terminal there.
+fn read_answer(
+    stdin: impl std::io::Read + AsRawFd,
+    from_terminal: bool,
+) -> std::io::Result<Option<String>> {
+    use std::io::BufRead;
+
+    let mut stdin = std::io::BufReader::new(stdin);
+    let mut line = String::new();
+    let read = stdin.read_line(&mut line);
+    if from_terminal && !line.ends_with('\n') && hung_up(stdin.get_ref().as_raw_fd()) {
+        return Ok(None);
+    }
+    read?;
+    Ok(Some(line))
 }
 
 /// A terminal echoes Ctrl-C as `^C` with no newline.
@@ -1023,10 +1071,13 @@ mod tests {
     async fn only_a_yes_confirms() {
         let (mut run, _signals) = HeadlessRun::for_test("true");
         for yes in ["y\n", "Y", " yes \n"] {
-            assert_eq!(run.answer(|| Ok(yes.to_string())).await.unwrap(), None);
+            assert_eq!(
+                run.answer(|| Ok(Some(yes.to_string()))).await.unwrap(),
+                None
+            );
         }
         for no in ["", "\n", "n\n", "yy\n"] {
-            let error = run.answer(|| Ok(no.to_string())).await.unwrap_err();
+            let error = run.answer(|| Ok(Some(no.to_string()))).await.unwrap_err();
             assert_eq!(error.to_string(), "aborted by user");
         }
     }
@@ -1043,6 +1094,72 @@ mod tests {
             .await
             .expect("still waiting after 10s");
         assert_eq!(code.unwrap(), Some(ExitCode::from(130)));
+    }
+
+    /// Closing the terminal ends the read, and the SIGHUP follows. It decides the
+    /// exit status.
+    #[tokio::test]
+    async fn a_closed_terminal_waits_for_its_signal() {
+        let (mut run, signals) = HeadlessRun::for_test("true");
+        let (answer, ()) = tokio::join!(run.answer(|| Ok(None)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            signals.send(Signal::Hangup).unwrap();
+        });
+        assert_eq!(answer.unwrap(), Some(ExitCode::from(129)));
+    }
+
+    /// Under `nohup` no signal follows. That is no yes either.
+    #[tokio::test]
+    async fn a_closed_terminal_without_a_signal_applies_nothing() {
+        let (mut run, _signals) = HeadlessRun::for_test("true");
+        let error = run.answer(|| Ok(None)).await.unwrap_err();
+        assert!(error.to_string().contains("nothing was applied"));
+    }
+
+    /// A pseudo-terminal: the side a terminal window holds, and the one that is
+    /// rug's stdin.
+    #[cfg(unix)]
+    fn pty() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let (mut window, mut stdin) = (-1, -1);
+        // SAFETY: openpty only writes the two descriptors, which are then owned
+        // by nothing but the files made here.
+        unsafe {
+            let made = libc::openpty(
+                &mut window,
+                &mut stdin,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+            (
+                std::fs::File::from_raw_fd(window),
+                std::fs::File::from_raw_fd(stdin),
+            )
+        }
+    }
+
+    /// A `y` without Enter is no yes when the window is closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_terminal_is_no_answer() {
+        use std::io::Write;
+        for typed in ["", "y"] {
+            let (mut window, stdin) = pty();
+            window.write_all(typed.as_bytes()).unwrap();
+            drop(window);
+            assert_eq!(read_answer(stdin, true).unwrap(), None, "{typed:?}");
+        }
+        // Ctrl-D, and an answer. The window is still there.
+        for (typed, line) in [("\x04", ""), ("y\n", "y\n")] {
+            let (mut window, stdin) = pty();
+            window.write_all(typed.as_bytes()).unwrap();
+            assert_eq!(read_answer(stdin, true).unwrap().as_deref(), Some(line));
+        }
+        // Never one: `</dev/null`, a pipe.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(read_answer(null, false).unwrap().as_deref(), Some(""));
     }
 
     #[test]
