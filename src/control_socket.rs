@@ -452,15 +452,17 @@ mod tests {
     #[test]
     fn only_a_dead_rugs_socket_is_removed() {
         let tmp = dir();
-        // A dropped listener leaves its file behind, like a SIGKILL does.
+        // The file stays behind, like after a SIGKILL. It never listened: a
+        // child that another test forks at this moment can inherit the socket,
+        // and a listening one would go on accepting there.
         let abandon = |pid: u32| {
             let path = tmp.path().join(format!("{pid}.sock"));
-            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let socket = tokio::net::UnixSocket::new_stream().unwrap();
+            socket.bind(&path).unwrap();
             path
         };
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
-        let dead = abandon(child.id());
+        // Far above the highest pid a system hands out.
+        let dead = abandon(i32::MAX as u32);
         let live = abandon(std::process::id());
 
         assert!(find_in(tmp.path()).unwrap().is_empty());
