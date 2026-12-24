@@ -55,6 +55,9 @@ pub struct RunSession {
     pub first_task: HashMap<PathBuf, usize>,
     /// Tasks with a lower id were started before this session (`·prev`).
     pub opened_at_task: usize,
+    /// The earlier failure whose output the pane shows instead of the display
+    /// task's. Ignored once that is no longer the cursor row's earlier failure.
+    pub failed_output: Option<usize>,
     /// Output pane fills the whole window.
     pub fullscreen: bool,
     /// Display rows scrolled up from the tail; 0 = tail-follow.
@@ -82,6 +85,7 @@ impl RunSession {
             select_anchor: None,
             first_task: HashMap::new(),
             opened_at_task: 0,
+            failed_output: None,
             fullscreen: false,
             output_scroll: 0,
             output_pin: None,
@@ -1119,30 +1123,52 @@ impl App {
         display_task(&self.engine, self.session.as_ref(), path)
     }
 
-    /// Output lines of the highlighted board module's display task.
+    /// The task that failed in `path` before the one its row shows, while that
+    /// is still worth knowing: the same command has not finished there since
+    /// (`TaskEngine::failure_before`), and the user has not started anything
+    /// there after seeing it (`record_session_tasks`).
+    pub fn earlier_failure(&self, path: &Path) -> Option<&Task> {
+        earlier_failure(&self.engine, self.session.as_ref()?, path)
+    }
+
+    /// The task whose output the pane shows: the highlighted module's display
+    /// task, or its earlier failure if the user turned to that.
+    pub fn run_output_task(&self) -> Option<&Task> {
+        output_task(&self.engine, self.session.as_ref())
+    }
+
+    /// Turn the output pane to the highlighted module's earlier failure, or
+    /// back. No-op if it has none.
+    pub fn run_toggle_failed_output(&mut self) {
+        let path = self.run_cursor_path();
+        let failed = path.and_then(|p| self.earlier_failure(&p)).map(|t| t.id);
+        let Some(s) = self.session.as_mut().filter(|_| failed.is_some()) else {
+            return;
+        };
+        s.failed_output = failed.filter(|_| s.failed_output != failed);
+        s.output_scroll = 0;
+        s.output_pin = None;
+        s.selection = None;
+        s.pending_sel = None;
+    }
+
+    /// Output lines of `run_output_task`.
     pub fn run_output_lines(&self) -> &[String] {
-        self.session
-            .as_ref()
-            .and_then(|s| s.modules.get(s.cursor))
-            .and_then(|m| self.display_task_for(&m.path))
-            .map(|(t, _)| t.output_lines.as_slice())
+        self.run_output_task()
+            .map(|t| t.output_lines.as_slice())
             .unwrap_or_default()
     }
 
     /// Id of the task whose output `run_output_lines` returns, if any.
     pub fn run_display_task_id(&self) -> Option<usize> {
-        self.session
-            .as_ref()
-            .and_then(|s| s.modules.get(s.cursor))
-            .and_then(|m| self.display_task_for(&m.path))
-            .map(|(t, _)| t.id)
+        self.run_output_task().map(|t| t.id)
     }
 
-    /// Bring `self.output_layout` up to date with the highlighted board
-    /// module's display-task output at the given pane geometry.
+    /// Bring `self.output_layout` up to date with the output of
+    /// `run_output_task` at the given pane geometry.
     ///
-    /// Routed through the free `display_task` helper (rather than
-    /// `self.display_task_for`) because `lines` borrows `self.engine` while
+    /// Routed through the free `output_task` helper (rather than
+    /// `self.run_output_task`) because `lines` borrows `self.engine` while
     /// `self.output_layout` needs a simultaneous `&mut` borrow; destructuring
     /// `self` here lets the borrow checker see the two fields as disjoint.
     pub fn sync_output_layout(&mut self, width: u16, wrap: bool) {
@@ -1152,14 +1178,9 @@ impl App {
             output_layout,
             ..
         } = self;
-        let session_ref = session.as_ref();
-        let display = session_ref
-            .and_then(|s| s.modules.get(s.cursor))
-            .and_then(|m| display_task(engine, session_ref, &m.path));
-        let task_id = display.as_ref().map(|(t, _)| t.id);
-        let lines: &[String] = display
-            .map(|(t, _)| t.output_lines.as_slice())
-            .unwrap_or(&[]);
+        let shown = output_task(engine, session.as_ref());
+        let task_id = shown.map(|t| t.id);
+        let lines: &[String] = shown.map(|t| t.output_lines.as_slice()).unwrap_or(&[]);
         output_layout.sync(task_id, lines, width, wrap);
 
         // A selection anchored to a display task that's no longer showing
@@ -1207,6 +1228,7 @@ impl App {
         let changed = new != s.cursor;
         s.cursor = new;
         if changed {
+            s.failed_output = None;
             s.output_scroll = 0;
             s.output_pin = None;
             s.selection = None;
@@ -1227,6 +1249,7 @@ impl App {
         let changed = pos != s.cursor;
         s.cursor = pos;
         if changed {
+            s.failed_output = None;
             s.output_scroll = 0;
             s.output_pin = None;
             s.selection = None;
@@ -1235,12 +1258,14 @@ impl App {
         changed
     }
 
-    /// Board positions of the rows whose display task failed.
+    /// Board positions of the rows whose display task failed, or that have an
+    /// earlier failure.
     pub fn run_failed_rows(&self) -> Vec<usize> {
         let modules = self.session.iter().flat_map(|s| s.modules.iter());
         let failed = modules.enumerate().filter(|(_, m)| {
             self.display_task_for(&m.path)
                 .is_some_and(|(t, _)| t.status == TaskStatus::Failed)
+                || self.earlier_failure(&m.path).is_some()
         });
         failed.map(|(pos, _)| pos).collect()
     }
@@ -1609,10 +1634,19 @@ impl App {
         Some((n, running))
     }
 
-    /// Put tasks the user started on the rows of their modules.
+    /// Put tasks the user started on the rows of their modules. One that starts
+    /// right away begins its row anew: the user saw how things stood there and
+    /// moved on. One that has to wait says nothing about what runs before it.
     pub fn record_session_tasks(&mut self, ids: &[usize]) {
         for &id in ids {
             self.record_task(id);
+            let Some(path) = self.engine.task(id).map(|t| t.module_path.clone()) else {
+                continue;
+            };
+            let waits = self.engine.queued_task(&path).is_some_and(|t| t.id == id);
+            if let Some(session) = self.session.as_mut().filter(|_| !waits) {
+                session.first_task.insert(path, id);
+            }
         }
     }
 
@@ -1731,6 +1765,7 @@ impl App {
         if let Some(pos) = session.modules.iter().position(|m| m.path == path) {
             session.cursor = pos;
         }
+        session.failed_output = None;
         session.output_scroll = 0;
         session.output_pin = None;
         session.selection = None;
@@ -3121,6 +3156,25 @@ fn display_task<'a>(
     Some((task, task.id < session.opened_at_task))
 }
 
+/// See `App::earlier_failure`; free for the same reason as `display_task`.
+fn earlier_failure<'a>(
+    engine: &'a TaskEngine,
+    session: &RunSession,
+    path: &Path,
+) -> Option<&'a Task> {
+    let (shown, _) = display_task(engine, Some(session), path)?;
+    engine.failure_before(shown, *session.first_task.get(path)?)
+}
+
+/// See `App::run_output_task`; free for the same reason as `display_task`.
+fn output_task<'a>(engine: &'a TaskEngine, session: Option<&RunSession>) -> Option<&'a Task> {
+    let session = session?;
+    let path = &session.modules.get(session.cursor)?.path;
+    earlier_failure(engine, session, path)
+        .filter(|t| session.failed_output == Some(t.id))
+        .or_else(|| display_task(engine, Some(session), path).map(|(t, _)| t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4337,6 +4391,83 @@ mod tests {
         assert_eq!(shown(&app), Some((next, false)));
         drain_engine(&mut app).await;
         assert_eq!(shown(&app), Some((next, false)));
+    }
+
+    /// A failed task is noted on its row once another has taken it over, until
+    /// its command finishes there again or the user moves on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_failure_stays_on_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = echo_multi_app(dir.path().to_path_buf(), 2);
+        app.engine = TaskEngine::new("sh".to_string(), 1);
+        app.multi_select = vec![0, 1];
+        app.enter_run();
+        let path = app.modules[0].path.clone();
+        let script = |name: &str, body: &str| std::fs::write(path.join(name), body).unwrap();
+        script("destroy", "echo boom; exit 1");
+        script("plan", "echo planned");
+        // `sh plan` runs the file `plan` in the module's directory.
+        let user = |app: &mut App, command: &str| {
+            let ids = app.enqueue_command(command, vec![], &[0], Origin::User);
+            app.record_session_tasks(&ids);
+            ids[0]
+        };
+        let ctl = |app: &mut App, command: &str| {
+            let ids = app.enqueue_command(command, vec![], &[0], Origin::Ctl);
+            app.record_ctl_tasks(&ids);
+            ids[0]
+        };
+        let failure = |app: &App| app.earlier_failure(&path).map(|t| t.id);
+
+        let destroy = user(&mut app, "destroy");
+        let plan = ctl(&mut app, "plan");
+        drain_engine(&mut app).await;
+        assert_eq!(app.run_display_task_id(), Some(plan));
+        assert_eq!(failure(&app), Some(destroy));
+        assert_eq!(app.run_failed_rows(), [0]);
+
+        // The pane turns to it and back, and not on another row.
+        app.run_toggle_failed_output();
+        assert_eq!(app.run_display_task_id(), Some(destroy));
+        assert_eq!(app.run_output_lines(), ["boom"]);
+        app.run_toggle_failed_output();
+        assert_eq!(app.run_output_lines(), ["planned"]);
+        app.run_toggle_failed_output();
+        app.run_move_cursor(1);
+        app.run_toggle_failed_output();
+        assert_eq!(app.run_display_task_id(), None);
+        app.run_move_cursor(-1);
+        assert_eq!(app.run_display_task_id(), Some(plan));
+
+        // Other commands leave it. The same one, failed or not, replaces it.
+        ctl(&mut app, "plan");
+        drain_engine(&mut app).await;
+        assert_eq!(failure(&app), Some(destroy));
+        let again = ctl(&mut app, "destroy");
+        drain_engine(&mut app).await;
+        assert_eq!(
+            (app.run_display_task_id(), failure(&app)),
+            (Some(again), None)
+        );
+        ctl(&mut app, "plan");
+        drain_engine(&mut app).await;
+        assert_eq!(failure(&app), Some(again));
+
+        // The user starts something having seen it. Queueing is not that.
+        user(&mut app, "plan");
+        assert_eq!(failure(&app), None);
+        let destroy = user(&mut app, "destroy");
+        user(&mut app, "plan");
+        drain_engine(&mut app).await;
+        let destroys = app.engine.task(destroy).unwrap().status.clone();
+        assert_eq!(destroys, TaskStatus::Cancelled, "displaced");
+        let destroy = user(&mut app, "destroy");
+        user(&mut app, "plan");
+        drain_engine(&mut app).await;
+        assert_eq!(failure(&app), Some(destroy));
+        app.clear_completed_tasks();
+        assert_eq!(failure(&app), None);
     }
 
     /// A task cancelled some other way while the dialog was up must not be

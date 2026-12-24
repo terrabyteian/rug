@@ -170,17 +170,17 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     };
     let n = session.modules.len();
 
-    // Tally display-task states across the session.
+    // Tally display-task states across the session. A row with an earlier
+    // failure counts as failed besides.
     let mut running = 0usize;
     let mut ok = 0usize;
-    let mut failed = 0usize;
+    let failed = app.run_failed_rows().len();
     for m in &session.modules {
         if let Some((t, _)) = app.display_task_for(&m.path) {
             match t.status {
                 TaskStatus::Running | TaskStatus::Pending | TaskStatus::Cancelling => running += 1,
                 TaskStatus::Success => ok += 1,
-                TaskStatus::Failed => failed += 1,
-                TaskStatus::Cancelled => {}
+                TaskStatus::Failed | TaskStatus::Cancelled => {}
             }
         }
     }
@@ -484,6 +484,14 @@ fn board_row(
         spans.push(Span::styled(format!("  {e}{pad}"), theme::dim()));
     }
 
+    // Before the counts, which are cut off first on a narrow row.
+    if let Some(failed) = app.earlier_failure(&sm.path) {
+        spans.push(Span::styled(
+            format!("  ✗{}", cmd_label(failed)),
+            theme::status_style(&failed.status),
+        ));
+    }
+
     // Resource counts.
     if show_counts {
         if let Some(t) = task {
@@ -573,7 +581,7 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(" Output ", theme::badge()),
         Span::styled(format!(" {} ", module.name), theme::title()),
     ];
-    if let Some((task, _)) = app.display_task_for(&module.path) {
+    if let Some(task) = app.run_output_task() {
         title.push(Span::styled(
             format!(" {} ", cmd_label(task)),
             theme::command_text(),
@@ -583,6 +591,10 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
             theme::status_style(&task.status),
         ));
     }
+    if let Some(label) = failed_output_hint(app) {
+        title.push(Span::raw(" "));
+        title.extend(theme::key_hint("e", &format!("{label} ")));
+    }
     f.render_widget(
         Block::default()
             .borders(Borders::TOP)
@@ -590,6 +602,18 @@ fn render_separator(f: &mut Frame, area: Rect, app: &App) {
             .title(Line::from(title)),
         area,
     );
+}
+
+/// What `e` turns the output pane to: `failed destroy`, then `back to plan`.
+fn failed_output_hint(app: &App) -> Option<String> {
+    let path = app.run_cursor_path()?;
+    let failed = app.earlier_failure(&path)?;
+    if app.run_display_task_id() == Some(failed.id) {
+        let (task, _) = app.display_task_for(&path)?;
+        Some(format!("back to {}", cmd_label(task)))
+    } else {
+        Some(format!("failed {}", cmd_label(failed)))
+    }
 }
 
 /// A task's command with its target-count suffix and `·ctl` tag
@@ -704,8 +728,12 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
                 .as_ref()
                 .and_then(|s| s.modules.iter().find(|m| m.path == p))
                 .map(|m| m.name.clone());
-            let cmd = app.display_task_for(&p).map(|(t, _)| cmd_label(t));
-            name.map(|n| format!(" {n} · {} ", cmd.unwrap_or_else(|| "—".to_string())))
+            let cmd = app.run_output_task().map(cmd_label);
+            let hint = failed_output_hint(app).map(|h| format!("· e {h} "));
+            name.map(|n| {
+                let cmd = cmd.unwrap_or_else(|| "—".to_string());
+                format!(" {n} · {cmd} {}", hint.unwrap_or_default())
+            })
         })
         .unwrap_or_else(|| " output ".to_string());
 
@@ -864,6 +892,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
 
         KeyCode::Char('f') => app.run_move_to_failed(false),
         KeyCode::Char('F') => app.run_move_to_failed(true),
+        KeyCode::Char('e') => app.run_toggle_failed_output(),
 
         // Output scroll.
         KeyCode::PageDown => {

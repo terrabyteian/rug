@@ -182,6 +182,9 @@ pub struct ModuleInfo {
     /// The task waiting for `task` to finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued: Option<TaskInfo>,
+    /// The task that failed before `task`, as the Run board notes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<TaskInfo>,
     /// The cached plan the next apply would use.
     pub plan: Option<PlanInfo>,
 }
@@ -549,6 +552,7 @@ fn modules(app: &App) -> ModulesInfo {
                 path: m.path.to_string_lossy().into_owned(),
                 task: app.engine.module_task(&m.path, 0).map(task_info),
                 queued: app.engine.queued_task(&m.path).map(task_info),
+                failed: app.earlier_failure(&m.path).map(task_info),
                 plan: plan_info(app, &m.path, &m.display_name),
             })
             .collect(),

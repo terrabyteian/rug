@@ -412,6 +412,7 @@ fn handle_key_event<B: ratatui::backend::Backend>(
             KeyCode::Char('G') => {
                 app.run_scroll_to_bottom();
             }
+            KeyCode::Char('e') => app.run_toggle_failed_output(),
             KeyCode::Char('w') => {
                 if let Some(s) = app.session.as_mut() {
                     s.output_wrap = !s.output_wrap;
@@ -1009,6 +1010,7 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("* / c", "all / clear subset"),
     ("!", "mark failed"),
     ("f / F", "next / prev failed"),
+    ("e", "output of ✗ task"),
     ("i / p", "init / plan"),
     ("a / d", "apply / destroy"),
     ("u / U", "upgrade / unlock"),
@@ -2796,6 +2798,35 @@ mod tests {
         let s = render_to_string(&mut app, 80, 24);
         assert!(s.contains("Cancel 2 tasks") && s.contains("plan  queued"));
         app.cancel_staged_tasks();
+    }
+
+    /// An earlier failure is on the row at every size and counts as failed, and
+    /// the pane's title says how to turn to its output and back.
+    #[test]
+    fn board_shows_an_earlier_failure() {
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, vec!["boom".to_string()]);
+        attach_output(&mut app, vec!["planned".to_string()]);
+        for (task, command) in app.engine.tasks.iter_mut().zip(["destroy", "plan"]) {
+            task.command = command.to_string();
+        }
+        app.engine.tasks[0].status = TaskStatus::Failed;
+        let path = app.modules[0].path.clone();
+        app.session.as_mut().unwrap().first_task.insert(path, 0);
+
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            assert!(s.contains("✗destroy") && s.contains("✗1"), "{w}×{h}");
+        }
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("e failed destroy") && s.contains("planned"));
+        app.run_toggle_failed_output();
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("e back to plan") && s.contains("boom"));
+        app.session.as_mut().unwrap().fullscreen = true;
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("· destroy · e back to plan"));
     }
 
     /// A targeted task's `·T{n}` chip is drawn on the board row both while the

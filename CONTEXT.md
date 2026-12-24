@@ -247,7 +247,13 @@ cancelled before. A task from before the session is tagged `·prev`, one
 `rug ctl` started `·ctl` after its command. `TaskEngine::module_task` is the
 same rule without a session, for `rug ctl` and the Select screen.
 
-**Output pane** — the display task's lines under the board, ANSI-styled,
+**Earlier failure** — a task that failed before the display task took its row
+(`App::earlier_failure`), noted there as `✗destroy` and counted as failed. It
+stands until the same command finishes in the module, or the user starts a task
+there that need not wait, which moves the row's first task on. `e` turns the
+output pane to it.
+
+**Output pane** — the display task's lines (`App::run_output_task`) under the board, ANSI-styled,
 optionally wrapped (`w`), fullscreen on `Enter`. Layout is in *char* indices
 into the ANSI-stripped line (`ui::output_layout`).
 
