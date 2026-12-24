@@ -451,6 +451,34 @@ impl TaskEngine {
         self.module_queues.contains_key(path)
     }
 
+    /// The task waiting behind the one running in `path`, if any.
+    pub fn queued_task(&self, path: &std::path::Path) -> Option<&Task> {
+        self.task(self.module_queues.get(path)?.task_id)
+    }
+
+    /// The task that tells how things stand in `path`, out of those with id
+    /// `from` or higher: the one running there, however many came after it;
+    /// else the last that ran; else, if all were cancelled before they could
+    /// start, the last of them. Ids go up, and a module's tasks run in order.
+    pub fn module_task(&self, path: &std::path::Path, from: usize) -> Option<&Task> {
+        let tasks = || {
+            let tasks = self.tasks.iter();
+            tasks.filter(move |t| t.id >= from && t.module_path == path)
+        };
+        // Only the queued task can be active as well, and it is newer.
+        let active = tasks().filter(|t| !t.status.is_terminal());
+        let ran = tasks().filter(|t| t.started_at.is_some());
+        active
+            .min_by_key(|t| t.id)
+            .or_else(|| ran.max_by_key(|t| t.id))
+            .or_else(|| tasks().max_by_key(|t| t.id))
+    }
+
+    /// The id the next task will get.
+    pub fn next_task_id(&self) -> usize {
+        self.next_task_id
+    }
+
     pub fn task(&self, id: usize) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
     }

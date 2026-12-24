@@ -751,6 +751,8 @@ fn module_lines(info: &ModulesInfo) -> Vec<String> {
     let rows = info.modules.iter().map(|m| {
         let mut parts = Vec::new();
         parts.extend(m.task.as_ref().map(describe_task));
+        let queued = m.queued.as_ref();
+        parts.extend(queued.map(|t| format!("[then {}]", describe_task(t))));
         parts.extend(
             m.plan
                 .as_ref()

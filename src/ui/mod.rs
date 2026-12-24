@@ -1606,9 +1606,12 @@ fn render_cancel_task_confirm(
     let items = tasks
         .iter()
         .map(|t| {
+            let queued = app.engine.queued_task(&t.module_path);
+            let queued = queued.is_some_and(|q| q.id == t.id);
             Line::from(vec![
                 Span::raw(format!("    • {:<name_width$}  ", t.module_name)),
                 Span::styled(t.command.clone(), Style::default().fg(Color::Blue)),
+                Span::styled(if queued { "  queued" } else { "" }, theme::dim()),
             ])
         })
         .collect();
@@ -2670,7 +2673,7 @@ mod tests {
             cancel_handle: None,
             origin: Origin::User,
         });
-        app.session.as_mut().unwrap().latest_task.insert(path, id);
+        app.session.as_mut().unwrap().first_task.insert(path, id);
     }
 
     fn draw_at(app: &mut App, w: u16, h: u16) {
@@ -2763,6 +2766,38 @@ mod tests {
         }
     }
 
+    /// The row says what waits behind the running task, at every size, and the
+    /// columns after it stay aligned. The cancel dialog lists both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn board_shows_what_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = demo_app(2);
+        for (module, name) in app.modules.iter_mut().zip(["a", "b"]) {
+            module.path = dir.path().join(name);
+            std::fs::create_dir(&module.path).unwrap();
+        }
+        app.engine = crate::engine::TaskEngine::new("sleep".to_string(), 2);
+        make_session(&mut app);
+        let ids = app.enqueue_command("5", vec![], &[0, 1], Origin::User);
+        app.record_session_tasks(&ids);
+        let ids = app.enqueue_command("plan", vec![], &[0], Origin::Ctl);
+        app.record_ctl_tasks(&ids);
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            let row = |name: &str| s.lines().find(|l| l.contains(name)).unwrap().to_string();
+            let (busy, other) = (row("mod0"), row("mod1"));
+            assert_eq!(busy.contains("5 +plan·ctl"), w >= 80, "{w}×{h}: {busy}");
+            assert!(busy.contains('+') && !other.contains('+'), "{w}×{h}");
+            let status = |l: &str| l.chars().position(|c| c == '○');
+            assert_eq!(status(&busy), status(&other), "{w}×{h}");
+        }
+        app.request_cancel_run_scope(&[0]);
+        let s = render_to_string(&mut app, 80, 24);
+        assert!(s.contains("Cancel 2 tasks") && s.contains("plan  queued"));
+        app.cancel_staged_tasks();
+    }
+
     /// A targeted task's `·T{n}` chip is drawn on the board row both while the
     /// task is Running and after it finishes (Success).
     #[test]
@@ -2788,7 +2823,7 @@ mod tests {
                 cancel_handle: None,
                 origin: Origin::User,
             });
-            app.session.as_mut().unwrap().latest_task.insert(path, 0);
+            app.session.as_mut().unwrap().first_task.insert(path, 0);
 
             let s = render_to_string(&mut app, 120, 30);
             assert!(s.contains("apply"), "command missing (terminal={terminal})");
@@ -2843,7 +2878,7 @@ mod tests {
             cancel_handle: None,
             origin: Origin::User,
         });
-        app.session.as_mut().unwrap().latest_task.insert(path0, 0);
+        app.session.as_mut().unwrap().first_task.insert(path0, 0);
 
         let path1 = app.modules[1].path.clone();
         app.engine.tasks.push(Task {
@@ -2862,7 +2897,7 @@ mod tests {
             cancel_handle: None,
             origin: Origin::User,
         });
-        app.session.as_mut().unwrap().latest_task.insert(path1, 1);
+        app.session.as_mut().unwrap().first_task.insert(path1, 1);
         // Module 2 ("queue") intentionally has no task.
 
         app
@@ -3187,7 +3222,7 @@ mod tests {
                 cancel_handle: None,
                 origin: Origin::User,
             });
-            app.session.as_mut().unwrap().latest_task.insert(path, id);
+            app.session.as_mut().unwrap().first_task.insert(path, id);
         }
     }
 
@@ -5288,7 +5323,7 @@ mod tests {
         attach_output(&mut app, lines);
         let path = app.modules[1].path.clone();
         app.engine.tasks[1].module_path = path.clone();
-        let latest = &mut app.session.as_mut().unwrap().latest_task;
+        let latest = &mut app.session.as_mut().unwrap().first_task;
         latest.insert(app.modules[0].path.clone(), 0);
         latest.insert(path, 1);
 
