@@ -617,6 +617,11 @@ the whole session or a marked subset; the `Shift` variant targets just the
 highlighted row. `Esc` returns to Select while tasks keep running; `Tab` jumps
 back into the running session. The minimum usable terminal size is 40×10.
 
+`?` lists the keys of the view you are in. If they don't all fit, `j` / `k`,
+`PgUp` / `PgDn`, `g` / `G` or the mouse wheel scroll the list; any other key
+closes it. The hints at the bottom of a view show fewer keys in a narrow
+terminal.
+
 Filtering or limiting depth keeps marked modules selected. The Select footer
 shows how many are hidden and your position in the visible list. On Run,
 `2/5 selected` means lowercase actions target the two marked modules.
@@ -733,6 +738,7 @@ covers, including those a filter hides.
 | `t` | Taint (module selections expand to member resources; data sources skipped) |
 | `D` | Remove from state (`state rm`, accepts module addresses) |
 | `r` | Refresh state |
+| `?` | Help |
 | `Esc` | Clear the applied filter, then close |
 | `q` | Close |
 

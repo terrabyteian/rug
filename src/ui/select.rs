@@ -12,7 +12,7 @@ use ratatui::{
 
 use crate::app::{App, Modal, Screen};
 use crate::discovery::library_hint;
-use crate::ui::keybar::render_keybar;
+use crate::ui::keybar::{first_fit, render_keybar, FIELD_HINTS, FIELD_HINT_MIN};
 use crate::ui::theme;
 use crate::ui::widgets::{count_spans, module_spans, path_tail, request_notice, screen_title};
 use crate::ui::ScreenAction;
@@ -171,26 +171,28 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     // Keybar (or inline filter input).
     if app.filter_active {
         f.buffer_mut().set_style(keybar_area, theme::bar());
-        let line = Line::from(vec![
+        let room = keybar_area.width.saturating_sub(2 + FIELD_HINT_MIN);
+        let mut line = Line::from(vec![
             Span::styled("/", Style::default().fg(theme::ACCENT)),
-            Span::raw(app.filter.clone()),
+            Span::raw(path_tail(&app.filter, room as usize)),
             Span::styled("▌", Style::default().fg(theme::ACCENT)),
-            Span::styled("  enter keep · esc clear", theme::bar_detail()),
         ]);
+        let hint = first_fit(FIELD_HINTS, line.width(), keybar_area.width as usize);
+        line.push_span(Span::styled(hint, theme::bar_detail()));
         f.render_widget(Paragraph::new(line), keybar_area);
     } else {
         render_keybar(
             f,
             keybar_area,
             &[
-                ("j/k", "move"),
-                ("space", "mark"),
-                ("enter", "run"),
-                ("/", "filter"),
-                ("*", "all"),
-                ("i/p/a/d", "act"),
-                ("s", "state"),
-                ("q", "quit"),
+                (5, "j/k", "move"),
+                (2, "space", "mark"),
+                (1, "enter", "run"),
+                (3, "/", "filter"),
+                (7, "*", "all"),
+                (4, "i/p/a/d", "act"),
+                (6, "s", "state"),
+                (0, "q", "quit"),
             ],
         );
     }
@@ -211,20 +213,22 @@ fn render_header(f: &mut Frame, header1: Rect, header2: Rect, app: &App) {
         } else {
             format!(" {n} module{} ", if n == 1 { "" } else { "s" })
         };
-        let resume = Line::from(vec![
+        let mut resume = Line::from(vec![
             Span::styled("tab", theme::bar_key()),
             Span::raw(" resume"),
-            Span::styled(
-                label,
-                if running > 0 {
-                    theme::multi_select_marker()
-                } else {
-                    theme::bar_detail()
-                },
-            ),
         ]);
-        width = width.saturating_sub(resume.width() + 1);
-        f.render_widget(resume.right_aligned(), header1);
+        if resume.width() + label.len() <= width {
+            let style = if running > 0 {
+                theme::multi_select_marker()
+            } else {
+                theme::bar_detail()
+            };
+            resume.push_span(Span::styled(label, style));
+        }
+        if resume.width() <= width {
+            width = width.saturating_sub(resume.width() + 1);
+            f.render_widget(resume.right_aligned(), header1);
+        }
     }
     title.push(Span::styled(
         path_tail(&app.root.to_string_lossy(), width),
@@ -278,7 +282,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
 
     match key.code {
         KeyCode::Char('q') => return ScreenAction::Quit,
-        KeyCode::Char('?') => app.modal = Some(Modal::Help),
+        KeyCode::Char('?') => app.modal = Some(Modal::Help(0)),
 
         // Navigation.
         KeyCode::Char('j') | KeyCode::Down => {

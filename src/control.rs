@@ -1610,7 +1610,7 @@ mod tests {
         app.last_input = Some(Instant::now());
         assert_eq!(ask(&mut app, show("b")).unwrap_err().code, "view_busy");
         app.last_input = Instant::now().checked_sub(crate::app::VIEW_QUIET);
-        app.modal = Some(crate::app::Modal::Help);
+        app.modal = Some(crate::app::Modal::Help(0));
         assert_eq!(ask(&mut app, show("b")).unwrap_err().code, "view_busy");
         app.modal = None;
         app.filter_active = true;

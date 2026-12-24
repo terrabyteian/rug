@@ -433,9 +433,13 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         return ScreenAction::None;
     }
 
+    if scrolls_help(app, &key) {
+        return ScreenAction::None;
+    }
+
     // Modal overlay intercepts all keys (Quit was handled above): `y` acts on
     // Confirm/CancelTasks/KillTasks/ClearTasks/Reset and anything else
-    // dismisses; Help (any key closes). A dismissed `rug ctl` request stays
+    // dismisses; Help (any key that doesn't scroll it closes). A dismissed `rug ctl` request stays
     // open: only `n` declines it, so a stray key doesn't answer the agent.
     if let Some(modal) = &app.modal {
         match modal {
@@ -533,6 +537,7 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                 KeyCode::Char('v') => {
                     app.resource_detail_toggle_reveal();
                 }
+                KeyCode::Char('?') => app.modal = Some(Modal::Help(0)),
                 _ => {}
             }
         } else if filter_active {
@@ -605,6 +610,7 @@ fn handle_key_event<B: ratatui::backend::Backend>(
                 KeyCode::Char('r') => {
                     app.refresh_state_explorer();
                 }
+                KeyCode::Char('?') => app.modal = Some(Modal::Help(0)),
                 _ => {}
             }
         }
@@ -619,6 +625,21 @@ fn handle_key_event<B: ratatui::backend::Backend>(
         ScreenAction::Quit => quit_key(app),
         ScreenAction::None => ScreenAction::None,
     }
+}
+
+/// Scroll the help overlay, if `key` does that and there is more to see.
+fn scrolls_help(app: &mut App, key: &event::KeyEvent) -> bool {
+    let page = app.viewport.help as isize;
+    let end = app.viewport.help_max as isize;
+    app.scroll_help(match key.code {
+        KeyCode::Char('j') | KeyCode::Down => 1,
+        KeyCode::Char('k') | KeyCode::Up => -1,
+        KeyCode::PageDown => page,
+        KeyCode::PageUp => -page,
+        KeyCode::Char('g') => -end,
+        KeyCode::Char('G') => end,
+        _ => return false,
+    })
 }
 
 /// A quit key was pressed: take one `App::quit_step`, and leave the event
@@ -643,13 +664,22 @@ fn fullscreen_esc(app: &mut App) {
 
 /// Handle a single mouse event against the current app state.
 fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
+    let wheel = match mouse.kind {
+        MouseEventKind::ScrollUp => -1,
+        MouseEventKind::ScrollDown => 1,
+        _ => 0,
+    };
+    if wheel != 0 && app.scroll_help(wheel) {
+        return;
+    }
+
     // Hard overlays absorb all mouse events. Help does not.
     if app.filter_active
         || app.run_search_typing()
         || app
             .modal
             .as_ref()
-            .is_some_and(|m| !matches!(m, Modal::Help))
+            .is_some_and(|m| !matches!(m, Modal::Help(_)))
     {
         return;
     }
@@ -914,6 +944,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
         }
         render_notice_over_takeover(f, area, app);
         render_quit_over_takeover(f, area, app);
+        render_help(f, area, app);
         return;
     }
 
@@ -924,7 +955,6 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
 
     match &app.modal {
         Some(Modal::Quit) => render_quit_wait(f, area, app),
-        Some(Modal::Help) => render_help(f, area, app.screen, &app.control_status),
         Some(Modal::Confirm(confirm)) => render_confirm(f, area, confirm),
         Some(Modal::RequestEnded(id)) => {
             if let Some(request) = app.request(*id) {
@@ -956,6 +986,7 @@ fn draw_app(f: &mut ratatui::Frame, app: &mut App) {
             let requests = app.open_requests().count();
             render_reset_confirm(f, area, plans, queued, finished, requests);
         }
+        Some(Modal::Help(_)) => render_help(f, area, app),
         None => {}
     }
 }
@@ -991,7 +1022,8 @@ fn render_too_small(f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), r);
 }
 
-/// Key-hint entries for the Select screen help table.
+/// Key-hint entries for the Select screen help table. In all of these a key has
+/// at most 10 columns and its text 24, to fit the narrowest terminal.
 const SELECT_HELP: &[(&str, &str)] = &[
     ("j/k ↑/↓", "move cursor"),
     ("PgUp/PgDn", "page up / down"),
@@ -1027,25 +1059,42 @@ const RUN_HELP: &[(&str, &str)] = &[
     ("a / d", "apply / destroy"),
     ("u / U", "upgrade / unlock"),
     ("I/P/A/D", "same, this row"),
-    ("+ row", "added by rug ctl: mark it to include"),
+    ("+ row", "by rug ctl: mark to use"),
     ("C / x", "cancel / clear tasks"),
     ("Enter", "fullscreen output"),
     ("drag / y", "select / copy output"),
     ("Y", "copy all output"),
     ("w", "wrap output"),
-    ("/ n N", "search output, next / prev"),
+    ("/ n N", "search, next / prev"),
     ("s", "state explorer"),
     ("o", "review rug ctl request"),
     ("Esc", "back (tasks run on)"),
     ("? / q", "help / quit"),
 ];
 
-fn render_help(
-    f: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    screen: Screen,
-    control: &ControlStatus,
-) {
+/// Key-hint entries for the state explorer help table.
+const EXPLORER_HELP: &[(&str, &str)] = &[
+    ("j/k ↑/↓", "move cursor"),
+    ("PgUp/PgDn", "page up / down"),
+    ("g / G", "first / last"),
+    ("Space", "select row or module"),
+    ("c", "clear selection"),
+    ("/ Esc", "filter / clear"),
+    ("Enter", "inspect resource"),
+    ("v", "show / hide sensitive"),
+    ("p", "targeted plan"),
+    ("a / d", "targeted apply / destroy"),
+    ("t", "taint"),
+    ("D", "remove from state"),
+    ("r", "refresh state"),
+    ("?", "help"),
+    ("Esc", "back / close"),
+    ("q", "close explorer"),
+];
+
+/// The keys of the view the overlay is over. A terminal too short for all of them
+/// gets a scrolling list, with a row that says so.
+fn render_help(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &mut App) {
     use ratatui::{
         layout::Alignment,
         style::{Modifier, Style},
@@ -1053,13 +1102,17 @@ fn render_help(
         widgets::{Clear, Paragraph},
     };
 
-    let (entries, title): (&[(&str, &str)], &str) = match screen {
-        Screen::Select => (SELECT_HELP, " Help — Select (any key to close) "),
-        Screen::Run => (RUN_HELP, " Help — Run (any key to close) "),
+    let Some(Modal::Help(scroll)) = app.modal else {
+        return;
+    };
+    let (entries, view) = match app.screen {
+        _ if app.state_explorer.is_some() => (EXPLORER_HELP, "State"),
+        Screen::Select => (SELECT_HELP, "Select"),
+        Screen::Run => (RUN_HELP, "Run"),
     };
 
     // In the border, where it costs no row on a small terminal.
-    let control = match control {
+    let control = match &app.control_status {
         ControlStatus::On => " rug ctl: on ".to_string(),
         ControlStatus::Off(why) => format!(" rug ctl: off ({why}) "),
     };
@@ -1072,7 +1125,7 @@ fn render_help(
     // Two columns at W1–W2 (≥80), single column at W3– (<80).
     let two_col = area.width >= 80;
 
-    let (rows, content_w): (Vec<Line>, usize) = if two_col {
+    let (mut rows, mut content_w): (Vec<Line>, usize) = if two_col {
         let mid = entries.len().div_ceil(2);
         let (left, right) = entries.split_at(mid);
         let lk = left.iter().map(|(k, _)| chars(k)).max().unwrap_or(0);
@@ -1109,6 +1162,36 @@ fn render_help(
             .collect();
         (lines, kw + 2 + dw)
     };
+
+    // The popup leaves a margin of one row, and has a border.
+    let room = area.height.saturating_sub(4) as usize;
+    let mut title = format!(" Help — {view} (any key to close) ");
+    app.viewport.help_max = 0;
+    if rows.len() > room {
+        let shown = room.saturating_sub(1);
+        let max = rows.len() - shown;
+        let above = scroll.min(max);
+        app.viewport.help = shown;
+        app.viewport.help_max = max;
+        rows = rows.into_iter().skip(above).take(shown).collect();
+
+        let mut more = String::new();
+        for (arrow, hidden) in [("↑", above), ("↓", max - above)] {
+            if hidden > 0 {
+                more.push_str(&format!("{arrow}{hidden} "));
+            }
+        }
+        let mut footer = vec![Span::styled(
+            format!("{more}more  "),
+            theme::multi_select_marker(),
+        )];
+        footer.extend(theme::key_hint("j/k", "scroll  "));
+        footer.extend(theme::key_hint("esc", "close"));
+        let footer = Line::from(footer);
+        content_w = content_w.max(footer.width());
+        rows.push(footer);
+        title = format!(" Help — {view} ");
+    }
 
     let desired_h = (rows.len() + 2) as u16; // + top/bottom border
     let desired_w = (content_w + 4) as u16; // + borders + 1-cell padding each side
@@ -1690,7 +1773,16 @@ fn render_cancel_task_confirm(
             items,
             warnings: Vec::new(),
             details: Vec::new(),
-            footer: confirm_footer("[y] Cancel task(s)", Color::Yellow, "[any] Keep running"),
+            footer: confirm_footer(
+                "[y] Cancel task(s)",
+                Color::Yellow,
+                // The whole of it is 2 columns wider than the narrowest dialog.
+                if area.width < 46 {
+                    "[any] Keep"
+                } else {
+                    "[any] Keep running"
+                },
+            ),
         }
     };
     dialog.render(f, area);
@@ -2109,45 +2201,47 @@ fn render_state_explorer(
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(explorer.filter.clone(), Style::default().fg(Color::White)),
+            Span::styled(
+                widgets::path_tail(&explorer.filter, inner_width.saturating_sub(4) as usize),
+                Style::default().fg(Color::White),
+            ),
             Span::styled("█", Style::default().fg(Color::Cyan)),
         ])
     } else if !explorer.filter.is_empty() {
-        Line::from(vec![
+        // 19 = the slash and the shorter hint.
+        let room = inner_width.saturating_sub(19) as usize;
+        let mut line = Line::from(vec![
             Span::styled("  /", theme::dim()),
             Span::styled(
-                explorer.filter.clone(),
+                widgets::path_tail(&explorer.filter, room),
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
             ),
-            Span::styled("  (Esc to clear)", theme::dim()),
-        ])
+        ]);
+        let hints = ["  (Esc to clear)  [?] Help", "  (Esc to clear)"];
+        let hint = keybar::first_fit(&hints, line.width(), inner_width as usize);
+        line.push_span(Span::styled(hint, theme::dim()));
+        line
     } else {
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("[j/k] Nav", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[Space] Select", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[t] Taint", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[D] Rm state", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[p] Plan", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[a] Apply", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[d] Destroy", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[Enter] Inspect", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[/] Filter", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[r] Refresh", theme::dim()),
-            Span::raw("  "),
-            Span::styled("[Esc] Close", theme::dim()),
-        ])
+        bracket_hints(
+            &[
+                (11, "[j/k] Nav"),
+                (3, "[Space] Select"),
+                (8, "[t] Taint"),
+                (9, "[D] Rm state"),
+                (2, "[p] Plan"),
+                (6, "[a] Apply"),
+                (7, "[d] Destroy"),
+                (4, "[Enter] Inspect"),
+                (5, "[/] Filter"),
+                (10, "[r] Refresh"),
+                (0, "[Esc] Close"),
+                (1, "[?] Help"),
+            ],
+            2,
+            inner_width,
+        )
     };
 
     // Title: show resource count and selection count.
@@ -2188,6 +2282,18 @@ fn render_state_explorer(
     f.render_widget(filter_line, bar);
 }
 
+/// The `[key] Label` hints that fit into a row `width` wide, after its indent.
+fn bracket_hints(
+    hints: &[(u8, &'static str)],
+    gap: usize,
+    width: u16,
+) -> ratatui::text::Line<'static> {
+    let room = (width as usize).saturating_sub(2);
+    let kept = keybar::fit(hints, gap, room, |h| h.chars().count());
+    let text = format!("  {}", kept.join(&" ".repeat(gap)));
+    ratatui::text::Line::styled(text, theme::dim())
+}
+
 fn render_resource_detail(
     f: &mut ratatui::Frame,
     area: ratatui::layout::Rect,
@@ -2201,8 +2307,9 @@ fn render_resource_detail(
         widgets::Paragraph,
     };
 
-    // Reserve: 2 border + 1 blank + 1 address + 1 separator + 1 blank + 1 hint.
-    let max_body_rows = area.height.saturating_sub(9).max(3) as usize;
+    // Reserve: 2 border + 1 blank + 1 address + 1 separator + 2 markers + 1 blank
+    // + 1 hint.
+    let max_body_rows = area.height.saturating_sub(9).max(1) as usize;
     // Separator fills the inner width (area minus 2 for borders, minus 2 for padding).
     let sep_width = (area.width as usize).saturating_sub(4);
 
@@ -2267,20 +2374,20 @@ fn render_resource_detail(
 
     // Footer hint.
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled("[j/k] Scroll", theme::dim()),
-        Span::raw("   "),
-        Span::styled(
-            match (detail.sensitive_count, detail.revealed) {
-                (0, _) => "",
-                (_, false) => "[v] Show sensitive   ",
-                (_, true) => "[v] Hide sensitive   ",
-            },
-            theme::dim(),
-        ),
-        Span::styled("[Esc] Back to list", theme::dim()),
-    ]));
+    let mut hints = vec![
+        (3, "[j/k] Scroll"),
+        (0, "[Esc] Back to list"),
+        (1, "[?] Help"),
+    ];
+    if detail.sensitive_count > 0 {
+        let reveal = if detail.revealed {
+            "[v] Hide sensitive"
+        } else {
+            "[v] Show sensitive"
+        };
+        hints.insert(1, (2, reveal));
+    }
+    lines.push(bracket_hints(&hints, 3, area.width.saturating_sub(2)));
 
     let border = if detail.revealed {
         theme::overlay_border_danger()
@@ -3277,7 +3384,7 @@ mod tests {
         // Select help mentions Select-only keys (filter/depth); Run help
         // mentions Run-only keys (subset/back) and not depth.
         let mut app = demo_app(3);
-        app.modal = Some(Modal::Help);
+        app.modal = Some(Modal::Help(0));
         let select_help = render_to_string(&mut app, 120, 30);
         assert!(
             select_help.contains("filter"),
@@ -3286,7 +3393,7 @@ mod tests {
 
         let mut app = demo_app(3);
         make_session(&mut app);
-        app.modal = Some(Modal::Help);
+        app.modal = Some(Modal::Help(0));
         let run_help = render_to_string(&mut app, 120, 30);
         assert!(run_help.contains("back"), "run help should list esc back");
     }
@@ -3494,7 +3601,7 @@ mod tests {
     #[test]
     fn help_modal_renders_one_and_two_column() {
         let mut app = demo_app(3);
-        app.modal = Some(Modal::Help);
+        app.modal = Some(Modal::Help(0));
         // 120/80 → two-column; 60/45/40 → single-column. None may panic.
         for &(w, h) in SIZES {
             draw_at(&mut app, w, h);
@@ -3506,7 +3613,7 @@ mod tests {
     #[test]
     fn help_shows_agent_control_status() {
         let mut app = demo_app(3);
-        app.modal = Some(Modal::Help);
+        app.modal = Some(Modal::Help(0));
         for (status, shown) in [
             (ControlStatus::On, "rug ctl: on"),
             (ControlStatus::Off("why".into()), "rug ctl: off (why)"),
@@ -3519,12 +3626,123 @@ mod tests {
         }
     }
 
+    /// Every key of every view can be read in full at every size, scrolling if
+    /// need be, and the overlay says when there is more and how to close it.
+    #[test]
+    fn every_help_line_can_be_reached_at_every_size() {
+        let mut select = demo_app(3);
+        select.modal = Some(Modal::Help(0));
+        let mut run = demo_app(3);
+        make_session(&mut run);
+        run.modal = Some(Modal::Help(0));
+        let mut explorer = demo_explorer_app();
+        explorer.modal = Some(Modal::Help(0));
+        for (mut app, entries) in [
+            (select, SELECT_HELP),
+            (run, RUN_HELP),
+            (explorer, EXPLORER_HELP),
+        ] {
+            for &(w, h) in SIZES {
+                app.modal = Some(Modal::Help(0));
+                let first = render_to_string(&mut app, w, h);
+                let scrolls = app.viewport.help_max > 0;
+                assert_eq!(first.contains("any key to close"), !scrolls, "{w}×{h}");
+                let mut seen = first;
+                for _ in 0..app.viewport.help_max {
+                    assert!(app.scroll_help(1));
+                    let s = render_to_string(&mut app, w, h);
+                    for needle in ["more", "j/k scroll", "esc close"] {
+                        assert!(s.contains(needle), "{needle} at {w}×{h}\n{s}");
+                    }
+                    seen.push_str(&s);
+                }
+                for (key, text) in entries {
+                    let shown = seen
+                        .lines()
+                        .any(|l| l.contains(key) && l.contains(&format!("  {text} ")));
+                    // The longest text can end at the border.
+                    let shown = shown || seen.contains(&format!("  {text}│"));
+                    assert!(shown, "{key}: {text} at {w}×{h}\n{seen}");
+                }
+            }
+        }
+    }
+
+    /// The end stops the scrolling, also when a resize moved it, and the wheel
+    /// works. With everything on screen a key is left to close the overlay.
+    #[test]
+    fn help_scrolling_stops_at_its_ends() {
+        let mut app = demo_app(3);
+        app.modal = Some(Modal::Help(0));
+        let scroll = |app: &App| match app.modal {
+            Some(Modal::Help(scroll)) => scroll,
+            _ => panic!("no help"),
+        };
+        draw_at(&mut app, 40, 10);
+        let max = app.viewport.help_max;
+        app.scroll_help(1000);
+        assert_eq!(scroll(&app), max);
+        draw_at(&mut app, 40, 15);
+        app.scroll_help(-1);
+        assert_eq!(scroll(&app), app.viewport.help_max - 1);
+        handle_mouse(&mut app, left_mouse(MouseEventKind::ScrollUp, 5, 5));
+        assert_eq!(scroll(&app), app.viewport.help_max - 2);
+        draw_at(&mut app, 120, 35);
+        assert!(!app.scroll_help(1));
+    }
+
+    /// However narrow the terminal and however much else is in the row, the
+    /// hints for leaving and for help are there in full.
+    #[test]
+    fn hints_say_how_to_leave_at_every_width() {
+        fn check(app: &mut App, needles: &[&str], view: &str) {
+            for w in 40..=170 {
+                let s = render_to_string(app, w, 15);
+                for needle in needles {
+                    assert!(s.contains(needle), "{view}: {needle} at {w}\n{s}");
+                }
+            }
+        }
+        let mut app = demo_app(3);
+        check(&mut app, &["q quit", "? help"], "select");
+        app.filter_active = true;
+        app.filter = "x".repeat(200);
+        check(&mut app, &["x▌", "esc clear"], "filter");
+
+        let mut app = demo_app(3);
+        make_session(&mut app);
+        app.session.as_mut().unwrap().selected = vec![0, 1];
+        check(&mut app, &["esc back", "p plan", "? help"], "run");
+        // A header too full for its own hint leaves it to the keybar.
+        request_apply(&mut app);
+        check(&mut app, &["· o", "esc back", "p plan", "? help"], "notice");
+        attach_output(&mut app, vec!["y".to_string()]);
+        app.run_search_open();
+        app.run_search_edit(|q| q.push_str(&"y".repeat(200)));
+        check(&mut app, &["y▌", "esc clear"], "search field");
+        app.run_search_keep();
+        check(&mut app, &["esc clear", "? help"], "search");
+        app.session.as_mut().unwrap().fullscreen = true;
+        check(&mut app, &["esc clear"], "fullscreen search");
+
+        let mut app = demo_app(1);
+        make_session(&mut app);
+        attach_output(&mut app, Vec::new());
+        app.modal = Some(Modal::CancelTasks(vec![0]));
+        check(&mut app, &["[y] Cancel task(s)", "[any] Keep"], "cancel");
+
+        let mut app = demo_explorer_app();
+        check(&mut app, &["[Esc] Close", "[?] Help"], "explorer");
+        app.state_explorer.as_mut().unwrap().filter = "z".repeat(200);
+        check(&mut app, &["(Esc to clear)"], "explorer filter");
+    }
+
     #[test]
     fn run_help_shows_drag_copy_hint() {
         let mut app = demo_app(3);
         app.screen = Screen::Run;
         app.enter_run();
-        app.modal = Some(Modal::Help);
+        app.modal = Some(Modal::Help(0));
         let s = render_to_string(&mut app, 120u16, 35u16);
         // Check that the drag/copy help text is rendered.
         assert!(
@@ -5120,7 +5338,7 @@ mod tests {
             app.state_explorer.as_mut().unwrap().filter.clear();
             let s = render_to_string(&mut app, w, h);
             assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
-            assert!(s.contains("[j/k] Nav"), "hints missing at {w}×{h}\n{s}");
+            assert!(s.contains("[Esc] Close"), "hints missing at {w}×{h}\n{s}");
             app.state_explorer.as_mut().unwrap().filter = "null".to_string();
             let s = render_to_string(&mut app, w, h);
             assert!(s.contains("null_resource.r50"), "cursor at {w}×{h}\n{s}");
