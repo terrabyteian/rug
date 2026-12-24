@@ -290,11 +290,24 @@ impl Task {
 }
 
 /// Messages streamed from a running task back to the app.
+///
+/// `at` is when it happened. The TUI only reads events about ten times a
+/// second, so the time it reads one says little about a quick task.
 #[derive(Debug)]
 pub enum TaskEvent {
-    Started { task_id: usize },
-    Line { task_id: usize, line: String },
-    Finished { task_id: usize, success: bool },
+    Started {
+        task_id: usize,
+        at: Instant,
+    },
+    Line {
+        task_id: usize,
+        line: String,
+    },
+    Finished {
+        task_id: usize,
+        success: bool,
+        at: Instant,
+    },
 }
 
 pub type TaskEventSender = mpsc::UnboundedSender<TaskEvent>;

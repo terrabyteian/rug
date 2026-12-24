@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -107,11 +107,11 @@ pub fn spawn_task(
                 Err(_) => return,
             },
             _ = &mut sigint_rx  => {
-                let _ = tx.send(TaskEvent::Finished { task_id, success: false });
+                let _ = tx.send(TaskEvent::Finished { task_id, success: false, at: Instant::now() });
                 return;
             },
             _ = &mut sigkill_rx => {
-                let _ = tx.send(TaskEvent::Finished { task_id, success: false });
+                let _ = tx.send(TaskEvent::Finished { task_id, success: false, at: Instant::now() });
                 return;
             },
         };
@@ -178,7 +178,10 @@ pub fn spawn_task(
             }
         }
 
-        let _ = tx.send(TaskEvent::Started { task_id });
+        let _ = tx.send(TaskEvent::Started {
+            task_id,
+            at: Instant::now(),
+        });
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -190,6 +193,7 @@ pub fn spawn_task(
                 let _ = tx.send(TaskEvent::Finished {
                     task_id,
                     success: false,
+                    at: Instant::now(),
                 });
                 return;
             }
@@ -258,7 +262,11 @@ pub fn spawn_task(
             },
         };
 
-        let _ = tx.send(TaskEvent::Finished { task_id, success });
+        let _ = tx.send(TaskEvent::Finished {
+            task_id,
+            success,
+            at: Instant::now(),
+        });
     });
 
     CancelHandle::new(sigint_tx, sigkill_tx)
