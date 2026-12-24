@@ -5,12 +5,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::Style,
-    text::{Line, Span},
-    widgets::{List, ListItem, ListState, Paragraph},
+    text::{Line, Span, Text},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
 use crate::app::{App, Modal, Screen};
+use crate::discovery::library_hint;
 use crate::ui::keybar::render_keybar;
 use crate::ui::theme;
 use crate::ui::widgets::{count_spans, module_spans, path_tail, request_notice, screen_title};
@@ -58,8 +59,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         } else {
             "No matches. Press Esc to clear filter."
         };
+        let mut text = Text::styled(message, theme::dim());
+        if app.modules.is_empty() && app.library_modules > 0 {
+            let hint = library_hint(app.library_modules, &app.config.binary);
+            text.extend(Text::styled(hint, theme::dim()));
+        }
         f.render_widget(
-            Paragraph::new(Span::styled(message, theme::dim())).centered(),
+            Paragraph::new(text).wrap(Wrap { trim: true }).centered(),
             list_area,
         );
     } else {

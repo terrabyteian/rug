@@ -4433,6 +4433,31 @@ mod tests {
         assert!(render_to_string(&mut app, 80, 24).contains("by me  lock 1234567é…"));
     }
 
+    /// A list that a refresh left empty says why, if the modules are there but
+    /// none of them is a root module.
+    #[test]
+    fn an_empty_module_list_explains_library_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["a", "b"] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join("main.tf"), "").unwrap();
+        }
+        let mut app = demo_app(1);
+        app.root = tmp.path().to_path_buf();
+        app.refresh_modules().unwrap();
+        assert!(app.modules.is_empty());
+        for &(w, h) in SIZES {
+            let s = render_to_string(&mut app, w, h);
+            // The text wraps where the width says.
+            let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            for needle in ["Press r to rescan", "2 library modules", "backend block"] {
+                assert!(words.contains(needle), "{needle:?} missing at {w}×{h}\n{s}");
+            }
+        }
+        let s = render_to_string(&mut app, 100, 24);
+        assert!(s.contains("--show-library"), "{s}");
+    }
+
     /// What holds a lock and since when decides whether to remove it, so a long
     /// module name doesn't push it out, and the modules left out are counted.
     #[test]

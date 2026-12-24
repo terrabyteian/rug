@@ -85,6 +85,13 @@ struct SelectArgs {
     exclude: Vec<String>,
 }
 
+impl SelectArgs {
+    fn selects(&self, m: &module::Module) -> bool {
+        let matches = |any: &[String]| any.iter().any(|s| m.display_name.contains(s.as_str()));
+        (self.filter.is_empty() || matches(&self.filter)) && !matches(&self.exclude)
+    }
+}
+
 /// The flags every command that runs terraform takes.
 #[derive(clap::Args, Debug)]
 struct RunFlags {
@@ -193,12 +200,14 @@ async fn main() -> Result<ExitCode> {
     match cli.command {
         None => {
             // TUI mode.
-            if all_modules.is_empty() {
-                anyhow::bail!("No terraform root modules found under {}", root.display());
-            }
+            let libraries = all_modules.iter().filter(|m| !m.is_root()).count();
             let root_modules: Vec<_> = all_modules.into_iter().filter(|m| m.is_root()).collect();
             if root_modules.is_empty() {
-                anyhow::bail!("No terraform root modules found under {}", root.display());
+                anyhow::bail!(no_root_modules(
+                    &format!("No terraform root modules found under {}", root.display()),
+                    libraries,
+                    &config,
+                ));
             }
             let mut app = App::new(config, root.clone(), root_modules);
             if let Some(sig) = ui::run_tui(&mut app)? {
@@ -210,9 +219,19 @@ async fn main() -> Result<ExitCode> {
 
         Some(Commands::List(select)) => {
             // First, so that a bad selection prints nothing to stdout.
-            let modules = select_modules(all_modules.iter().collect(), &select)?;
-            if modules.is_empty() && !all_modules.is_empty() {
-                anyhow::bail!("no matching modules found");
+            let listed: Vec<_> = all_modules
+                .iter()
+                .filter(|m| m.is_root() || config.show_library_modules)
+                .collect();
+            let nothing_to_list = listed.is_empty();
+            let modules = select_modules(listed, &select)?;
+            if modules.is_empty() && !nothing_to_list {
+                let libraries = selected_libraries(&all_modules, &select);
+                anyhow::bail!(no_root_modules(
+                    "no matching modules found",
+                    libraries,
+                    &config
+                ));
             }
             match &config.source {
                 Some(path) => emit(&format!("config: {}", path.display())),
@@ -220,6 +239,9 @@ async fn main() -> Result<ExitCode> {
             }
             if all_modules.is_empty() {
                 emit(&format!("No modules found under {}", root.display()));
+            } else if nothing_to_list {
+                emit(&format!("No root modules found under {}", root.display()));
+                warn(&discovery::library_hint(all_modules.len(), &config.binary));
             } else {
                 for m in modules {
                     let tag = if m.is_root() { "" } else { " (library)" };
@@ -498,14 +520,19 @@ fn select_modules<'a>(
             anyhow::bail!("--exclude {ex:?} matches no module, so it would protect nothing");
         }
     }
-    let matches = |m: &module::Module, any: &[String]| {
-        any.iter().any(|s| m.display_name.contains(s.as_str()))
-    };
     Ok(candidates
         .into_iter()
-        .filter(|m| select.filter.is_empty() || matches(m, &select.filter))
-        .filter(|m| !matches(m, &select.exclude))
+        .filter(|m| select.selects(m))
         .collect())
+}
+
+/// How many library modules `select` picks: the ones a user who got no root
+/// module may have meant.
+fn selected_libraries(all_modules: &[module::Module], select: &SelectArgs) -> usize {
+    all_modules
+        .iter()
+        .filter(|m| !m.is_root() && select.selects(m))
+        .count()
 }
 
 /// Refuse the one `plan` argument that would make rug's report false: with
@@ -540,7 +567,12 @@ async fn run_headless_cmd(
     let modules = select_modules(roots, &run_args.flags.select)?;
 
     if modules.is_empty() {
-        anyhow::bail!("no matching root modules found");
+        let libraries = selected_libraries(all_modules, &run_args.flags.select);
+        anyhow::bail!(no_root_modules(
+            "no matching root modules found",
+            libraries,
+            config
+        ));
     }
 
     if needs_confirm && !run_args.yes {
@@ -571,6 +603,15 @@ fn format_args_line(args: &[String]) -> String {
         })
         .collect();
     quoted.join(" ")
+}
+
+/// `message` for a run without root modules, plus the reason if there are
+/// `libraries` library modules in their place.
+fn no_root_modules(message: &str, libraries: usize, config: &Config) -> String {
+    match libraries {
+        0 => message.to_string(),
+        n => format!("{message}\n{}", discovery::library_hint(n, &config.binary)),
+    }
 }
 
 /// Print a confirmation prompt to stderr and read a response from stdin.
@@ -1099,5 +1140,47 @@ mod tests {
             lines.last().unwrap(),
             "rug: 2 modules: 2 succeeded in 1.0s, +2 ~0 -0, 2 import, 2 forget"
         );
+    }
+
+    /// Modules that match but don't run are the likeliest reason for "no
+    /// matching", so they are named. A root module elsewhere is none of it.
+    #[tokio::test]
+    async fn a_filter_that_matches_only_library_modules_says_so() {
+        let root = std::path::Path::new("/r");
+        let module = |name: &str, kind| module::Module::new(root.join(name), root, kind);
+        let modules = [
+            module("app", module::ModuleKind::Root),
+            module("lib/net", module::ModuleKind::Library),
+            module("lib/db", module::ModuleKind::Library),
+        ];
+        let config = Config {
+            binary: "tofu".to_string(),
+            ..Default::default()
+        };
+        for (filter, exclude, hint) in [
+            ("lib", "app", Some("Found 2 library modules,")),
+            ("nope", "app", None),
+        ] {
+            let args = RunArgs {
+                flags: RunFlags {
+                    all: false,
+                    select: SelectArgs {
+                        filter: vec![filter.to_string()],
+                        exclude: vec![exclude.to_string()],
+                    },
+                    parallelism: None,
+                },
+                yes: false,
+                extra: Vec::new(),
+            };
+            let run = run_headless_cmd(&config, &modules, "plan", &[], &args, false);
+            let error = run.await.unwrap_err().to_string();
+            let mut lines = error.lines();
+            assert_eq!(lines.next(), Some("no matching root modules found"));
+            match hint {
+                Some(hint) => assert!(lines.next().unwrap().starts_with(hint), "{error}"),
+                None => assert_eq!(lines.next(), None),
+            }
+        }
     }
 }

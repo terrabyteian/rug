@@ -35,7 +35,8 @@ _Avoid_: stack, project, workspace (terraform's own, unrelated term).
 `terraform.tfstate.d`, or a `backend` or `cloud` block (HCL or JSON syntax);
 otherwise *library* (`discovery::classify_dir`). Only root modules run;
 library modules are listed only under `--show-library` /
-`show_library_modules`.
+`show_library_modules`, and counted when there is no root module, to say why
+(`discovery::library_hint`).
 
 **Discovery** — the `WalkDir` pass from the root that classifies every
 directory, skipping `ignore_dirs` and every *linked worktree* below the root
