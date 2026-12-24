@@ -304,6 +304,9 @@ rug ctl init --upgrade platform/dns
 - `local_lock` means that a process on this machine is using the module's local
   state. It can't be unlocked. Tell the user who holds it, and try again when that
   process is done.
+- `postgres_lock` means that another process has locked the state in Postgres. It
+  can't be unlocked either, and nothing says who holds it. Tell the user, and try
+  again when that process is done.
 - To take a request back, run `rug ctl cancel r3`.
 
 ## Wait
