@@ -389,6 +389,7 @@ mod tests {
             "pre\x1b[2Kpost",
             "trailing\x1b[3",
             "a\tb\rc",
+            "\x1b[32m10%\r20%\x1b[0m\r",
             "\x1b]52;c;UFdO\x07osc\x1b(B\x1b[31mred\u{9b}2K",
             "cut\x1b]0;off\x1b[1mbold",
         ];

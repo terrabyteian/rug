@@ -23,11 +23,36 @@ pub enum Piece<'a> {
 /// switches, and stray C0/C1 controls. The line comes from a provider or a
 /// provisioner script, so none of that is trusted with rug's terminal.
 ///
+/// A carriage return drops the text before it once more text follows, which is
+/// how progress (`10%\r20%\r100%`) ends up looking on a terminal. Colour set
+/// before it stays in force. A shorter text would leave the end of a longer
+/// one standing on a real terminal; that leftover is not worth showing.
+///
 /// Everything that needs a line's text goes through here, which is what keeps
 /// char offsets into one reading of it valid in another. Input is one line: a
 /// newline is a control like any other. An unterminated sequence runs to the
 /// end of the line, and its remainder on the next line is plain text by then.
 pub fn pieces(s: &str) -> impl Iterator<Item = Piece<'_>> {
+    // Index of the last carriage return that has text after it.
+    let mut overwritten = 0;
+    if s.contains('\r') {
+        let mut returned = None;
+        for (i, piece) in raw_pieces(s).enumerate() {
+            match piece {
+                Piece::Char('\r') => returned = Some(i),
+                Piece::Char(_) => overwritten = returned.take().unwrap_or(overwritten),
+                Piece::Sgr(_) => {}
+            }
+        }
+    }
+    let shown = raw_pieces(s).enumerate().filter(
+        move |(i, piece)| !matches!(piece, Piece::Char(c) if *c == '\r' || *i < overwritten),
+    );
+    shown.map(|(_, piece)| piece)
+}
+
+/// `pieces` with the carriage returns, and what they overwrite, still in.
+fn raw_pieces(s: &str) -> impl Iterator<Item = Piece<'_>> {
     let mut rest = s;
     std::iter::from_fn(move || loop {
         let ch = rest.chars().next()?;
@@ -45,7 +70,7 @@ pub fn pieces(s: &str) -> impl Iterator<Item = Piece<'_>> {
             '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => (']', after),
             _ => {
                 rest = after;
-                if ch.is_control() && ch != '\t' {
+                if ch.is_control() && !matches!(ch, '\t' | '\r') {
                     continue;
                 }
                 return Some(Piece::Char(ch));
@@ -134,6 +159,25 @@ pub fn keep_sgr(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Progress shows its last state, in the colour a terminal would use, and a
+    /// return with nothing to show after it erases nothing.
+    #[test]
+    fn carriage_return_overwrites() {
+        for (input, text, coloured) in [
+            ("10%\r20%\r100%", "100%", "100%"),
+            ("\x1b[32m10%\r20%\x1b[0m", "20%", "\x1b[32m20%\x1b[0m"),
+            ("\r\x1b[Kdone", "done", "done"),
+            ("done\r", "done", "done"),
+            ("50%\rdone\r\r\x1b[0m\x1b[K", "done", "done\x1b[0m"),
+            // Inside a title sequence it is not a carriage return.
+            ("a\x1b]0;x\ry\x07b", "ab", "ab"),
+            ("\r", "", ""),
+        ] {
+            assert_eq!(strip_ansi(input), text, "{input:?}");
+            assert_eq!(keep_sgr(input), coloured, "{input:?}");
+        }
+    }
+
     #[test]
     fn plain_text_passthrough() {
         assert_eq!(strip_ansi("hello world"), "hello world");
@@ -170,7 +214,7 @@ mod tests {
             // Two-character and charset escapes.
             ("a\x1b(B\x1b7\x1b=\x1bcb", "ab"),
             // Stray controls, but not tabs.
-            ("a\r\x08\x07\0\x7f\u{85}b\tc", "ab\tc"),
+            ("a\x08\x07\0\x7f\u{85}b\tc", "ab\tc"),
         ] {
             assert_eq!(strip_ansi(input), text, "{input:?}");
             assert_eq!(keep_sgr(input), text, "{input:?}");
