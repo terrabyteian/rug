@@ -255,7 +255,11 @@ rug --dir infra/ list --exclude prod
 ```
 
 Arguments for terraform go after `--`; rug's own flags (`--filter`, `--all`) go
-before it. See [Extra arguments](#extra-arguments-workspaces-and-ordering).
+before it. `exec` also takes them without `--` if the first is not a flag, as in
+`rug exec --filter vpc state list`. rug's flags go before those as well:
+`rug exec state list --filter vpc` is an error, because terraform would get the
+filter and every module would run. If terraform has a flag of the same name and
+you mean that one, put `--` before the subcommand. See [Extra arguments](#extra-arguments-workspaces-and-ordering).
 
 ### Reviewing before an apply
 
