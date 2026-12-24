@@ -6,7 +6,7 @@
 //! `drain_events`) and headless mode (polled blocking through `next_update`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -455,37 +455,60 @@ impl TaskEngine {
     /// `from` or higher: the one running there, however many came after it;
     /// else the last that ran; else, if all were cancelled before they could
     /// start, the last of them. Ids go up, and a module's tasks run in order.
-    pub fn module_task(&self, path: &std::path::Path, from: usize) -> Option<&Task> {
-        let tasks = || {
-            let tasks = self.tasks.iter();
-            tasks.filter(move |t| t.id >= from && t.module_path == path)
-        };
-        // Only the queued task can be active as well, and it is newer.
-        let active = tasks().filter(|t| !t.status.is_terminal());
-        let ran = tasks().filter(|t| t.started_at.is_some());
-        active
-            .min_by_key(|t| t.id)
-            .or_else(|| ran.max_by_key(|t| t.id))
-            .or_else(|| tasks().max_by_key(|t| t.id))
+    ///
+    /// Drawn for every row on every frame, so it stops at the first task that
+    /// started, from the end: those before it are over.
+    pub fn module_task(&self, path: &Path, from: usize) -> Option<&Task> {
+        let mut waiting = None;
+        let mut newest = None;
+        for task in self.module_tasks(path, from, usize::MAX).rev() {
+            newest = newest.or(Some(task));
+            let active = !task.status.is_terminal();
+            if task.started_at.is_some() {
+                return if active {
+                    Some(task)
+                } else {
+                    waiting.or(Some(task))
+                };
+            }
+            if active {
+                waiting = Some(task);
+            }
+        }
+        waiting.or(newest)
+    }
+
+    /// The tasks of `path` with an id in `from..to`, oldest first.
+    fn module_tasks(
+        &self,
+        path: &Path,
+        from: usize,
+        to: usize,
+    ) -> impl DoubleEndedIterator<Item = &Task> + Clone {
+        let start = self.tasks.partition_point(|t| t.id < from);
+        let end = self.tasks.partition_point(|t| t.id < to);
+        let tasks = self.tasks.get(start..end).unwrap_or_default().iter();
+        // As strings: a module's path is always spelled the same, and `Path`
+        // compares component by component, which is many times slower.
+        let path = path.as_os_str().to_owned();
+        tasks.filter(move |t| t.module_path.as_os_str() == path)
     }
 
     /// The last task that failed in `shown`'s module before it, from id `from`
     /// on, unless the same command has finished there since: then that result is
     /// the one that counts. Untargeted, it also stands for a targeted one.
     pub fn failure_before(&self, shown: &Task, from: usize) -> Option<&Task> {
-        let tasks = self.tasks.iter();
-        let row = tasks.filter(|t| t.id >= from && t.module_path == shown.module_path);
-        let failed = row.clone().filter(|t| {
-            t.id < shown.id
-                && t.status == TaskStatus::Failed
-                && !row.clone().any(|later| {
-                    later.id > t.id
-                        && later.command == t.command
-                        && matches!(later.status, TaskStatus::Success | TaskStatus::Failed)
-                        && (later.targets.is_empty() || later.targets == t.targets)
-                })
-        });
-        failed.max_by_key(|t| t.id)
+        let path = &shown.module_path;
+        let mut failed = self
+            .module_tasks(path, from, shown.id)
+            .filter(|t| t.status == TaskStatus::Failed);
+        failed.rfind(|t| {
+            !self.module_tasks(path, t.id + 1, usize::MAX).any(|later| {
+                later.command == t.command
+                    && matches!(later.status, TaskStatus::Success | TaskStatus::Failed)
+                    && (later.targets.is_empty() || later.targets == t.targets)
+            })
+        })
     }
 
     /// The id the next task will get.
