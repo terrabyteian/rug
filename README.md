@@ -159,6 +159,8 @@ covers — nothing sneaks in.
   tmux or zellij. See [key bindings](#tui-key-bindings).
 - **Search the output** — `/` finds a resource or an error in a long plan, `n` /
   `N` step through the matches, and the search follows you from module to module.
+- **Retry what failed** — `f` / `F` jump between failed modules, and `!` marks them
+  all for the next `p` or `a`.
 - **Output wrap** — `w` toggles character wrap in the output pane.
 - **What counts as a module** — any directory holding `*.tf`, `*.tf.json`,
   `*.tofu` or `*.tofu.json` files. It is a root module (runnable) when it has a
@@ -563,6 +565,8 @@ from `rug ctl`, `n` declines it and any other key leaves it open.
 | `Space` | Toggle row in the board subset |
 | `Ctrl+Space` | Range-select rows |
 | `*` / `c` | Select all rows / clear subset |
+| `!` | Make the failed rows the subset, so `p` or `a` retries just those (again to unmark them) |
+| `f` / `F` | Jump to the next / previous failed row |
 | `i` / `p` / `a` / `d` | Init / plan / apply / destroy (subset, or all if none marked; a `+` [guest row](#agent-control) only if marked) |
 | `I` / `P` / `A` / `D` | Same, highlighted row only |
 | `u` / `U` | Init `-upgrade` / force-unlock |

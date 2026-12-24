@@ -1192,6 +1192,49 @@ impl App {
         changed
     }
 
+    /// Board positions of the rows whose display task failed.
+    pub fn run_failed_rows(&self) -> Vec<usize> {
+        let modules = self.session.iter().flat_map(|s| s.modules.iter());
+        let failed = modules.enumerate().filter(|(_, m)| {
+            self.display_task_for(&m.path)
+                .is_some_and(|(t, _)| t.status == TaskStatus::Failed)
+        });
+        failed.map(|(pos, _)| pos).collect()
+    }
+
+    /// Move the board cursor to the next failed row, or the previous one if
+    /// `back`, around the ends. Stays put if no other row failed.
+    pub fn run_move_to_failed(&mut self, back: bool) {
+        let failed = self.run_failed_rows();
+        let Some(cursor) = self.session.as_ref().map(|s| s.cursor) else {
+            return;
+        };
+        let target = if back {
+            let before = failed.iter().rfind(|&&pos| pos < cursor);
+            before.or(failed.last())
+        } else {
+            let after = failed.iter().find(|&&pos| pos > cursor);
+            after.or(failed.first())
+        };
+        if let Some(&pos) = target {
+            self.run_set_cursor(pos);
+        }
+    }
+
+    /// Make the failed rows the board subset, or clear it if they already are.
+    /// Leaves it alone if nothing failed.
+    pub fn run_board_mark_failed(&mut self) {
+        let failed = self.run_failed_rows();
+        if failed.is_empty() {
+            return;
+        }
+        if let Some(s) = self.session.as_mut() {
+            let mut marked = s.selected.clone();
+            marked.sort_unstable();
+            s.selected = if marked == failed { Vec::new() } else { failed };
+        }
+    }
+
     /// Toggle the cursor row in/out of the board multi-select; set the anchor.
     pub fn run_board_toggle(&mut self) {
         if let Some(s) = self.session.as_mut() {
@@ -4250,6 +4293,50 @@ mod tests {
             "2",
         ];
         assert_eq!(rows, expected);
+    }
+
+    /// `f` / `F` and `!` see what the board shows as failed: not a module that
+    /// failed and is running again.
+    #[test]
+    fn failed_rows_are_visited_and_marked() {
+        let mut app = multi_module_app(5);
+        app.multi_select = (0..5).collect();
+        app.enter_run();
+        // Nothing failed: nothing moves, and no mark is lost.
+        app.run_board_toggle();
+        app.run_move_to_failed(false);
+        app.run_board_mark_failed();
+        let s = app.session.as_ref().unwrap();
+        assert_eq!((s.cursor, s.selected.clone()), (0, vec![0]));
+
+        let statuses = [
+            TaskStatus::Success,
+            TaskStatus::Failed,
+            TaskStatus::Running,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ];
+        for (id, status) in statuses.into_iter().enumerate() {
+            push_plan_task(&mut app, id);
+            let path = app.modules[id].path.clone();
+            app.engine.tasks[id].module_path = path;
+            app.engine.tasks[id].status = status;
+        }
+        app.record_session_tasks(&[0, 1, 2, 3, 4]);
+
+        let mut visit = |back| {
+            app.run_move_to_failed(back);
+            app.session.as_ref().unwrap().cursor
+        };
+        assert_eq!([visit(false), visit(false), visit(false)], [1, 3, 1]);
+        assert_eq!([visit(true), visit(true)], [3, 1]);
+
+        app.run_board_mark_failed();
+        let marked = |app: &App| app.session.as_ref().unwrap().selected.clone();
+        assert_eq!(marked(&app), [1, 3], "replaces the earlier mark");
+        assert_eq!(app.run_scope_indices(), [1, 3]);
+        app.run_board_mark_failed();
+        assert!(marked(&app).is_empty(), "again to unmark, like `*`");
     }
 
     /// Pasted text only ever reaches an active filter, without its controls.
