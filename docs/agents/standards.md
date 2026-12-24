@@ -27,7 +27,7 @@ cargo test --workspace
 Clippy is zero-warning, not warning-tolerant: every `#[allow(...)]` in the
 tree carries its reason beside it (`runner::spawn_task`,
 `LockInfo::operation`, `App::ready_plan_for_task`, `App::push_task_for`,
-and two in `ui/output_layout.rs`). `cargo fmt` output is
+and one in `ui/output_layout.rs`). `cargo fmt` output is
 authoritative. `--skip-checks` is a recovery flag, not a workflow.
 
 ## Testing
@@ -119,6 +119,7 @@ Single crate. `main.rs` declares the modules and holds the clap surface and
 the headless driver; `app.rs` is the UI-agnostic state machine (`App`,
 `RunSession`, `StateExplorer`, `Modal`); `engine.rs` / `runner.rs` /
 `task.rs` / `plan_cache.rs` are the execution layer both front ends share;
+`output_search.rs` is the `App` side of searching the output pane;
 `signals.rs` turns SIGINT/SIGTERM/SIGHUP into values both front ends poll;
 `control.rs` answers `rug ctl` from the event loop, `control_socket.rs` is the
 socket under it (both ends) and `ctl.rs` the client command;

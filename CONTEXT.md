@@ -4,7 +4,8 @@ A terraform/tofu multiplexer: discovers the root modules under a directory
 tree and runs one command across many of them in parallel, as a ratatui TUI or
 a headless CLI. Single crate, single binary, macOS/Linux only. `src/main.rs`
 (clap + headless driver), `src/app.rs` (UI-agnostic state), `src/engine.rs` /
-`runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/signals.rs`
+`runner.rs` / `task.rs` / `plan_cache.rs` (execution), `src/output_search.rs`
+(search in the output pane), `src/signals.rs`
 (termination signals), `src/control.rs` / `control_socket.rs` / `ctl.rs`
 (agent control), `src/skill.rs` (what agents are told about it), `src/ui/`
 (screens and overlays).
@@ -226,6 +227,18 @@ started is tagged `·ctl` after its command.
 **Output pane** — the display task's lines under the board, ANSI-styled,
 optionally wrapped (`w`), fullscreen on `Enter`. Layout is in *char* indices
 into the ANSI-stripped line (`ui::output_layout`).
+
+**Search** — a query over the display task's output (`output_search::OutputSearch`),
+opened with `/`, stepped with `n` / `N`. It is *typing* while its field takes
+the keys, then *kept*; it belongs to the session, so another board row is
+searched for the same text. Matches are char ranges like a selection's, and are
+extended as output is appended, never recomputed per frame.
+_Avoid_: filter (that hides rows; a search hides nothing).
+
+**Pin** — the content the output pane is held on while output arrives
+(`output_search::OutputPin`), set by a jump to a match. Without one the pane is
+placed by rows from the tail (`RunSession::output_scroll`). Scrolling moves the
+pin, reaching the end drops it.
 
 **Selection** — a drag over the output pane (`app::OutputSelection`). A press
 only arms a `PendingSel`; a drag materializes it; release copies (native

@@ -28,6 +28,19 @@ pub fn notice() -> Style {
     title().bg(Color::Indexed(220)).fg(SURFACE)
 }
 
+/// A search match in the output pane. Both colours are set because the text
+/// under it can have any of its own.
+pub fn search_match() -> Style {
+    Style::default()
+        .bg(Color::Indexed(58))
+        .fg(Color::Indexed(255))
+}
+
+/// The match `n` / `N` last went to.
+pub fn search_current() -> Style {
+    notice()
+}
+
 pub fn bar_key() -> Style {
     title().fg(MINT)
 }

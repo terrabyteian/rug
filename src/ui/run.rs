@@ -12,12 +12,13 @@ use ratatui::{
 };
 
 use crate::app::App;
+use crate::output_search::OutputSearch;
 use crate::task::{Origin, Task, TaskStatus};
 use crate::ui::keybar::render_keybar;
 use crate::ui::layout::{Breakpoints, HeightTier, WidthTier};
 use crate::ui::output_layout;
 use crate::ui::theme;
-use crate::ui::widgets::{count_spans, module_spans, request_notice, screen_title};
+use crate::ui::widgets::{count_spans, module_spans, path_tail, request_notice, screen_title};
 use crate::ui::ScreenAction;
 use unicode_width::UnicodeWidthStr;
 
@@ -95,7 +96,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
     render_separator(f, sep_area, app);
     render_output(f, output_area, app);
-    render_run_keybar(f, keybar_area);
+    render_run_keybar(f, keybar_area, app);
 
     // Record viewport heights + regions for page scrolling and mouse hit-testing.
     app.viewport.output = output_area.height;
@@ -130,6 +131,10 @@ fn render_collapsed(f: &mut Frame, area: Rect, app: &mut App, bp: Breakpoints) {
         .unwrap_or_default();
     let board_offset = render_board(f, chunks[1], app, bp.w, &layout);
 
+    // No pane to lay out, but the keybar shows the match count.
+    let wrap = app.session.as_ref().is_some_and(|s| s.output_wrap);
+    app.sync_output_layout(area.width, wrap);
+
     // Status tail: last output line of the cursor module.
     let last = app
         .run_output_lines()
@@ -147,7 +152,7 @@ fn render_collapsed(f: &mut Frame, area: Rect, app: &mut App, bp: Breakpoints) {
         Span::styled("⏎ output", theme::dim()),
     ]);
     f.render_widget(Paragraph::new(tail), chunks[2]);
-    render_run_keybar(f, chunks[3]);
+    render_run_keybar(f, chunks[3], app);
 
     app.viewport.board = chunks[1].height;
     app.viewport.output = 1;
@@ -591,23 +596,9 @@ fn cmd_label(t: &Task) -> String {
 /// Content shorter than the pane stays top-anchored (`max_scroll == 0` forces
 /// `first_row == 0` regardless of a stale `scroll`).
 fn render_output(f: &mut Frame, area: Rect, app: &mut App) {
-    let wrap = app.session.as_ref().map(|s| s.output_wrap).unwrap_or(false);
-    let scroll = app.session.as_ref().map(|s| s.output_scroll).unwrap_or(0);
+    let first_row = app.place_output(area.width, area.height);
 
-    let content_width = area.width;
-    app.sync_output_layout(content_width, wrap);
-    let total = app.output_layout.total_rows();
-    let visible_height = area.height as usize;
-    let max_scroll = total.saturating_sub(visible_height);
-    // Render-time reclamp: a stale `scroll` from before a resize (or a wrap
-    // toggle) can no longer exceed the pane's current max.
-    let scroll = scroll.min(max_scroll);
-    if let Some(s) = app.session.as_mut() {
-        s.output_scroll = scroll;
-    }
-    let first_row = max_scroll.saturating_sub(scroll);
-
-    if total == 0 && app.run_display_task_id().is_none() {
+    if app.output_layout.total_rows() == 0 && app.run_display_task_id().is_none() {
         let scope = if app.session.as_ref().is_some_and(|s| !s.selected.is_empty()) {
             "plan selected"
         } else {
@@ -627,18 +618,51 @@ fn render_output(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let selection = run_selection_arg(app);
-    let rows = output_layout::visible_lines(
+    f.render_widget(
+        Paragraph::new(output_rows(app, first_row, area.height)),
+        area,
+    );
+}
+
+/// The rows of a pane `height` rows tall, from the display row
+/// `App::place_output` returned.
+fn output_rows(app: &App, first_row: usize, height: u16) -> Vec<Line<'static>> {
+    output_layout::visible_lines(
         app.run_output_lines(),
         &app.output_layout,
         first_row,
-        visible_height,
-        content_width,
-        wrap,
-        selection,
-    );
-    f.render_widget(Paragraph::new(rows), area);
+        height as usize,
+        run_selection_arg(app),
+        run_search(app),
+    )
 }
+
+fn run_search(app: &App) -> Option<&OutputSearch> {
+    app.session.as_ref().and_then(|s| s.search.as_ref())
+}
+
+/// The search field or the kept query, then `3/17`. A query too long for
+/// `width` loses its start, so the end being typed and the count stay visible.
+fn search_line(search: &OutputSearch, width: u16) -> Line<'static> {
+    let count = match search.count() {
+        _ if search.query.is_empty() => String::new(),
+        (_, 0) => "  no matches".to_string(),
+        (None, n) => format!("  –/{n}"),
+        (Some(i), n) => format!("  {i}/{n}"),
+    };
+    let cursor = if search.typing { "▌" } else { "" };
+    let room = (width as usize).saturating_sub(1 + cursor.width() + count.width());
+    let accent = Style::default().fg(theme::ACCENT);
+    Line::from(vec![
+        Span::styled("/", accent),
+        Span::raw(path_tail(&search.query, room)),
+        Span::styled(cursor, accent),
+        Span::styled(count, theme::title()),
+    ])
+}
+
+/// What the field's own keys do, shown after it while it is open.
+const FIELD_HINT: &str = "  enter keep · esc clear";
 
 /// The current selection, validated for `visible_lines`: `None` unless it's
 /// non-empty and still anchored to the module's current display task.
@@ -655,9 +679,6 @@ fn run_selection_arg(app: &App) -> Option<(crate::app::SelPos, crate::app::SelPo
 /// as `render_output`; geometry is measured against the bordered block's
 /// inner rect.
 pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
-    let wrap = app.session.as_ref().map(|s| s.output_wrap).unwrap_or(false);
-    let scroll = app.session.as_ref().map(|s| s.output_scroll).unwrap_or(0);
-
     let title = app
         .run_cursor_path()
         .and_then(|p| {
@@ -674,30 +695,24 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
     let block = crate::ui::widgets::panel(theme::overlay_border_accent());
     let inner = block.inner(area);
 
-    app.sync_output_layout(inner.width, wrap);
-    let total = app.output_layout.total_rows();
-    let visible_height = inner.height as usize;
-    let max_scroll = total.saturating_sub(visible_height);
-    let scroll = scroll.min(max_scroll);
-    if let Some(s) = app.session.as_mut() {
-        s.output_scroll = scroll;
+    let first_row = app.place_output(inner.width, inner.height);
+    let rows = output_rows(app, first_row, inner.height);
+
+    let scrolled = app.session.as_ref().is_some_and(|s| s.output_scroll > 0);
+    let scroll_tag = if scrolled { " [↑ scrolled]" } else { "" };
+    let mut block = block.title(format!("{title}{scroll_tag}"));
+    // There is no keybar here, so the search goes in the bottom border.
+    if let Some(search) = run_search(app) {
+        let mut line = search_line(search, inner.width.saturating_sub(2));
+        line.spans.insert(0, Span::raw(" "));
+        line.push_span(if search.typing {
+            Span::raw(format!("{FIELD_HINT} "))
+        } else {
+            Span::raw("  n/N next/prev · esc clear ")
+        });
+        block = block.title_bottom(line);
     }
-    let first_row = max_scroll.saturating_sub(scroll);
-
-    let selection = run_selection_arg(app);
-    let rows = output_layout::visible_lines(
-        app.run_output_lines(),
-        &app.output_layout,
-        first_row,
-        visible_height,
-        inner.width,
-        wrap,
-        selection,
-    );
-
-    let scroll_tag = if scroll > 0 { " [↑ scrolled]" } else { "" };
-    let para = Paragraph::new(rows).block(block.title(format!("{title}{scroll_tag}")));
-    f.render_widget(para, area);
+    f.render_widget(Paragraph::new(rows).block(block), area);
 
     app.viewport.output = inner.height;
     app.viewport.output_top = inner.y;
@@ -705,23 +720,42 @@ pub fn render_fullscreen_output(f: &mut Frame, area: Rect, app: &mut App) {
     app.viewport.output_width = inner.width;
 }
 
-fn render_run_keybar(f: &mut Frame, area: Rect) {
-    render_keybar(
-        f,
-        area,
-        &[
-            ("p", "plan"),
-            ("a", "apply"),
-            ("i", "init"),
-            ("d", "destroy"),
-            ("space", "subset"),
-            ("C", "cancel"),
-            ("enter", "output"),
-            ("P/A", "one"),
-            ("y/Y", "copy"),
-            ("s", "state"),
-        ],
-    );
+/// The Run keybar. An open search field replaces it, and a kept search sits in
+/// front of the hints.
+fn render_run_keybar(f: &mut Frame, area: Rect, app: &App) {
+    let mut hints = Vec::new();
+    let mut hint_area = area;
+    if let Some(search) = run_search(app) {
+        f.buffer_mut().set_style(area, theme::bar());
+        if search.typing {
+            let mut line = search_line(search, area.width);
+            line.push_span(Span::styled(FIELD_HINT, theme::bar_detail()));
+            f.render_widget(line, area);
+            return;
+        }
+        // 8 = a gap and the help hint.
+        let line = search_line(search, area.width.saturating_sub(8));
+        hint_area.x += line.width() as u16 + 2;
+        hint_area.width = hint_area.width.saturating_sub(line.width() as u16 + 2);
+        f.render_widget(line, area);
+        hints.extend([("n/N", "next/prev"), ("esc", "clear")]);
+    }
+    hints.extend([
+        ("p", "plan"),
+        ("a", "apply"),
+        ("i", "init"),
+        ("d", "destroy"),
+    ]);
+    hints.extend([
+        ("space", "subset"),
+        ("C", "cancel"),
+        ("enter", "output"),
+        ("/", "search"),
+        ("P/A", "one"),
+        ("y/Y", "copy"),
+        ("s", "state"),
+    ]);
+    render_keybar(f, hint_area, &hints);
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -736,6 +770,39 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Handle a key in the open search field, which takes all of them.
+pub fn handle_search_input(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.run_search_clear();
+        }
+        KeyCode::Enter => app.run_search_keep(),
+        KeyCode::Backspace => app.run_search_edit(|query| {
+            query.pop();
+        }),
+        KeyCode::Char(c) => app.run_search_edit(|query| query.push(c)),
+        _ => {}
+    }
+}
+
+/// The search keys the board view and fullscreen output share. Returns whether
+/// `key` was one: `Esc` is only while there is a search to clear.
+pub fn handle_search_key(app: &mut App, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('/') => app.run_search_open(),
+        KeyCode::Char('n') => app.run_search_step(false),
+        KeyCode::Char('N') => app.run_search_step(true),
+        KeyCode::Esc => return app.run_search_clear(),
+        _ => return false,
+    }
+    // A terminal too short for the output pane shows matches in fullscreen.
+    let no_pane = app.viewport.output_top == u16::MAX;
+    if let Some(s) = app.session.as_mut() {
+        s.fullscreen |= no_pane && s.search.is_some();
+    }
+    true
+}
+
 /// Handle a key on the Run screen.
 ///
 /// Scope rule for all lowercase action keys: the board multi-selected subset if
@@ -743,6 +810,10 @@ fn truncate(s: &str, max: usize) -> String {
 /// highlighted row only.
 pub fn handle_key(app: &mut App, key: KeyEvent) -> ScreenAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if handle_search_key(app, key) {
+        return ScreenAction::None;
+    }
 
     match key.code {
         KeyCode::Char('q') => return ScreenAction::Quit,

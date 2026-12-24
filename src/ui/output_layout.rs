@@ -10,7 +10,10 @@
 
 use std::ops::Range;
 
+use crate::app::SelPos;
+use crate::output_search::OutputSearch;
 use crate::ui::output::{self, cell_width};
+use crate::ui::theme;
 use crate::util::strip_ansi;
 
 /// Cache key for the layout of one task's output at one geometry.
@@ -33,9 +36,36 @@ pub struct OutputLayout {
     /// cum_rows[i] = total display rows of lines[0..i]; len = lines_seen + 1;
     /// cum_rows[0] = 0.
     cum_rows: Vec<usize>,
+    /// `(line, cells)`: a line shown from that cell on, so that a search match
+    /// past the right edge is in view. The other lines stay put, as context.
+    /// Only without wrap, and set by `App::place_output` each draw.
+    pub shifted: Option<(usize, usize)>,
 }
 
 impl OutputLayout {
+    /// The `(width, wrap)` it was last synced to.
+    pub fn geometry(&self) -> (u16, bool) {
+        self.key.map_or((0, false), |key| (key.width, key.wrap))
+    }
+
+    /// Char range each display row of `line` shows, given its text.
+    pub fn row_ranges(&self, line: usize, stripped: &str) -> Vec<Range<usize>> {
+        let (width, wrap) = self.geometry();
+        let mut ranges = wrap_ranges(stripped, width, wrap);
+        if let Some((_, cells)) = self.shifted.filter(|s| !wrap && s.0 == line) {
+            ranges[0].start = char_at_cell(stripped, ranges[0].clone(), cells);
+        }
+        ranges
+    }
+
+    /// The display row that shows `pos`, given its line's text.
+    pub fn row_of(&self, pos: SelPos, stripped: &str) -> usize {
+        let (width, wrap) = self.geometry();
+        let rows = wrap_ranges(stripped, width, wrap);
+        let row = rows.partition_point(|row| row.end <= pos.ch);
+        self.first_row_of_line(pos.line) + row.min(rows.len() - 1)
+    }
+
     /// Bring the cache up to date with `lines` at the given geometry.
     ///
     /// Full rebuild when the key (task/width/wrap) differs or `lines` is
@@ -78,7 +108,6 @@ impl OutputLayout {
     }
 
     /// The display row at which `line` begins.
-    #[allow(dead_code)] // Tested; reserved for future scroll-to-selection features.
     pub fn first_row_of_line(&self, line: usize) -> usize {
         self.cum_rows
             .get(line)
@@ -88,16 +117,15 @@ impl OutputLayout {
 }
 
 /// Build exactly the viewport's rows: for each visible display row, parse the
-/// source line once, wrap it, slice the row's span range, and overlay the
-/// selection intersection reversed.
+/// source line once, highlight its search matches, wrap it, slice the row's
+/// span range, and overlay the selection intersection reversed.
 pub fn visible_lines(
     lines: &[String],
     layout: &OutputLayout,
     first_row: usize,
     height: usize,
-    width: u16,
-    wrap: bool,
-    selection: Option<(crate::app::SelPos, crate::app::SelPos)>, // ordered (start <= end), char coords into stripped text
+    selection: Option<(SelPos, SelPos)>, // ordered (start <= end), char coords into stripped text
+    search: Option<&OutputSearch>,
 ) -> Vec<ratatui::text::Line<'static>> {
     let mut out = Vec::with_capacity(height);
     let Some((mut line_idx, mut row_in_line)) = layout.locate(first_row) else {
@@ -109,8 +137,19 @@ pub fn visible_lines(
             break;
         };
         let stripped = strip_ansi(raw);
-        let parsed = output::parse_ansi(raw);
-        let ranges = wrap_ranges(&stripped, width, wrap);
+        let mut parsed = output::parse_ansi(raw);
+        if let Some(search) = search {
+            let matches = search.in_line(line_idx).map(|(chars, current)| {
+                let style = if current {
+                    theme::search_current()
+                } else {
+                    theme::search_match()
+                };
+                (chars, style)
+            });
+            parsed = output::highlight(parsed, matches);
+        }
+        let ranges = layout.row_ranges(line_idx, &stripped);
         let char_count = stripped.chars().count();
 
         // Char range of `line_idx` that falls inside the selection, if any.
@@ -230,9 +269,62 @@ pub fn char_at_cell(stripped: &str, range: Range<usize>, cell: usize) -> usize {
     range.end
 }
 
+/// How many cells to shift an unwrapped line (`OutputLayout::shifted`) so that a
+/// pane `width` cells wide shows `chars` of it: none if it already does, else
+/// enough to put them in the middle.
+pub fn shift_to_show(stripped: &str, chars: Range<usize>, width: u16) -> usize {
+    let mut start = 0usize;
+    let mut end = 0usize;
+    for (i, ch) in stripped.chars().take(chars.end).enumerate() {
+        if i == chars.start {
+            start = end;
+        }
+        end += cell_width(ch, end);
+    }
+    let width = width as usize;
+    if end <= width {
+        return 0;
+    }
+    start.saturating_sub(width.saturating_sub(end - start) / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_to_show_only_when_needed() {
+        let line = "a".repeat(100);
+        assert_eq!(shift_to_show(&line, 30..40, 40), 0);
+        assert_eq!(shift_to_show(&line, 60..70, 40), 45);
+        // Wider than the pane: start at its first char.
+        assert_eq!(shift_to_show(&line, 40..95, 40), 40);
+        // Cells, not chars.
+        assert_eq!(shift_to_show(&"日".repeat(30), 20..22, 40), 22);
+    }
+
+    /// A shift can land in the middle of a wide char or past a short line.
+    #[test]
+    fn row_ranges_apply_the_shift_only_without_wrap() {
+        let mut layout = OutputLayout::default();
+        layout.sync(Some(0), &[], 10, false);
+        layout.shifted = Some((1, 3));
+        assert_eq!(layout.row_ranges(0, "日本語"), vec![0..3]);
+        assert_eq!(layout.row_ranges(1, "日本語"), vec![1..3]);
+        assert_eq!(layout.row_ranges(1, "ab"), vec![2..2]);
+        layout.sync(Some(0), &[], 10, true);
+        assert_eq!(layout.row_ranges(1, "日本語"), vec![0..3]);
+    }
+
+    #[test]
+    fn row_of_finds_the_wrapped_row() {
+        let lines = vec!["x".to_string(), "a".repeat(25), String::new()];
+        let mut layout = OutputLayout::default();
+        layout.sync(Some(0), &lines, 10, true);
+        let row = |line: usize, ch| layout.row_of(SelPos { line, ch }, &lines[line]);
+        assert_eq!([row(1, 0), row(1, 9), row(1, 10), row(1, 24)], [1, 1, 2, 3]);
+        assert_eq!(row(2, 0), 4);
+    }
 
     fn make_lines(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("line {i}")).collect()

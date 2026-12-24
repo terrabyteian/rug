@@ -1560,6 +1560,13 @@ mod tests {
         assert_eq!(app.screen, crate::app::Screen::Run);
         assert_eq!(app.run_display_task_id(), Some(id));
 
+        // The search field counts while it takes keys, a kept query doesn't.
+        app.run_search_open();
+        app.run_search_edit(|query| query.push('d'));
+        assert_eq!(ask(&mut app, show("b")).unwrap_err().code, "view_busy");
+        app.run_search_keep();
+        assert!(ask(&mut app, show("b")).is_ok());
+
         app.session.as_mut().unwrap().fullscreen = true;
         assert_eq!(ask(&mut app, show("b")).unwrap_err().code, "view_busy");
     }
