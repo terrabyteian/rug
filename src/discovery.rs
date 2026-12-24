@@ -1,10 +1,20 @@
 use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::module::{Module, ModuleKind};
+use crate::module::{display_name, Module, ModuleKind};
+
+/// What a walk of the tree found.
+#[derive(Debug)]
+pub struct Discovery {
+    pub modules: Vec<Module>,
+    /// Display names of the linked git worktrees the walk did not enter, so
+    /// rug can say why their modules are missing.
+    pub skipped_worktrees: Vec<String>,
+}
 
 /// Walk `root` and return discovered terraform modules.
 ///
@@ -12,21 +22,32 @@ use crate::module::{Module, ModuleKind};
 /// signals. Library modules: directories with configuration files but no
 /// signals (excluded unless `config.show_library_modules` is true).
 ///
+/// Linked git worktrees below `root` are not entered: each holds another
+/// branch's copy of the same modules, usually with the same remote state, so
+/// `apply --all` would apply that branch over this one.
+///
 /// Directories that can't be read are passed over, except the root: without it
 /// a project that is gone would look like one with no modules.
-pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
+pub fn discover(root: &Path, config: &Config) -> Result<Discovery> {
     std::fs::read_dir(root).with_context(|| format!("reading {}", root.display()))?;
     let ignore: HashSet<&str> = config.ignore_dirs.iter().map(|s| s.as_str()).collect();
     let mut modules = Vec::new();
+    let mut skipped_worktrees = Vec::new();
 
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Skip ignored directories, but never the root: it was asked for.
+            // Skip these directories, but never the root: it was asked for.
             if e.depth() > 0 && e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
-                return !ignore.contains(name.as_ref());
+                if ignore.contains(name.as_ref()) {
+                    return false;
+                }
+                if is_linked_worktree(e.path()) {
+                    skipped_worktrees.push(display_name(e.path(), root));
+                    return false;
+                }
             }
             true
         });
@@ -48,7 +69,44 @@ pub fn discover(root: &Path, config: &Config) -> Result<Vec<Module>> {
     }
 
     modules.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-    Ok(modules)
+    skipped_worktrees.sort();
+    Ok(Discovery {
+        modules,
+        skipped_worktrees,
+    })
+}
+
+/// Whether `dir` is the top of a linked git worktree (`git worktree add`).
+///
+/// Worktrees and submodules both have a `.git` file naming their git
+/// directory, and a submodule must still be searched. The path can't tell them
+/// apart: a submodule at `x/worktrees/y` uses `.git/modules/x/worktrees/y`, the
+/// same as a worktree `y` of a submodule `x`. What does is `commondir`, which
+/// git writes only in a linked worktree's directory.
+///
+/// That directory can be out of reach: the repo was moved, or is mounted at
+/// another path in a container. Then `<repo>.git/worktrees/<name>`, which no
+/// submodule uses, is enough. Anything else unclear is searched.
+fn is_linked_worktree(dir: &Path) -> bool {
+    // Fails on the usual case, where `.git` is a directory or absent.
+    let Ok(content) = std::fs::read(dir.join(".git")) else {
+        return false;
+    };
+    let content = String::from_utf8_lossy(&content);
+    let Some(git_dir) = content.strip_prefix("gitdir:") else {
+        return false;
+    };
+    // A relative path is relative to `dir`; joining an absolute one replaces it.
+    let git_dir = dir.join(git_dir.trim());
+    if git_dir.exists() {
+        return git_dir.join("commondir").is_file();
+    }
+    let mut parents = git_dir.ancestors().skip(1).map(|p| p.file_name());
+    parents.next().flatten() == Some(OsStr::new("worktrees"))
+        && parents
+            .next()
+            .flatten()
+            .is_some_and(|repo| repo.to_string_lossy().ends_with(".git"))
 }
 
 /// Classify a directory as Root, Library, or None (not a tf module).
@@ -467,11 +525,142 @@ mod tests {
             ignore_dirs: vec!["legacy".to_string()],
             ..Default::default()
         };
-        let names: Vec<String> = discover(&root, &config)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.display_name)
-            .collect();
-        assert_eq!(names, ["app"]);
+        assert_eq!(names(&discover(&root, &config).unwrap()), ["app"]);
+    }
+
+    fn names(found: &Discovery) -> Vec<&str> {
+        found
+            .modules
+            .iter()
+            .map(|m| m.display_name.as_str())
+            .collect()
+    }
+
+    /// A root module at `<checkout>/app`, where `<checkout>/.git` is a file
+    /// with `git_file` in it.
+    fn checkout(checkout: &Path, git_file: &str) {
+        let app = checkout.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.tf"), "").unwrap();
+        std::fs::write(app.join(".terraform.lock.hcl"), "").unwrap();
+        std::fs::write(checkout.join(".git"), git_file).unwrap();
+    }
+
+    /// A git directory as git lays it out: only a linked worktree's has
+    /// `commondir`.
+    fn git_dir(path: &Path, linked: bool) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        if linked {
+            std::fs::write(path.join("commondir"), "../..\n").unwrap();
+        }
+    }
+
+    /// A worktree is another branch's copy of the same modules. One made from
+    /// a submodule is no different, and git writes the path either way.
+    #[test]
+    fn linked_worktrees_are_skipped_and_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git_dir(&root.join(".git/worktrees/x"), true);
+        git_dir(&root.join(".git/worktrees/y"), true);
+        git_dir(&root.join(".git/modules/sub/worktrees/z"), true);
+        checkout(
+            &root.join(".claude/worktrees/x"),
+            &format!("gitdir: {}\n", root.join(".git/worktrees/x").display()),
+        );
+        checkout(
+            &root.join(".worktrees/y"),
+            "gitdir: ../../.git/worktrees/y\n",
+        );
+        checkout(&root.join("z"), "gitdir: ../.git/modules/sub/worktrees/z\n");
+
+        let found = discover(root, &Config::default()).unwrap();
+        assert!(names(&found).is_empty(), "{:?}", names(&found));
+        assert_eq!(
+            found.skipped_worktrees,
+            [".claude/worktrees/x", ".worktrees/y", "z"]
+        );
+    }
+
+    /// Submodules hold modules of their own, and git names their directories
+    /// after their paths, so `worktrees` can appear anywhere in one.
+    #[test]
+    fn submodules_are_searched_even_when_named_like_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (path, up) in [
+            ("vendor", ".."),
+            ("worktrees/foo", "../.."),
+            ("x/worktrees/y", "../../.."),
+        ] {
+            git_dir(&root.join(".git/modules").join(path), false);
+            checkout(
+                &root.join(path),
+                &format!("gitdir: {up}/.git/modules/{path}\n"),
+            );
+        }
+
+        let found = discover(root, &Config::default()).unwrap();
+        assert_eq!(
+            names(&found),
+            ["vendor/app", "worktrees/foo/app", "x/worktrees/y/app"]
+        );
+        assert!(found.skipped_worktrees.is_empty());
+    }
+
+    /// People run rug inside a worktree, where its submodules count too.
+    #[test]
+    fn a_root_that_is_a_linked_worktree_is_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let admin = tmp.path().join("repo/.git/worktrees/x");
+        git_dir(&admin, true);
+        git_dir(&admin.join("modules/sub"), false);
+        let root = tmp.path().join("x");
+        checkout(&root, "gitdir: ../repo/.git/worktrees/x\n");
+        checkout(
+            &root.join("sub"),
+            "gitdir: ../../repo/.git/worktrees/x/modules/sub\n",
+        );
+
+        let found = discover(&root, &Config::default()).unwrap();
+        assert_eq!(names(&found), ["app", "sub/app"]);
+    }
+
+    /// In a container, or after the repo was moved, the path in `.git` leads
+    /// nowhere. The copy would still reach the same remote state.
+    #[test]
+    fn a_worktree_whose_repo_is_out_of_reach_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        checkout(
+            &tmp.path().join("a"),
+            "gitdir: /nonexistent/infra/.git/worktrees/a\n",
+        );
+        checkout(
+            &tmp.path().join("b"),
+            "gitdir: /nonexistent/infra.git/worktrees/b\n",
+        );
+
+        let found = discover(tmp.path(), &Config::default()).unwrap();
+        assert!(names(&found).is_empty(), "{:?}", names(&found));
+        assert_eq!(found.skipped_worktrees, ["a", "b"]);
+    }
+
+    /// Hiding a real module is worse than listing one too many.
+    #[test]
+    fn an_unclear_git_file_does_not_hide_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (dir, git_file) in [
+            ("a", ""),
+            ("b", "not a git file: /x/.git/worktrees/b\n"),
+            ("c", "gitdir:\n"),
+            ("d", "gitdir: /nonexistent/.git/modules/worktrees/d\n"),
+            ("e", "gitdir: /nonexistent/worktrees/e\n"),
+        ] {
+            checkout(&tmp.path().join(dir), git_file);
+        }
+
+        let found = discover(tmp.path(), &Config::default()).unwrap();
+        assert_eq!(names(&found), ["a/app", "b/app", "c/app", "d/app", "e/app"]);
     }
 }

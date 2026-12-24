@@ -23,12 +23,7 @@ pub struct Module {
 
 impl Module {
     pub fn new(path: PathBuf, root: &Path, kind: ModuleKind) -> Self {
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-        let display_name = if relative.is_empty() {
-            ".".to_string()
-        } else {
-            escape_controls(&relative)
-        };
+        let display_name = display_name(&path, root);
         Self {
             path,
             display_name,
@@ -38,6 +33,16 @@ impl Module {
 
     pub fn is_root(&self) -> bool {
         self.kind == ModuleKind::Root
+    }
+}
+
+/// How a directory under `root` is shown; see `Module::display_name`.
+pub fn display_name(path: &Path, root: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    if relative.is_empty() {
+        ".".to_string()
+    } else {
+        escape_controls(&relative)
     }
 }
 
